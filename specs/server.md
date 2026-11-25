@@ -132,7 +132,8 @@ repeat a reply partly played. With no continuation to answer, speak the unplayed
 reply once capture settles.
 
 Use Silero probability and sustained active-turn energy, plus the echo baseline
-during playback/tail. Count speech in a short window across word gaps; exclude
+during playback/tail. The first 1.5 s of a reply's playback only establish that baseline;
+microphone audio cannot interrupt until it exists. Count speech in a short window across word gaps; exclude
 the user's speech from the echo baseline. Clicks, room noise, and soft incidental
 speech must not repeatedly cut replies. Model failure falls back to energy
 without closing the socket. Restart Silero's recurrent state at each new
