@@ -51,7 +51,17 @@ carry the SHA.
 
 A pin holds. `hermes_cli/plugins_auto_update.py` skips a pinned record, and
 `hermes_cli/plugins_cmd_update.py` raises `Plugin '<name>' is pinned to <revision>` rather than
-pulling, so a pinned customer does not silently drift onto a later `main`.
+pulling, so a pinned customer does not silently drift onto a later `main`. Moving a pin is a
+deliberate reinstall — `plugins_cmd_install.py` refuses an existing directory without `--force`, and
+refuses a pinned one without an explicit `--ref`:
+
+```bash
+hermes plugins install Keryxion/hermes-converse --force --ref <newer SHA>
+```
+
+which replaces the plugin's code and carries the user's own files across
+(`"install --force --ref is the documented way to move a pin, so a reinstall of the same source is
+an update: it replaces the plugin's code, never the user's state."`).
 
 ## Cutting a version
 
