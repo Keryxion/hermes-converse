@@ -708,6 +708,9 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
     relay.recording = recording
     if ready_frame is not None:
         recording.frame(ready_frame)
+    if adopted is not None and session._active_turn_id is not None:
+        recording.frame({'type': 'turn_started', 'turn_id': session._active_turn_id,
+                         'source': 'resume'}, direction='diagnostic')
     explicit_stop = False
     after_reply = None  # only the final reply returned by _run_turn, never an approval output
     async def _reply_wake(frame: dict) -> None:

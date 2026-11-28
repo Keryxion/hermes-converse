@@ -1,5 +1,6 @@
 """Local audio diagnostics gated by two explicit debug flags."""
 import asyncio
+from collections import deque
 from contextlib import contextmanager, suppress
 import fcntl
 import json
@@ -20,6 +21,8 @@ MAX_RECORDINGS = 20
 MAX_AGE_SECONDS = 24 * 60 * 60
 MAX_PCM_BYTES = 48000 * 2 * 60
 QUEUE_SIZE = 2048
+PRE_ROLL_SECONDS = 1.2
+WAKE_TIMEOUT_SECONDS = 10
 
 
 class _Audio(bytes):
@@ -67,19 +70,19 @@ def _prune(directory, *, reserve=False):
     for stem, files in sorted(groups.items(), key=lambda pair: max(info.st_mtime for _, info in pair[1].values())):
         if (not reserve or len(groups) < MAX_RECORDINGS) and any(info.st_mtime > cutoff for _, info in files.values()):
             continue
-        audio = files.get('wav')
+        timeline = files.get('jsonl')
         fd = None
         try:
-            if audio is not None and stat.S_ISREG(audio[1].st_mode):
+            if timeline is not None and stat.S_ISREG(timeline[1].st_mode):
                 try:
-                    fd = os.open(audio[0], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+                    fd = os.open(timeline[0], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
                 except FileNotFoundError:
                     pass
                 if fd is not None:
                     try:
                         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except BlockingIOError:
-                        continue  # a recorder still owns this pair
+                        continue  # a recorder still owns this set
             for name, info in files.values():
                 if not stat.S_ISDIR(info.st_mode):
                     with suppress(FileNotFoundError):
@@ -139,6 +142,9 @@ class _Files:
         self._carry = b''
         self._stem = None
         self._directory_identity = None
+        self.start_ms = None
+        self.start_reason = 'activity'
+        self.output_turn_id = None
 
     def open(self):
         try:
@@ -147,18 +153,8 @@ class _Files:
                     return False
                 stem = 'input-' + uuid.uuid4().hex
                 try:
-                    self._wav_file = _open_private(directory, stem + '.wav', 'wb')
-                    fcntl.flock(self._wav_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    self.wav = wave.open(self._wav_file, 'wb')
-                    self.wav.setnchannels(1)
-                    self.wav.setsampwidth(2)
-                    self.wav.setframerate(self.session._input_rate)
                     self.events = _open_private(directory, stem + '.jsonl', 'wb')
-                    self._output_file = _open_private(directory, stem + '-output.wav', 'wb')
-                    self.output = wave.open(self._output_file, 'wb')
-                    self.output.setnchannels(1)
-                    self.output.setsampwidth(2)
-                    self.output.setframerate(getattr(self.session, "_recording_output_rate", 24000))
+                    fcntl.flock(self.events, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     self._stem = stem
                     info = os.fstat(directory)
                     self._directory_identity = (info.st_dev, info.st_ino)
@@ -171,7 +167,8 @@ class _Files:
                     raise
         except BlockingIOError:
             return False
-        self.event('recording_started', session_id=self.session.session_id,
+        self.event('recording_started', unix_ms=self.start_ms or int(time.time() * 1000),
+                   reason=self.start_reason, session_id=self.session.session_id,
                    rate=self.session._input_rate, output_rate=getattr(self.session, "_recording_output_rate", 24000),
                    device_name=getattr(self.session, "device_name", None),
                    vad=self.session._detector.name)
@@ -184,7 +181,7 @@ class _Files:
             self.event_count += 1
 
     def _current(self):
-        """Open handles must still belong to all three named files in the current directory."""
+        """Check the timeline and each audio file that has actually been created."""
         if self._stem is None:
             return False
         try:
@@ -193,6 +190,8 @@ class _Files:
                 return False
             for suffix, handle in (('.wav', self._wav_file), ('.jsonl', self.events),
                                    ('-output.wav', self._output_file)):
+                if handle is None:
+                    continue
                 named = os.stat(ROOT / (self._stem + suffix), follow_symlinks=False)
                 opened = os.fstat(handle.fileno())
                 if (named.st_dev, named.st_ino) != (opened.st_dev, opened.st_ino):
@@ -201,37 +200,68 @@ class _Files:
         except FileNotFoundError:
             return False
 
+    def _audio_file(self, direction):
+        output = direction == 'output'
+        wav = self.output if output else self.wav
+        if wav is None:
+            with _locked_directory() as directory:
+                handle = _open_private(directory, self._stem + ('-output.wav' if output else '.wav'), 'wb')
+                wav = wave.open(handle, 'wb')
+                if output:
+                    self._output_file, self.output = handle, wav
+                else:
+                    self._wav_file, self.wav = handle, wav
+                wav.setnchannels(1)
+                wav.setsampwidth(2)
+                wav.setframerate(getattr(self.session, '_recording_output_rate', 24000)
+                                 if output else self.session._input_rate)
+        return wav
+
+    def _reopened(self):
+        pass
+
     def write(self, item):
         if not _enabled():
             return False
         if not self._current():
+            output_turn = self.output_turn_id
             self.close()
-            self.__init__(self.session)
+            _Files.__init__(self, self.session)
+            self.start_reason = 'files_replaced'
+            self.output_turn_id = output_turn
             try:
                 if not self.open():
                     return False
+                self._reopened()
             except FileNotFoundError:
                 # Another deletion raced reopening; retry on the next queued event.
                 self.close()
                 return True
         if isinstance(item, dict):
-            self.event(item.pop('event'), **item)
+            self.event(item['event'], **{k: v for k, v in item.items() if k != 'event'})
             return True
         if isinstance(item, tuple):
             data, timestamp = item
+            if not data:
+                return True
+            wav = self._audio_file('output')
+            wav.writeframes(data)
             self.event('audio', direction='output', received_unix_ms=timestamp,
-                       offset_samples=self.output_bytes // 2, samples=len(data) // 2)
-            self.output.writeframes(data)
+                       offset_samples=self.output_bytes // 2, samples=len(data) // 2,
+                       turn_id=self.output_turn_id)
             self.output_bytes += len(data)
             return True
         if not item:  # mute boundary: never join a sample across it
             self._carry = b''
             return True
-        self.event("audio", direction="input", received_unix_ms=getattr(item, "timestamp", None),
-                   offset_samples=self.bytes // 2, samples=len(item) // 2)
         chunk = self._carry + item
         end = len(chunk) - len(chunk) % 2
         chunk, self._carry = chunk[:end], chunk[end:]
+        if not chunk:
+            return True
+        wav = self._audio_file('input')
+        self.event('audio', direction='input', received_unix_ms=getattr(item, 'timestamp', None),
+                   offset_samples=self.bytes // 2, samples=len(chunk) // 2)
         rate = self.session._input_rate
         # Bound each write and recheck the recording gate between chunks.
         chunk_size = max(2, (rate // 10) * 2)
@@ -239,7 +269,7 @@ class _Files:
             if not _enabled():
                 return False
             part = chunk[start:start + chunk_size]
-            self.wav.writeframes(part)
+            wav.writeframes(part)
             for index, (sample,) in enumerate(struct.iter_unpack('<h', part)):
                 self._rms_sum += sample * sample
                 self._rms_count += 1
@@ -257,12 +287,177 @@ class _Files:
         self._stem = self._directory_identity = None
         output, output_file = self.output, self._output_file
         self.output = self._output_file = None
-        for handle in (wav, events, wav_file, output, output_file):
+        for handle in (wav, output, wav_file, output_file, events):
             if handle is not None:
                 try:
                     handle.close()
                 except Exception:
                     log.warning('diagnostic recording close failed', exc_info=True)
+
+
+class _ConversationFiles(_Files):
+    """Worker-owned conversation boundaries and bounded idle pre-roll."""
+    def __init__(self, session):
+        super().__init__(session)
+        self.pre_roll = deque()
+        self.pre_roll_bytes = 0
+        self.deadline = None
+        self.captures = set()
+        self.turns = set()
+        self.draining = set()
+        self.claims = set()
+        self.had_turn = False
+        self.standby = False
+        self.last_turn = None
+        self.closed_turns = deque(maxlen=256)
+        self.conversation_turns = set()
+        self.conversation_captures = set()
+        self.closed_captures = deque(maxlen=256)
+        self.wake_deadline = None
+        self.capture_failure = None
+        self.active = False
+
+    def _reopened(self):
+        for cid in self.captures:
+            self.event('diagnostic', frame={'type': 'capture_started', 'capture_id': cid,
+                                             'wake': False, 'resumed': True})
+        for tid in self.turns | self.draining:
+            self.event('diagnostic', frame={'type': 'turn_started', 'turn_id': tid,
+                                             'capture_id': None, 'source': 'resume'})
+
+    def _buffer(self, item):
+        now = int(time.time() * 1000)
+        timestamp = (item.timestamp if isinstance(item, _Audio) else
+                     item.get('received_unix_ms', now) if isinstance(item, dict) else now)
+        self.pre_roll.append((timestamp, item))
+        if isinstance(item, bytes):
+            self.pre_roll_bytes += len(item)
+        self._trim_pre_roll(now)
+
+    def _trim_pre_roll(self, now):
+        limit = int(self.session._input_rate * 2 * PRE_ROLL_SECONDS)
+        while self.pre_roll and (len(self.pre_roll) > QUEUE_SIZE
+                                 or self.pre_roll[0][0] < now - PRE_ROLL_SECONDS * 1000
+                                 or self.pre_roll_bytes > limit):
+            timestamp, old = self.pre_roll.popleft()
+            if isinstance(old, bytes):
+                excess = self.pre_roll_bytes - limit
+                if 0 < excess < len(old) and timestamp >= now - PRE_ROLL_SECONDS * 1000:
+                    # Trim by complete samples, keeping the packet's original receipt timestamp.
+                    keep = _Audio(old[(excess + 1) // 2 * 2:])
+                    keep.timestamp = old.timestamp
+                    self.pre_roll.appendleft((timestamp, keep))
+                    self.pre_roll_bytes -= len(old) - len(keep)
+                    break
+                self.pre_roll_bytes -= len(old)
+
+    def finish(self, reason):
+        if self.events is not None and self._current():
+            self.event('recording_ended', reason=reason)
+        self.closed_turns.extend(self.conversation_turns)
+        self.closed_captures.extend(self.conversation_captures)
+        self.conversation_turns.clear()
+        self.conversation_captures.clear()
+        self.close()
+        _Files.__init__(self, self.session)
+        self.pre_roll.clear()
+        self.pre_roll_bytes = 0
+        self.captures.clear()
+        self.turns.clear()
+        self.draining.clear()
+        self.claims.clear()
+        self.had_turn = self.standby = False
+        self.last_turn = self.deadline = self.wake_deadline = None
+        self.active = False
+
+    def timeout(self):
+        self.finish('max_age' if self.deadline is not None and time.monotonic() >= self.deadline
+                    else 'wake_timeout')
+
+    def write(self, item):
+        frame = item.get('frame', {}) if isinstance(item, dict) else {}
+        if not isinstance(frame, dict):
+            frame = {}
+        kind, tid, cid = frame.get('type'), frame.get('turn_id'), frame.get('capture_id')
+        direction = item.get('event') if isinstance(item, dict) else None
+        if (tid and tid in self.closed_turns) or (cid and cid in self.closed_captures):
+            return True  # a late report from an already-closed conversation
+        wake = direction == 'client' and kind in ('wake', 'heard')
+        capture = direction == 'diagnostic' and kind == 'capture_started'
+        turn = direction == 'diagnostic' and kind == 'turn_started'
+        if not self.active:
+            if not (wake or capture or turn):
+                # Reply bytes and old turn frames cannot become another conversation's pre-roll.
+                if isinstance(item, bytes) or (isinstance(item, dict) and not tid):
+                    self._buffer(item)
+                return True
+            self._trim_pre_roll(int(time.time() * 1000))
+            self.start_ms = min([int(time.time() * 1000),
+                                 *(t - len(data) * 500 // self.session._input_rate
+                                   if isinstance(data, bytes) else t for t, data in self.pre_roll)])
+            self.start_reason = 'wake' if wake else 'capture' if capture else 'turn'
+            try:
+                if not self.open():
+                    return False
+            except FileNotFoundError:
+                self.close()  # a deletion raced opening; _Files.write retries below
+            self.active = True
+            self.deadline = time.monotonic() + MAX_AGE_SECONDS
+            for _, buffered in self.pre_roll:
+                if not super().write(buffered):
+                    return False
+            self.pre_roll.clear()
+            self.pre_roll_bytes = 0
+        if kind == 'speaking' and tid:
+            self.output_turn_id = tid
+        if not super().write(item):
+            return False
+        reason = None
+        if wake:
+            self.claims.add(frame.get('claim_id'))
+            if not self.had_turn and not self.captures:
+                self.wake_deadline = time.monotonic() + WAKE_TIMEOUT_SECONDS
+        elif capture:
+            self.captures.add(cid)
+            self.conversation_captures.add(cid)
+            self.wake_deadline = None
+            self.capture_failure = None
+        elif turn:
+            self.had_turn = True
+            self.last_turn = tid
+            self.turns.add(tid)
+            self.conversation_turns.add(tid)
+            self.captures.discard(cid)
+            self.standby = False
+            self.wake_deadline = None
+        elif direction == 'diagnostic' and kind == 'capture_finished':
+            if frame.get('outcome') != 'request':
+                self.captures.discard(cid)
+                if not self.had_turn:
+                    reason = self.capture_failure or frame.get('outcome', 'capture_failed')
+        elif direction == 'diagnostic' and kind in ('stt_error', 'stt_skipped'):
+            self.capture_failure = frame.get('reason', kind)
+        elif direction == 'diagnostic' and kind == 'turn_finished':
+            self.turns.discard(tid)
+            if frame.get('playback_pending'):
+                self.draining.add(tid)
+            if tid == self.last_turn:
+                self.standby = frame.get('next_action') in ('standby', 'mute')
+        elif direction == 'diagnostic' and kind == 'playback_ended':
+            self.draining.discard(tid)
+        elif direction == 'client' and kind == 'state' and frame.get('state') == 'standby':
+            if not tid or tid == self.last_turn:
+                self.standby = True
+        elif direction == 'server' and kind == 'wake_deny':
+            self.claims.discard(frame.get('claim_id'))
+            if not self.claims and not self.had_turn:
+                reason = 'wake_denied'
+        if not self.captures and not self.turns and not self.draining:
+            if self.standby:
+                reason = 'standby'
+            if reason:
+                self.finish(reason)
+        return True
 
 
 _mute_disarmed = False
@@ -290,6 +485,7 @@ class ServerRecording:
         self._task = None
         self._queued_bytes = 0
         self._disarmed = False
+        self._close_reason = 'disconnected'
         self._loop = asyncio.get_running_loop()
         self._session = session
         lock = getattr(session, '_state_lock', None)
@@ -315,28 +511,34 @@ class ServerRecording:
             return operation(*args)
 
     async def _run(self, session, queue):
-        files = _Files(session)
+        files = _ConversationFiles(session)
+        reason = 'disconnected'
         try:
-            try:
-                opened = await asyncio.to_thread(self._write_if_armed, files.open)
-            except FileNotFoundError:
-                opened = True  # deletion raced the first open; retry with the next event
-            if opened:
-                deadline = asyncio.get_running_loop().time() + MAX_AGE_SECONDS
-                while _enabled():
-                    async with asyncio.timeout_at(deadline):
+            while _enabled() and not self._disarmed:
+                deadlines = [d for d in (files.deadline, files.wake_deadline) if d is not None]
+                # State uses monotonic seconds; asyncio deadlines use this loop's clock.
+                remaining = min(deadlines) - time.monotonic() if deadlines else None
+                try:
+                    async with asyncio.timeout(remaining):
                         item = await queue.get()
-                    if item is None:
-                        break
-                    if isinstance(item, bytes):
-                        self._queued_bytes -= len(item)
-                    elif isinstance(item, tuple):
-                        self._queued_bytes -= len(item[0])
-                    if not await asyncio.to_thread(self._write_if_armed, files.write, item):
-                        break
-        except TimeoutError:
-            pass
+                except TimeoutError:
+                    await asyncio.to_thread(self._write_if_armed, files.timeout)
+                    continue
+                if item is None:
+                    reason = self._close_reason
+                    break
+                if isinstance(item, bytes):
+                    self._queued_bytes -= len(item)
+                elif isinstance(item, tuple):
+                    self._queued_bytes -= len(item[0])
+                if not await asyncio.to_thread(self._write_if_armed, files.write, item):
+                    reason = 'recording_unavailable'
+                    break
+        except asyncio.CancelledError:
+            reason = 'shutdown'
+            raise
         except Exception:
+            reason = 'writer_error'
             log.warning('diagnostic recording failed', exc_info=True)
         finally:
             self._queue = None
@@ -346,7 +548,11 @@ class ServerRecording:
                     session._diagnostic_recordings.discard(self)
             with _privacy_lock:
                 _recorders.discard(self)
-            await asyncio.to_thread(files.close)
+            # Only terminal metadata is allowed after disarming; queued PCM is discarded.
+            def finish():
+                with _write_lock:
+                    files.finish('mute' if self._disarmed else reason)
+            await asyncio.to_thread(finish)
 
     def _record(self, item):
         queue = self._queue
@@ -371,7 +577,7 @@ class ServerRecording:
         if self._queue is not None:
             self._queue.put_nowait({'event': 'recording_stopped', 'reason': reason,
                                     'received_unix_ms': int(time.time() * 1000)})
-        self.close()
+        self.close(reason)
 
     def diagnostic(self, frame):
         self.frame(frame, direction='diagnostic')
@@ -389,9 +595,10 @@ class ServerRecording:
     def disarm(self):
         disarm()
 
-    def close(self):
+    def close(self, reason='disconnected'):
         queue, self._queue = self._queue, None
         if queue is not None:
+            self._close_reason = reason
             queue.put_nowait(None)
 
     async def wait_closed(self):

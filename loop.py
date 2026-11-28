@@ -781,6 +781,7 @@ class ConverseSession:
                     transcript, _volume = await self._capture_and_transcribe(recorder, wake=wake)
                 except BaseException:
                     self._record_diagnostic({'type': 'capture_abandoned', 'reason': 'cancelled_or_error'})
+                    self._record_diagnostic({'type': 'capture_finished', 'outcome': 'abandoned'})
                     with self._state_lock:
                         self._capturing = self._continuation_capture = False
                         self.release_capture()
@@ -793,6 +794,7 @@ class ConverseSession:
                 with self._state_lock:
                     abandoned = self._capture_abandoned(capture_generation)
                     self._capturing = self._continuation_capture = False
+                    outcome = 'abandoned' if abandoned else 'empty'
                     if abandoned:
                         self._cancelled.clear()
                         recorder.set(outcome="cancelled")
@@ -801,12 +803,14 @@ class ConverseSession:
                         if interrupt is not None:
                             interrupt.resolve(None)
                     elif transcript and self._answers_approval(transcript):
+                        outcome = 'answer'
                         recorder.set(outcome="answer")
                         emit_turn_trace(recorder)
                         self.release_capture()
                         if interrupt is not None:
                             interrupt.resolve("empty")
                     elif transcript:
+                        outcome = 'request'
                         if self._managed:
                             self._pending_turn.set()
                         utterance = Utterance(transcript, recorder)
@@ -821,6 +825,7 @@ class ConverseSession:
                         self.release_capture()
                         if interrupt is not None:
                             interrupt.resolve("empty")
+                    self._record_diagnostic({'type': 'capture_finished', 'outcome': outcome})
         except Exception:
             logger.warning("converse VAD loop failed", exc_info=True)
         finally:
@@ -905,23 +910,38 @@ class ConverseSession:
                 if self._managed:
                     self._pending_turn.set()
                 self._cancelled.clear()
+                recorder = PhaseRecorder(input_rate=self._input_rate, session_mode=self._quiet_interval > 0,
+                                         **{"session.id": self.session_id, "input.continuation": busy,
+                                            "input.gain_db": round(self._level.gain_db, 1)})
+                self._start_capture_diagnostic(recorder, wake)
                 # Latch capture ownership BEFORE cancellation can finalize the old turn.
                 if self._tail_active:
                     self._interrupt_tail()
                     self.end_playback_tail("interrupted")
                 elif self._turn_active.is_set() and self.answer_hook is None:
                     self._trigger_barge_in()
-                recorder = PhaseRecorder(input_rate=self._input_rate, session_mode=self._quiet_interval > 0,
-                                         **{"session.id": self.session_id, "input.continuation": busy,
-                                            "input.gain_db": round(self._level.gain_db, 1)})
                 return recorder, wake, self._generation, interrupt
         return None
 
+    def _start_capture_diagnostic(self, recorder, wake):
+        recorder.capture_id = uuid.uuid4().hex
+        self._diagnostic_capture_id = recorder.capture_id
+        self._record_diagnostic({'type': 'capture_started', 'wake': wake})
+
     def _record_diagnostic(self, frame):
+        if frame['type'].startswith(('capture_', 'stt_')) or frame['type'] == 'endpoint':
+            frame = {'capture_id': getattr(self, '_diagnostic_capture_id', None), **frame}
         with self._state_lock:
             recorders = tuple(self._diagnostic_recordings)
+        try:
+            current_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            current_loop = None
         for recording in recorders:
-            recording._loop.call_soon_threadsafe(recording.diagnostic, frame)
+            if recording._loop is current_loop:
+                recording.diagnostic(frame)
+            else:
+                recording._loop.call_soon_threadsafe(recording.diagnostic, frame)
 
     def _detect(self, blocks: list, learn: bool, playing: bool, interrupting: bool) -> list[tuple]:
         """Audio thread: each block at the session's gain through the speech detector, up to the
@@ -1062,6 +1082,8 @@ class ConverseSession:
         if self._tail_active and self._tail_turn_id is not None:
             self._tail_result = (self._tail_turn_id,
                                  "interrupted" if self._tail_interrupted else reason, time.time_ns())
+            self._record_diagnostic({'type': 'playback_ended', 'turn_id': self._tail_turn_id,
+                                     'reason': self._tail_result[1]})
         self._close_barge()
         self._tail_active = False
         self._tail_turn_id = None
@@ -1148,8 +1170,9 @@ class ConverseSession:
         is the captured audio's RMS loudness (:func:`vad.utterance_volume`). *wake* marks the first
         capture after a granted wake. Wake selection never gates this capture."""
         generation = self._generation
-        self._record_diagnostic({'type': 'capture_started', 'wake': wake})
         recorder = recorder or PhaseRecorder()
+        if not getattr(recorder, 'capture_id', None):
+            self._start_capture_diagnostic(recorder, wake)
         with recorder.phase("voice.capture", **{
                 "endpoint.mode": ("commit" if not self._endpointing
                                   else "smart_turn" if self._turn_detector is not None else "fixed"),
@@ -1701,6 +1724,10 @@ async def _flush_user_transcript(turn: _Turn) -> None:
 async def _run_turn(d: _Driver, turn: _Turn, tt: Any) -> str:
     """Run one agent turn and speak its reply; return the explicit client next action."""
     session = d.session
+    if d.record_transcript is not None:
+        d.record_transcript({'type': 'turn_started', 'turn_id': turn.turn_id,
+                             'capture_id': getattr(getattr(turn.transcript, 'recorder', None), 'capture_id', None),
+                             'source': 'server' if turn.output is not None else 'speech'})
     interrupted_in = session.take_interrupted()
     cancelled_before_start = turn.tts_stop.is_set()
     if cancelled_before_start:
@@ -1852,6 +1879,11 @@ async def _run_turn(d: _Driver, turn: _Turn, tt: Any) -> str:
             and not turn.output.unheard):
         turn_done["next_action"] = next_action
     await d.send_json(turn_done)
+    if d.record_transcript is not None:
+        d.record_transcript({'type': 'turn_finished', 'turn_id': turn.turn_id,
+                             'outcome': outcome, 'next_action': next_action,
+                             'playback_pending': bool(getattr(session, '_tail_active', False)
+                                                      and session._tail_turn_id == turn.turn_id)})
     _finish_trace(tt, turn, reply, err=turn_err, barged=barged, next_action=next_action)
     return next_action
 
@@ -2195,3 +2227,7 @@ def _discard_after_signoff(session: Any, outputs: deque[ConversationOutput]) -> 
         if recorder is not None:
             recorder.set(outcome="discarded_after_signoff")
             emit_turn_trace(recorder)
+            diagnostic = getattr(session, '_record_diagnostic', None)
+            if diagnostic is not None and getattr(recorder, 'capture_id', None):
+                diagnostic({'type': 'capture_finished', 'capture_id': recorder.capture_id,
+                            'outcome': 'abandoned', 'reason': 'discarded_after_signoff'})
