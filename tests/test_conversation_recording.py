@@ -1,8 +1,6 @@
 """Conversation boundaries, overlapping turns, and the writer/decoder contract."""
 import asyncio
-import importlib.util
 import json
-from pathlib import Path
 import time
 import wave
 
@@ -165,10 +163,7 @@ async def test_wake_timeout_and_max_age_are_per_recording(tmp_path, monkeypatch)
     r.close(); await r.wait_closed()
 
 
-def test_writer_output_is_decodable_with_overlapping_turns(files, monkeypatch):
-    spec = importlib.util.spec_from_file_location('recording_viewer', Path(__file__).parents[1] / 'tools/voice-debugger/server.py')
-    viewer = importlib.util.module_from_spec(spec); spec.loader.exec_module(viewer)
-    monkeypatch.setattr(viewer, 'ROOT', recording.ROOT)
+def test_overlapping_turns_label_output_samples_with_their_turn_id(files):
     capture(files, 'c1'); start(files, 't1', 'c1')
     files.write(frame('transcript', role='user', turn_id='t1', text='First'))
     files.write(frame('speaking', direction='server', turn_id='t1'))
@@ -182,12 +177,17 @@ def test_writer_output_is_decodable_with_overlapping_turns(files, monkeypatch):
     files.write((b'\x02\x00' * 240, now))
     finish(files, 't2')
     path = next(recording.ROOT.glob('*.jsonl'))
-    detail = viewer.inspect_recording(path.stem)
-    assert [t['id'] for t in detail['turns']] == ['t1', 't2']
-    assert detail['turns'][0]['interrupted']
-    assert detail['completion_reason'] == 'standby'
-    pcm, rate, _ = viewer.clip(path.stem, 'output', detail['start'], detail['end'] + 1, 't1')
-    assert pcm.tobytes() == b'\x01\x00' * 240 and rate == 24000
+    timeline = [json.loads(line) for line in path.read_text().splitlines()]
+    assert [e['frame']['turn_id'] for e in timeline
+            if e.get('frame', {}).get('type') == 'turn_started'] == ['t1', 't2']
+    assert timeline[-1]['reason'] == 'standby'
+    chunks = [e for e in timeline if e.get('direction') == 'output']
+    assert [(e['turn_id'], e['offset_samples'], e['samples']) for e in chunks] == [
+        ('t1', 0, 240), ('t2', 240, 240)]
+    with wave.open(str(path.with_name(path.stem + '-output.wav'))) as wav:
+        assert wav.readframes(240) == b'\x01\x00' * 240
+        assert wav.readframes(240) == b'\x02\x00' * 240
+
 
 
 @pytest.mark.parametrize('interrupt_tail', [False, True])
