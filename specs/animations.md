@@ -52,6 +52,22 @@ standby and thinking. Meter activity does not change the voice state or imply
 that audio is being sent to the server. When capture is stopped or unavailable,
 there is no microphone activity to show.
 
+### Wake decision text
+
+A device that can show text shows the server's `message` from the wake
+decision ([client.md](client.md)), exactly as sent:
+
+- With `wake_denied`, for as long as that state shows. The message is normally
+  the name of the device that is answering, such as "Family". Do not show a
+  word like "Denied": the person did nothing wrong, another device is
+  answering. When the `wake_deny` has no `message`, show "Elsewhere".
+- With `listening`, for its first 1.5 s, when the `wake_grant` has a `message`.
+  Show no extra text when it has none.
+
+The text changes nothing else. Each state keeps its color, size, and timing,
+and the text clears when its time is up or the state changes, whichever is
+first.
+
 ### Colors
 
 | Token | sRGB |

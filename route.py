@@ -60,7 +60,7 @@ from .admin import ROUTE_PATH as ADMIN_ROUTE_PATH
 from .admin import Admin, client_address
 from .approvals import phrase, summary
 
-from .arbitrate import Arbitrator
+from .arbitrate import Arbitrator, WakeClaim, WakeDecision
 from .audio_transport import AudioTransport, audio_format
 from .opus import OpusError
 from .auth import offered_key_protocol, verify_api_key
@@ -74,6 +74,7 @@ from .instructions import load_voice_guidance, voice_system_prompt
 from .loop import (ConversationOutput, ConverseSession, drive_converse_turns,
                    parse_start_config)
 from .settings import Settings, load_settings
+from .vad import voice_debug
 from .tracing import ConnectionTrace, emit_span, force_flush
 from .wake_words import ENGINES as WAKE_WORD_FORMATS
 from .wake_words import ROUTE_PREFIX as WAKE_ROUTE_PREFIX
@@ -495,18 +496,64 @@ async def _wake_response(frame: dict, *, arbitrator: Optional[Arbitrator], devic
     if (not isinstance(claim_id, str) or not claim_id.strip()
             or not isinstance(wake_word, str) or not wake_word.strip()):
         return {"type": "error", "error": "bad_wake"}
-    granted, winner = True, None
+    decision = WakeDecision(True, claim_id)
     if arbitrator is not None:
-        granted, winner, _ = await arbitrator.claim_wake(
+        decision = await arbitrator.decide_wake(
             device_id, claim_id=claim_id, wake_word=wake_word,
             confidence=_wake_number(frame.get("confidence"), maximum=1),
             heard_at=_wake_number(frame.get("heard_at")),
             volume=_wake_number(frame.get("volume"), maximum=1), track_sent=track_sent)
-    reply = {"type": "wake_grant" if granted else "wake_deny",
+    reply = {"type": "wake_grant" if decision.granted else "wake_deny",
              "claim_id": claim_id, "wake_word": wake_word}
-    if not granted and winner is not None:
-        reply["winner_device_id"] = winner
+    if not decision.granted and decision.winner is not None:
+        reply["winner_device_id"] = decision.winner.device_id
+    message = _wake_message(decision, debug=voice_debug())
+    if message:
+        reply["message"] = message
     return reply
+
+
+MAX_WAKE_MESSAGE_CHARS = 32
+
+
+def _wake_score(value: Optional[float]) -> str:
+    """A 0-1 signal in three or four characters: ``.97``, ``1.00``, or ``-`` when not reported."""
+    return "-" if value is None else f"{value:.2f}".removeprefix("0")
+
+
+def _wake_signals(claim: WakeClaim) -> str:
+    return f"c{_wake_score(claim.confidence)} v{_wake_score(claim.volume)}"
+
+
+def _wake_message(decision: WakeDecision, *, debug: bool) -> Optional[str]:
+    """The text a device shows with a wake decision, at most MAX_WAKE_MESSAGE_CHARS, or None.
+
+    A denial names the device that is answering. With voice debugging on, both decisions also
+    say what the election compared. Everything here comes from the claim's own election, so a
+    name or number only reaches a device that competed with its owner on this server.
+    """
+    claim, winner = decision.claim, decision.winner
+    if claim is None or winner is None:
+        return None  # no election: arbitration is off, or the device was not registered
+    name = " ".join((winner.device_name or "").split())
+    if decision.granted:
+        text = f"{_wake_signals(claim)} 1of{decision.claimants}" if debug else ""
+    elif not debug:
+        text = name
+    else:
+        decided_by = Arbitrator.deciding_input(winner, claim)
+        if decided_by in ("confidence", "volume"):
+            numbers = f"{_wake_signals(winner)} > {_wake_signals(claim)}"
+        elif decided_by == "detection_time" and claim.heard_at is not None:
+            numbers = f"t-{claim.heard_at - winner.heard_at:.0f}ms"
+        elif decided_by == "detection_time":
+            numbers = "t > t-"
+        else:
+            numbers = "first"
+        # The numbers are the point of debugging: shorten the name to make room for them.
+        room = MAX_WAKE_MESSAGE_CHARS - len(numbers) - 1
+        text = f"{name[:room].rstrip()} {numbers}".strip() if room > 0 else numbers
+    return text[:MAX_WAKE_MESSAGE_CHARS].rstrip() or None
 
 
 def _attach_trace(ws: web.WebSocketResponse, conn: ConnectionTrace) -> None:
