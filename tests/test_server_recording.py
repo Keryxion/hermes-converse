@@ -109,6 +109,7 @@ async def test_preroll_burst_keeps_audio_and_following_turn_events(tmp_path, mon
     from tests.test_recording_privacy import configure, session
     configure(monkeypatch, tmp_path)
     r = recording.ServerRecording(session())
+    r.diagnostic({'type': 'capture_started', 'capture_id': 'capture'})
     for _ in range(200):
         r.audio(b'\x01\x00' * 320)
     r.diagnostic({'type': 'stt_completed', 'text': 'test request'})
@@ -119,8 +120,9 @@ async def test_preroll_burst_keeps_audio_and_following_turn_events(tmp_path, mon
     with wave.open(str(path)) as wav:
         assert wav.getnframes() == 200 * 320
     events = [json.loads(line) for line in next(recording.ROOT.glob('*.jsonl')).read_text().splitlines()]
-    assert events[-2]['frame']['type'] == 'stt_completed'
-    assert events[-1]['frame']['type'] == 'turn_done'
+    assert events[-3]['frame']['type'] == 'stt_completed'
+    assert events[-2]['frame']['type'] == 'turn_done'
+    assert events[-1]['event'] == 'recording_ended'
 
 
 async def test_overflow_records_why_capture_stopped(tmp_path, monkeypatch):
@@ -130,11 +132,13 @@ async def test_overflow_records_why_capture_stopped(tmp_path, monkeypatch):
     configure(monkeypatch, tmp_path)
     monkeypatch.setattr(recording, 'QUEUE_SIZE', 2)
     r = recording.ServerRecording(session())
-    for _ in range(3):
-        r.audio(bytes(640))
+    r.diagnostic({'type': 'capture_started', 'capture_id': 'capture'})
+    r.audio(bytes(640))
+    r.audio(bytes(640))
     await r.wait_closed()
     events = [json.loads(line) for line in next(recording.ROOT.glob('*.jsonl')).read_text().splitlines()]
-    assert events[-1]['event'] == 'recording_stopped'
+    assert events[-2]['event'] == 'recording_stopped'
+    assert events[-1]['event'] == 'recording_ended'
     assert events[-1]['reason'] == 'queue_full'
 
 

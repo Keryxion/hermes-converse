@@ -1365,7 +1365,7 @@ def test_voice_transcripts_are_opt_in(monkeypatch, enabled):
     session.take_origin = lambda: ('wake-2', 'wake')
     sent = _run_driver(session, [], ["Hello there."], transcripts=enabled,
                        message_ids=_Ids(), record_transcript=recorded.append)
-    assert [(f['role'], f['text']) for f in recorded] == [('user', 'Hello'), ('assistant', 'Hello there.')]
+    assert [(f['role'], f['text']) for f in recorded if f['type'] == 'transcript'] == [('user', 'Hello'), ('assistant', 'Hello there.')]
     assert recorded[0]['activation'] == {'kind': 'wake', 'claim_id': 'wake-2'}
     records = [frame for frame in sent if isinstance(frame, dict) and frame.get("type") == "transcript"]
     if enabled:

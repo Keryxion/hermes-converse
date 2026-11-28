@@ -7,13 +7,20 @@ HERMES_VOICE_DEBUG=1
 HERMES_CONVERSE_SERVER_RECORDING=1
 ```
 
-Every connected session writes three files under `~/.hermes/logs/converse-recordings`:
+Each active conversation writes a file set under `~/.hermes/logs/converse-recordings`:
 
 - `input-<id>.wav`: mono PCM received by the speech detector, before server input gain.
 - `input-<id>-output.wav`: mono reply PCM before transport encoding.
 - `input-<id>.jsonl`: full client and server interaction frames (including text), audio chunk
   timestamps and sample offsets, and microphone RMS every 100 ms.
 
+A wake claim, accepted capture, or server-initiated turn starts the set with up to 1.2 seconds
+of pre-roll. Follow-ups and barge-in stay in the same files. Standby closes the set after
+playback finishes and pending captures settle. Idle sockets create no files. Failed wake
+and capture attempts are retained; a wake without capture closes after 10 seconds.
+Each WAV is created only when its direction receives audio.
+
+The complete decoding contract and JSONL examples are in [the recording spec](../specs/recordings.md).
 The `recording_started` event identifies the session, device, detector and both sample rates.
 Each `audio` event gives its direction, receipt time and offset in that direction's WAV.
 Reply chunks may be sent ahead of playback; their timestamps are send times, not sample end times.
@@ -28,9 +35,9 @@ wall-clock gaps remain visible in JSONL. Reply timestamps describe server sends,
 speaker playback. The microphone is what the client sends after its processing; this does not
 capture separate pre-AEC channels from the device.
 
-For VAD or AEC investigation, copy all three files with the same ID, listen to the microphone
+For VAD or AEC investigation, copy the files with the same ID, listen to the microphone
 around the relevant frame, and compare it with the reply waveform and RMS timeline. Recording
-continues across turns for the socket lifetime, up to 24 hours, without a 60-second cutoff.
+continues across turns until standby, up to 24 hours, without a 60-second cutoff.
 Reconnects create a new set; `session_id` joins a resumed interaction across sets. If any active
 file or the recording directory is deleted or replaced, the next recording event opens a fresh
 set, recreating the directory when needed. Deleted audio is not copied into the new set.
@@ -50,4 +57,4 @@ winner and deciding ranking input; per-block VAD probability, gain, energy thres
 speech duration and rejection reason; capture endpoint and STT start, skip, error and completion.
 These events exist even when no conversation turn is created. Microphone pre-roll bursts use a
 bounded 2,048-item queue and the existing PCM byte budget. If either bound is exceeded, the
-retained JSONL ends with `recording_stopped` and its reason, and the server logs a warning.
+retained JSONL includes `recording_stopped` followed by `recording_ended`, both with the reason, and the server logs a warning.

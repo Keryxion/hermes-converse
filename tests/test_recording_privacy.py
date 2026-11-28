@@ -33,11 +33,13 @@ async def test_disabled_gate_stops_existing_stream_and_rms_timeline(tmp_path, mo
 
     def notify_after_write(files, item):
         result = write(files, item)
-        loop.call_soon_threadsafe(written.set)
+        if isinstance(item, bytes):
+            loop.call_soon_threadsafe(written.set)
         return result
 
     monkeypatch.setattr(recording._Files, 'write', notify_after_write)
     r = recording.ServerRecording(session())
+    r.diagnostic({'type': 'capture_started', 'capture_id': 'capture'})
     r.audio((1000).to_bytes(2, 'little', signed=True) * 1600)
     await asyncio.wait_for(written.wait(), 3)
     monkeypatch.setenv('HERMES_VOICE_DEBUG', '0')
@@ -50,12 +52,14 @@ async def test_disabled_gate_stops_existing_stream_and_rms_timeline(tmp_path, mo
     assert all(p.stat().st_mode & 0o777 == 0o600 for p in recording.ROOT.iterdir())
 
 
-async def test_idle_recording_closes_at_retention_limit(tmp_path, monkeypatch):
+async def test_idle_recording_creates_no_files(tmp_path, monkeypatch):
     configure(monkeypatch, tmp_path)
-    monkeypatch.setattr(recording, 'MAX_AGE_SECONDS', .1)
     r = recording.ServerRecording(session())
-    await asyncio.wait_for(r.wait_closed(), 2)
-    assert r._queue is None
+    r.frame({'type': 'ready'})
+    r.audio(bytes(640))
+    r.close()
+    await r.wait_closed()
+    assert not recording.ROOT.exists()
 
 
 def test_maintenance_removes_old_pairs_orphans_and_legacy(tmp_path, monkeypatch):
@@ -65,16 +69,16 @@ def test_maintenance_removes_old_pairs_orphans_and_legacy(tmp_path, monkeypatch)
     old = time.time() - recording.MAX_AGE_SECONDS - 1
     for name in ('input-pair.wav', 'input-pair.jsonl', 'input-orphan.jsonl',
                  'capture-old.wav', 'capture-old.json', 'capture-orphan.json',
-                 'input-active.wav', 'unrelated.wav'):
+                 'input-active.wav', 'input-active.jsonl', 'unrelated.wav'):
         path = root / name
         path.touch()
         os.utime(path, (old, old))
     (root / 'input-fresh.jsonl').touch()
-    with (root / 'input-active.wav').open('rb') as active:
+    with (root / 'input-active.jsonl').open('rb') as active:
         fcntl.flock(active, fcntl.LOCK_EX | fcntl.LOCK_NB)
         recording._cleanup()
         assert {p.name for p in root.iterdir()} == {
-            'input-active.wav', 'input-fresh.jsonl', 'unrelated.wav',
+            'input-active.wav', 'input-active.jsonl', 'input-fresh.jsonl', 'unrelated.wav',
         }
     recording._cleanup()
     assert not (root / 'input-active.wav').exists()
@@ -113,7 +117,7 @@ finally:
         files.close()
     subprocess.run([command[0], command[1], command[2].replace('assert not files.open()', 'assert files.open()'), *command[3:]],
                    check=True, timeout=5)
-    assert len(list(recording.ROOT.iterdir())) == 3
+    assert len(list(recording.ROOT.iterdir())) == 1
 
 
 def test_close_releases_other_handles_when_wav_close_fails():
@@ -126,12 +130,13 @@ def test_close_releases_other_handles_when_wav_close_fails():
     files._wav_file = SimpleNamespace(close=lambda: closed.append('file'))
     files.close()
     files.close()
-    assert closed == ['events', 'file']
+    assert closed == ['file', 'events']
 
 
 async def test_mute_boundary_does_not_join_samples(tmp_path, monkeypatch):
     configure(monkeypatch, tmp_path)
     r = recording.ServerRecording(session())
+    r.diagnostic({'type': 'capture_started', 'capture_id': 'capture'})
     for packet in (b'A', b'', b'BC', b'D', b'E'):
         r.audio(packet)
     r.close()
@@ -281,7 +286,7 @@ async def test_disarm_discards_queue_and_waits_for_inflight_write(tmp_path, monk
         return True
     monkeypatch.setattr(recording._Files, 'write', write)
     r = recording.ServerRecording(session())
-    r.audio(b'first')
+    r.diagnostic({'type': 'capture_started', 'capture_id': 'capture'})
     assert await asyncio.to_thread(entered.wait, 3)
     r.audio(b'queued')
     t = threading.Thread(target=lambda: (recording.disarm(), done.set()))
@@ -292,7 +297,7 @@ async def test_disarm_discards_queue_and_waits_for_inflight_write(tmp_path, monk
     await asyncio.to_thread(t.join, 3)
     assert done.is_set()
     await asyncio.wait_for(r.wait_closed(), 3)
-    assert writes == [b'first']
+    assert len(writes) == 1 and writes[0]['frame']['type'] == 'capture_started'
 
 
 def test_muted_decode_preserves_normal_decoder_state():
@@ -364,10 +369,12 @@ async def test_running_recorder_recovers_without_reconnect(tmp_path, monkeypatch
     original = recording._Files.write
     def write(files, item):
         result = original(files, item)
-        loop.call_soon_threadsafe(written.set)
+        if isinstance(item, bytes):
+            loop.call_soon_threadsafe(written.set)
         return result
     monkeypatch.setattr(recording._Files, 'write', write)
     r = recording.ServerRecording(session())
+    r.diagnostic({'type': 'capture_started', 'capture_id': 'capture'})
     try:
         r.audio(b'\x01\x00' * 160)
         await asyncio.wait_for(written.wait(), 3)
