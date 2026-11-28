@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+
 from hermes_converse.named import DeviceStore
 from tests.test_arbitrate_integration import _patch
 from tests.test_route import API_KEY, Harness, _collect_turn, _speech_then_silence_pcm, _start_msg
@@ -134,7 +136,11 @@ async def test_scheduled_reply_is_spoken_on_the_attached_device(tmp_path, monkey
         assert any(f["type"] == "transcript" and f["text"] == "Your timer is done." for f in frames)
         await ws.close()
         gone = await harness.adapter.send(chat_id, "Anyone?", metadata=NOTIFY)
-        assert not gone.success
+        assert gone.success and gone.error is None
+        ws, _ = await _connect(client)
+        with pytest.raises(asyncio.TimeoutError):
+            await ws.receive_json(timeout=0.1)
+        await ws.close()
 
 
 async def test_closing_the_socket_keeps_the_turn_in_the_gateway(tmp_path, monkeypatch):
