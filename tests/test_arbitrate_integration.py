@@ -118,6 +118,8 @@ async def test_denial_is_advisory_and_followups_run(monkeypatch, first_signals, 
         assert grant['type'] == 'wake_grant' and grant['claim_id'] == 'first'
         assert deny['type'] == 'wake_deny' and deny['claim_id'] == 'second'
         assert deny['winner_device_id'].startswith('shared-label_')
+        assert deny['message'] == 'Den Echo'  # the winner's device_name from its own start
+        assert 'message' not in grant
         # A client ignoring the advice still gets a full answer, and so does its follow-up.
         await _audio_turn(second)
         await _audio_turn(second)

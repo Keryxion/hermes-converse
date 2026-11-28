@@ -494,6 +494,34 @@ independent of the wake phrase.
 | `{"result":"not_attached"}` | No device is connected to this conversation. |
 | `{"result":"not_a_device"}` | The call was made from a chat that is not a voice device. |
 
+### Wake decision message
+
+A `wake_grant` or `wake_deny` may carry `message`, a string the device shows
+exactly as sent (client spec, "Wake request and decision frames"). Compose it
+on the server, keep it to at most 32 characters by truncating, and omit it
+when there is nothing to say: never send `null` or an empty string.
+
+| Mode | `wake_deny` | `wake_grant` |
+|---|---|---|
+| Normal | The winning device's `device_name`, such as `Family`; omitted when the winner has no name. | No `message`. |
+| `HERMES_VOICE_DEBUG=1` | The winner's name, then the input that decided between the winner and this device, the winner's value first: `Family c.97 v.12 > c.93 v.10`. | This device's inputs and the number of claims ranked: `c.93 v.10 1of2`. |
+
+In the debug form `c` is `confidence` and `v` is `volume`, to two decimals
+without the leading zero, or `-` when the device did not report it. Both are
+shown when either decided. When detection time decided, the numbers are
+`t-35ms`, how much earlier the winner's `heard_at` was, or `t > t-` when this
+device sent no `heard_at`. When arrival order decided, they are `first`. The
+numbers are plain ASCII and are kept whole; the name is shortened to make room
+for them. A device name is sent as the device gave it on `start`.
+
+A decision made without an election has no `message` in either mode: with
+arbitration disabled, or for a device that is not registered.
+
+A message only says things about the election its own claim was in. The name
+and numbers of a winner reach only the devices that competed with it, which are
+devices connected to this server and profile with its API key. Election numbers
+are sent only while `HERMES_VOICE_DEBUG=1`.
+
 Verify: a fresh device hears `Hey Arya` without downloading; a device is
 offered only its own model format; a live switch
 needs no reconnect and is confirmed only by a successful device result; a

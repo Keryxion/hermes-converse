@@ -217,7 +217,9 @@ the exact detected `wake_word` phrase, and optional `confidence` (0–1), normal
 RMS `volume` (0–1), and `heard_at` (Unix milliseconds). Reports for the same phrase
 within a 750 ms window compete: highest confidence, then highest volume, then
 earliest detection time, then arrival order. The server echoes the request ID
-in `wake_grant` or `wake_deny`. Different phrases and claims arriving after the
+in `wake_grant` or `wake_deny`. A decision may carry a short `message` for the
+device to show as sent: on `wake_deny` the name of the device that is answering, and
+with `HERMES_VOICE_DEBUG=1` the election's numbers on both. Different phrases and claims arriving after the
 window elect independently; the larger window mitigates detector skew without
 making selection exclusive.
 

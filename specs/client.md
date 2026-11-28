@@ -346,8 +346,8 @@ Countdowns are unaffected by a command.
 | frame | meaning |
 |---|---|
 | `ready` | `input` and `output` rates, `session_id`, clock-skew timestamps; see section 2 |
-| `wake_grant` | recommends this client handle the wake activation; echoes its `claim_id` and `wake_word`. |
-| `wake_deny` | recommends this client stand down for the activation; echoes its `claim_id` and `wake_word`. |
+| `wake_grant` | recommends this client handle the wake activation; echoes its `claim_id` and `wake_word`, and may carry a display `message`. |
+| `wake_deny` | recommends this client stand down for the activation; echoes its `claim_id` and `wake_word`, and may carry a display `message`, normally the name of the device that is answering. |
 | `state` | the state to show during a turn: `thinking`, `speaking`, or `listening`; see "The turn's state" below |
 | `transcript` | user input or assistant reply text, identified by `role` and `turn_id`; see below |
 | `thinking` | starts a turn, then repeats every 5 seconds with `tool_calls` and `reasoning_tokens`; refresh inactivity without resetting speaking/playback |
@@ -1155,12 +1155,32 @@ The server responds on the requesting socket with one of:
 ```
 
 ```json
-{"type":"wake_deny","claim_id":"activation-42","wake_word":"Hey Arya","winner_device_id":"device_a1b2c3d4"}
+{"type":"wake_deny","claim_id":"activation-42","wake_word":"Hey Arya","winner_device_id":"device_a1b2c3d4","message":"Family"}
 ```
 
 Both decisions echo the request's `claim_id` and `wake_word`. A denial may also
 include `winner_device_id`, an opaque server device identifier for diagnostics;
-clients do not need it to act on the decision. `claim_id` identifies a wake
+clients do not need it to act on the decision.
+
+Either decision may include `message`, a short display string of at most 32
+characters that the server composes. It is optional; the server omits it when
+it has nothing to say and never sends `null` or an empty string. On a denial it
+is normally the name of the device that is answering, such as `Family`. The
+server may say other things in it, such as the election's numbers while it is
+being debugged ([server.md](server.md), "Wake decision message").
+
+- A client with a text display shows `message` exactly as sent, with the
+  indication for that decision ([animations.md](animations.md)): with
+  `wake_denied` for a denial, and for the first 1.5 s of `listening` for a
+  grant.
+- The client does not interpret, translate, parse, or act on it. It may wrap
+  or truncate it to fit its display, but does not rewrite it.
+- A client without text ignores it.
+- When a denial has no `message`, a client with text shows `Elsewhere`. It
+  never shows a word of blame such as "Denied": the person did nothing wrong,
+  another device is answering. A grant without `message` shows no extra text.
+
+`claim_id` identifies a wake
 detection, not a `turn_id`; wake decisions do not create a conversational turn.
 The server sends one decision for each valid wake request.
 
