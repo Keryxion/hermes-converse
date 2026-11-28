@@ -1,16 +1,56 @@
-"""Dependency metadata must parse and preserve the supported-platform fallback."""
+"""The manifest must describe the plugin Hermes actually loads.
+
+Dependency metadata has to parse and keep the supported-platform fallback, and the declared
+capabilities have to match what ``register()`` registers: ``hermes plugins validate`` compares the
+two and fails catalog admission on any difference, and ``hermes plugins info``, the catalog index
+and the dashboard's plugin list all report the manifest rather than the live registrations.
+"""
 from pathlib import Path
 
 from packaging.requirements import Requirement
 import pytest
 import yaml
 
+from tests.support.plugin_ctx import recording_ctx
+
+MANIFEST_PATH = Path(__file__).resolve().parents[1] / 'plugin.yaml'
+
 
 @pytest.fixture(scope='module')
-def requirements():
-    manifest = yaml.safe_load((Path(__file__).resolve().parents[1] / 'plugin.yaml').read_text())
+def manifest():
+    return yaml.safe_load(MANIFEST_PATH.read_text())
+
+
+@pytest.fixture(scope='module')
+def requirements(manifest):
     return {requirement.name: requirement for requirement in
             map(Requirement, manifest['python_dependencies'])}
+
+
+@pytest.fixture(scope='module')
+def registered():
+    """What the plugin's own ``register()`` registers, the way the validator's probe collects it."""
+    import hermes_converse
+
+    ctx = recording_ctx()
+    hermes_converse.register(ctx)
+    return ctx
+
+
+def test_provides_tools_matches_registrations(manifest, registered):
+    """PR #241 replaced the ``mute`` tool with ``controls`` and left ``mute`` in the manifest."""
+    assert set(manifest['provides_tools']) == set(registered.tools)
+
+
+def test_provides_hooks_matches_registrations(manifest, registered):
+    assert set(manifest['provides_hooks']) == set(registered.hooks)
+
+
+def test_declared_capabilities_have_no_duplicates(manifest):
+    """The validator compares sets, so a repeated entry would hide behind a passing match."""
+    for key in ('provides_tools', 'provides_hooks'):
+        declared = manifest[key]
+        assert len(declared) == len(set(declared)), f'{key} repeats an entry'
 
 
 @pytest.mark.parametrize('system,machine,include_onnx', [

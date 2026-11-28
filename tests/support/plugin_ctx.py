@@ -25,3 +25,28 @@ def tool_ctx(registry: Any) -> SimpleNamespace:
         register_tool=registry.register,
         register_hook=lambda name, fn, **kw: hooks.setdefault(name, []).append(fn),
         hooks=hooks)
+
+
+def recording_ctx() -> SimpleNamespace:
+    """A context for the whole of ``hermes_converse.register()``, recording what it registers.
+
+    ``tool_ctx`` covers one registration function. This one accepts every ``ctx`` call ``register()``
+    makes — platform, API-server handler and CLI command as well as tools and hooks — so a test can
+    ask what the *plugin* registers rather than what one module does. Tool names land in
+    ``ctx.tools`` and hook names in ``ctx.hooks``, both in registration order.
+
+    ``register_platform`` must accept the real keyword arguments: ``platform_adapter`` swallows
+    ``TypeError`` from it and only logs, so a stand-in with the wrong signature would silently
+    register nothing and still look fine.
+    """
+    tools: list[str] = []
+    hooks: list[str] = []
+    return SimpleNamespace(
+        register_tool=lambda *, name, **kw: tools.append(name),
+        register_hook=lambda name, fn, **kw: hooks.append(name),
+        register_platform=lambda **kw: None,
+        register_platform_handler=lambda *a, **kw: None,
+        register_cli_command=lambda **kw: None,
+        get_config=lambda key, default=None: default,
+        set_config=lambda key, value: None,
+        tools=tools, hooks=hooks)
