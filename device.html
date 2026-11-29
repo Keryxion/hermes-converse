@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Authorize a voice client</title>
+<main>
+  <h1>Authorize a voice client</h1>
+  <p>Enter the code shown or spoken by the client you are setting up. Approve only a request you started.</p>
+  <p>This grants voice access to this Hermes profile, including its commands and tools, using any device name.</p>
+  <form id="authorization" autocomplete="off">
+    <p><label>Profile API key <input id="key" type="password" required autocomplete="off"></label></p>
+    <p><label>Device code <input id="code" maxlength="16" autocomplete="off" spellcheck="false"></label></p>
+    <p><label>Credential label <input id="label" maxlength="100" value="Arya voice client"></label></p>
+    <button type="button" id="approve">Approve</button>
+    <button type="button" id="deny">Deny</button>
+  </form>
+  <p id="status" role="status" aria-live="polite"></p>
+  <h2>Authorized clients</h2>
+  <button type="button" id="list">Show credentials</button>
+  <ul id="credentials"></ul>
+</main>
+<script src="/v1/audio/device.js" defer></script>
+</html>

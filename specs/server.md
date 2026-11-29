@@ -3,6 +3,54 @@
 Server responsibilities behind the [client contract](client.md).
 What the server records is defined in [server tracing](server_tracing.md).
 
+## OAuth voice credentials
+
+Implement the RFC 8628 device authorization grant using Authlib's device endpoint
+and grant, integrated with aiohttp. The public client is `arya`, with authentication
+method `none`, the device-code grant only, and no requested scopes. All issued tokens
+have voice access, including existing commands/tools, using any device name.
+Keep profile-API-key authentication through the existing loopback capabilities probe.
+
+Serve `POST /v1/audio/oauth/device_authorization` and `POST /v1/audio/oauth/token`.
+Use standard form-encoded requests, JSON token/error responses, and no-store headers.
+Codes live for 900 seconds; polling starts at five seconds and follows RFC 8628 backoff.
+Consume approved device codes once. Pending grants are memory-only and bounded to 256;
+unfinished onboarding restarts after a gateway restart. Retain expired grants for at
+most another 900 seconds to report `expired_token`, reclaiming them on new requests.
+Limit creation and administration to ten attempts per minute per peer; token requests
+to 120 per minute per peer, in addition to each grant's polling interval. Rate-limit
+buckets are bounded to 1024. Rate-limit refusals return HTTP 429 with `Retry-After: 60`.
+
+The verification page at `/v1/audio/device` requires explicit approval or denial of the
+short code and accepts a credential label. Decisions (`POST /v1/audio/device`), listing
+(`GET /v1/audio/device/credentials`), and revocation
+(`DELETE /v1/audio/device/credentials/{id}`) require the profile API key as Bearer auth.
+Decisions and revocations require `X-Converse-Device: 1`; reject foreign Origin headers.
+Keep the key in page memory only. Serve a restrictive CSP, block framing, and send no
+referrer. OAuth and browser endpoints require TLS, including through a loopback TLS
+proxy that overwrites `X-Forwarded-Proto` and preserves Host. Do not trust that header
+from remote peers. A reverse proxy must prevent direct external access to its backend.
+
+Persist a random 256-bit HS256 signing secret, unique issuer, and credential records in
+profile-local `plugin-data/hermes-converse/credentials.db`, permission 0600. Store only
+credential IDs and JSON attributes (label, creation and last-use timestamps), never raw
+JWTs. Preserve unknown attributes during updates. JWTs require issuer, voice audience,
+subject (credential ID), issue time and unique token ID; use fixed HS256 validation.
+They have no fixed expiration or refresh token. A valid signature also requires an
+active credential record; revoke it after 365 days without authenticated use. Update
+last use at most once per minute. Active sockets count as use and are checked each minute.
+Credential listing removes inactive expired records. Manual revocation deletes the
+record and closes its sockets with 4401; it does not delete conversations or history.
+
+Accept voice JWTs only on the voice WebSocket and wake-model downloads. Administrative
+routes still probe the API server's profile key. Obtain JWT clients' model catalogs via
+Hermes's `load_picker_context` and `build_model_options_payload`, with unconfigured
+providers excluded and refresh disabled, then apply the existing public catalog filter.
+Never log tokens, device codes, user codes, signing secrets, or profile API keys.
+All short database, library and inventory operations run off the event loop; network
+requests and timers remain async. Back up the credential database with the profile;
+losing it requires clients to repeat onboarding.
+
 ## Voice session instructions
 
 Before sending `ready`, read `CONVERSE.md` from the active Hermes profile. When missing, create
@@ -351,9 +399,9 @@ labels are unique within that scope. `assistant_name` is
 the name used in the voice system prompt, often related to the wake word;
 `device_name` identifies the particular device. Neither is a credential.
 
-Authenticate using the existing API key before opening the conversation. Do not add a separate device/attachment credential.
-The device name identifies a destination, not a separate security principal;
-clients sharing a server API key share its access boundary.
+Authenticate using the profile API key or an active OAuth voice credential before opening
+the conversation. The device name identifies a destination; voice credentials are not
+bound to names and grant access to all named devices on that profile.
 The device's conversation title is `<assistant_name>: <device_name>`.
 There is no client conversation override, selection protocol, or separate
 conversation extension.
@@ -455,7 +503,7 @@ filename, so a changed model also changes the manifest hash advertised to
 clients.
 
 Serve the files at `GET /v1/audio/wake/<slug>/<file>` on the API server, with
-the same API key as the voice route in `Authorization: Bearer`. Serve only
+the same voice credential or profile API key as the voice route in `Authorization: Bearer`. Serve only
 files in that folder; answer anything else with 404, and a missing or wrong key
 with 401.
 
@@ -535,7 +583,7 @@ unreachable; and unauthorized or out-of-folder requests are refused.
 Every voice conversation is a gateway session on the `converse` platform, the
 same kind of session a Telegram or Slack chat has. The plugin registers the platform;
 it needs no credentials and is enabled with the plugin. The WebSocket route, its URL,
-and API-key authentication stay on the API server.
+and credential authentication stay on the API server.
 
 | Voice event | Gateway interface |
 |---|---|
@@ -553,7 +601,7 @@ The chat is the device's conversation: chat name
 `<assistant_name>: <device_name>`, user `recipient_id`, user name `device_name`.
 Hermes owns the session, its history,
 compaction, and its place in the web UI. Every event comes from a socket that
-presented the API key, so the platform is registered as trusted inbound and needs no
+presented a valid voice credential or profile API key, so the platform is registered as trusted inbound and needs no
 user allowlist or pairing.
 
 A message another producer submits to the session, such as a Cadence wake or a
@@ -683,7 +731,7 @@ Join the arguments with spaces after `/<name>` and let the gateway's own
 command parser interpret the resulting text for the device's conversation,
 as it would a chat user's command. Return its
 reply in a `command` frame without speaking it. There is no list of allowed
-commands: a device holding the API key can run what a chat user can, including
+commands: an authenticated voice device can run what a chat user can, including
 commands that change approvals.
 
 For model and reasoning commands with arguments, serialize the change behind submitted

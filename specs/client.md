@@ -6,54 +6,76 @@
 GET /v1/audio/converse
 ```
 
-Each Arya has a name and uses an existing Hermes conversation, titled
-`<assistant_name>: <device_name>` by default. A WebSocket carries microphone audio to the server,
-which handles voice activity detection, endpointing, speech-to-text, and the
-agent turn, then streams reply audio back. Conversation history persists across
-turns and reconnects; closing the socket does not end the Hermes conversation.
-If the conversation is deleted in Hermes, the next turn reuses a compatible
-conversation with the same title or starts a fresh one, on the open socket or
-after reconnecting. The device name and routing identity stay the same;
-deleted history is not restored.
+Each Arya has a name and uses an existing Hermes conversation, titled `<assistant_name>: <device_name>` by default. A WebSocket carries microphone audio to the server,
+which handles voice activity detection, endpointing, speech-to-text, and the agent turn, then streams reply audio back. Conversation history persists across
+turns and reconnects; closing the socket does not end the Hermes conversation. If the conversation is deleted in Hermes, the next turn reuses a compatible
+conversation with the same title or starts a fresh one, on the open socket or after reconnecting. The device name and routing identity stay the same; deleted history is not restored.
 
-Wake selection is cooperative: it recommends an answering device without
-restricting audio processing. Section 8 defines the cooperative wake contract.
-Sections 9–10 define conversation output and countdowns. Section 11 defines
-changing the chat model. Section 12 defines mute and volume.
+Wake selection is cooperative: it recommends an answering device without restricting audio processing. Section 8 defines the cooperative wake contract.
+Sections 9–10 define conversation output and countdowns. Section 11 defines changing the chat model. Section 12 defines mute and volume.
 
-Server lifecycle and integration details are in [the server spec](server.md).
-What a client records for tracing is in [client tracing](client_tracing.md).
+Server lifecycle and integration details are in [the server spec](server.md). What a client records for tracing is in [client tracing](client_tracing.md).
 
 ## 1. Connect and authenticate
 
-Open the WebSocket. Your first frame must be a `start` frame.
+### Obtain a voice credential (OAuth device flow)
 
-There are two ways to present your `API_SERVER_KEY`:
+Use HTTPS and the OAuth 2.0 Device Authorization Grant (RFC 8628). The public client ID is `arya`; no client secret is required. Start onboarding on user action:
 
-**A) Browser clients — WebSocket subprotocol (recommended)**
+```http
+POST /v1/audio/oauth/device_authorization
+Content-Type: application/x-www-form-urlencoded
 
-Offer `hermes-voice-v1` plus `hermes-key.<API_SERVER_KEY>` in
-`Sec-WebSocket-Protocol`. The key is verified before the socket is accepted
-and never echoed back. Once accepted, `start.key` is optional.
+client_id=arya
+```
 
-**B) Non-browser devices (ESP32, etc.) — `start.key`**
+```json
+{"device_code":"<private-code>","user_code":"WDJB-MJHT","verification_uri":"https://voice.example/v1/audio/device","expires_in":900,"interval":5}
+```
 
-Accept the socket with no subprotocol, then send your first frame as a
-`start` that includes `"key": "<API_SERVER_KEY>"`. A bad or missing key
-closes with `4401 unauthorized`; a non-`start` first frame closes with
-`4400 bad_start`.
+Show or speak `verification_uri` and `user_code`, never `device_code`. The person opens the page, enters the code and profile API key, and explicitly approves or
+denies access. A label on that page identifies the credential for later revocation. Poll the token endpoint, waiting at least `interval` seconds before each request:
+
+```http
+POST /v1/audio/oauth/token
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=urn:ietf:params:oauth:grant-type:device_code&device_code=<private-code>&client_id=arya
+```
+
+While pending, the response is HTTP 400 with `{"error":"authorization_pending"}`. On `slow_down`, increase the interval by five seconds for all subsequent polls.
+On a connection timeout, double the interval. Stop polling on any other OAuth error, including `access_denied`, `expired_token`, or `invalid_grant`. Codes expire
+after 15 minutes and can be redeemed once; start again on user action if needed. Successful approval returns HTTP 200:
+
+```json
+{"access_token":"<JWT>","token_type":"Bearer"}
+```
+
+Store the token securely and treat it as opaque. There is no refresh token or fixed token expiration. It is revoked after one year without authenticated use,
+or when the person revokes it on the verification page. A revoked token requires new onboarding. The token permits voice connections and wake-model downloads on
+this server, using any device name; it cannot manage credentials or access other Hermes HTTP APIs. Use `Authorization: Bearer <JWT>` for wake-model downloads.
+
+### Authenticate the voice connection
+
+Open the WebSocket and send `start` as the first frame. Use either an issued voice token or the existing profile `API_SERVER_KEY` as `<KEY>`:
+
+- Browser: offer `hermes-voice-v1` and `hermes-key.<KEY>` in `Sec-WebSocket-Protocol`.
+  The server verifies the key before accepting and never echoes it; `start.key` is optional.
+- Other clients: open without subprotocols and include `"key":"<KEY>"` in `start`.
+  A bad or missing key closes with `4401 unauthorized`; a non-`start` first frame
+  closes with `4400 bad_start`. Revocation also closes authenticated sockets with `4401`.
 
 ## 2. The start frame (send first)
 
 ```json
-{"type": "start", "key": "<API_SERVER_KEY>", "input_rate": 16000,
+{"type": "start", "key": "<KEY>", "input_rate": 16000,
  "output_rate": 24000, "quiet_interval": 1, "assistant_name": "Arya", "device_name": "Den Echo"}
 ```
 
 | field | what it does |
 |---|---|
 | `type` | always `"start"` |
-| `key` | API key (required unless you used the subprotocol) |
+| `key` | Voice token or profile API key (required unless you used the subprotocol) |
 | `audio_format` | `"pcm16"` (default) or `"opus"`, for both directions for this socket. |
 | `input_rate` | microphone sample rate, an integer (8000–48000 for PCM16, default 16000) |
 | `output_rate` | reply sample rate, an integer (8000–48000 for PCM16, default 24000) |
@@ -65,18 +87,13 @@ closes with `4401 unauthorized`; a non-`start` first frame closes with
 | `after` | The `message_id` of the last transcript this client has shown, to catch up on what it missed. Only with `transcripts: true`. See "Catching up" in section 4. |
 | `assistant_name` | What you call the assistant, normally `Arya`, without “Hey”. Used in the voice system prompt; separate from the device label, such as `Den Echo`. |
 
-`assistant_name` and `device_name` are both required. `start` has no `profile`,
-`name`, `conversation`, or `conversation_id` field. A `start` missing either name,
-or carrying one of those fields, closes with `4400 bad_start`. The connection
-uses the Hermes profile that owns the server listener; `start` does not select
-a profile, and there is no profile-prefixed route.
+`assistant_name` and `device_name` are both required. `start` has no `profile`, `name`, `conversation`, or `conversation_id` field. A `start` missing either name,
+or carrying one of those fields, closes with `4400 bad_start`. The connection uses the Hermes profile that owns the server listener; `start` does not select a profile, and there is no profile-prefixed route.
 
 ### What `start` accepts
 
-A name is a string of at most 98 characters as sent, with no control characters.
-The server trims it, collapses each run of whitespace inside it to one space, and
-applies Unicode NFC; `ready` carries the names in use, and two spellings that
-come out the same are the same device.
+A name is a string of at most 98 characters as sent, with no control characters. The server trims it, collapses each run of whitespace inside it to one space, and
+applies Unicode NFC; `ready` carries the names in use, and two spellings that come out the same are the same device.
 
 | In `start` | Result |
 |---|---|
@@ -91,17 +108,12 @@ come out the same are the same device.
 | `after` that is not a message of the device's conversation | `new_session: true` ("Catching up", section 4). |
 | Any other field | Ignored. |
 
-Every close before `ready` is preceded by an error frame naming it, such as
-`{"type":"error","error":"bad_start"}`.
+Every close before `ready` is preceded by an error frame naming it, such as `{"type":"error","error":"bad_start"}`.
 
-For a wake-word client, detect the wake word locally, buffer microphone
-PCM while awaiting arbitration for up to **1000 ms**, and start streaming
-on a matching grant or when that deadline expires without a matching decision.
-Send the buffered audio first, in capture order,
-then live mono audio at `input_rate` without a gap or duplication.
-For PCM16, send little-endian samples; 30 ms blocks are ideal (e.g. 480 samples
-at 16 kHz). For Opus, use the 20 ms packets defined below. Keep streaming throughout
-the activation, including thinking and playback (sections 4 and 8).
+For a wake-word client, detect the wake word locally, buffer microphone PCM while awaiting arbitration for up to **1000 ms**, and start streaming
+on a matching grant or when that deadline expires without a matching decision. Send the buffered audio first, in capture order,
+then live mono audio at `input_rate` without a gap or duplication. For PCM16, send little-endian samples; 30 ms blocks are ideal (e.g. 480 samples
+at 16 kHz). For Opus, use the 20 ms packets defined below. Keep streaming throughout the activation, including thinking and playback (sections 4 and 8).
 A client that does not use wake detection may start streaming after `ready`.
 
 The server replies with `ready`:
@@ -114,62 +126,44 @@ The server replies with `ready`:
  "server_recv_unix_ms": 1794142800100, "server_send_unix_ms": 1794142800140}
 ```
 
-`input.sample_rate` and `output.sample_rate` are the rates in use; play reply
-audio at `output.sample_rate`, decoding Opus first when selected. The two
-timestamps are for clock-skew estimation.
-`session_id` identifies the socket for diagnostics and `recipient_id` identifies
-the device. Treat both as opaque.
+`input.sample_rate` and `output.sample_rate` are the rates in use; play reply audio at `output.sample_rate`, decoding Opus first when selected. The two timestamps are for clock-skew estimation.
+`session_id` identifies the socket for diagnostics and `recipient_id` identifies the device. Treat both as opaque.
 
 ### Opt in to Opus
 
 Send `"audio_format": "opus"` in `start` to use Opus in both directions:
 
 ```json
-{"type": "start", "key": "<API_SERVER_KEY>", "assistant_name": "Arya",
+{"type": "start", "key": "<KEY>", "assistant_name": "Arya",
  "device_name": "Den Echo", "audio_format": "opus", "input_rate": 16000,
  "output_rate": 24000}
 ```
 
-The corresponding `ready` has these `input` and `output` objects; its other
-fields are unchanged:
+The corresponding `ready` has these `input` and `output` objects; its other fields are unchanged:
 
 ```json
 {"input": {"sample_rate": 16000, "format": "opus", "block_ms": 20},
  "output": {"sample_rate": 24000, "format": "opus", "block_ms": 20}}
 ```
 
-Omitting `audio_format` keeps PCM16. Opus accepts rates 8000, 12000, 16000,
-24000 and 48000 in either direction, with the same defaults as PCM16. An unknown
-format or invalid Opus rate closes with `4400 bad_start`, and a server that
-cannot set Opus up closes with `4503 audio_unavailable`; there is no silent
-fallback. The format stays fixed until reconnect.
+Omitting `audio_format` keeps PCM16. Opus accepts rates 8000, 12000, 16000, 24000 and 48000 in either direction, with the same defaults as PCM16. An unknown
+format or invalid Opus rate closes with `4400 bad_start`, and a server that cannot set Opus up closes with `4503 audio_unavailable`; there is no silent fallback. The format stays fixed until reconnect.
 
-Each binary WebSocket message is exactly one raw Opus packet containing 20 ms
-of mono audio: 320 samples at 16 kHz, or 480 at 24 kHz. No Ogg, RTP, or additional
-header. Configure each encoder with libopus `OPUS_APPLICATION_VOIP`, a target
-bitrate of 24000 bit/s, DTX off, and complexity 5. Packet sizes vary; bitrate
-is a target, not a packet length.
+Each binary WebSocket message is exactly one raw Opus packet containing 20 ms of mono audio: 320 samples at 16 kHz, or 480 at 24 kHz. No Ogg, RTP, or additional
+header. Configure each encoder with libopus `OPUS_APPLICATION_VOIP`, a target bitrate of 24000 bit/s, DTX off, and complexity 5. Packet sizes vary; bitrate is a target, not a packet length.
 
-Feed captured samples to the encoder without changing their level. Keep encoding
-and sending every 20 ms of captured audio during an activation, silence
-included. Do not omit packets: each advances the received audio timeline by
-20 ms, so endpointing and `quiet` keep working. This is why DTX stays off: some
-encoders, such as Chromium's WebCodecs, drop DTX frames instead of sending
+Feed captured samples to the encoder without changing their level. Keep encoding and sending every 20 ms of captured audio during an activation, silence included. Do not omit packets: each advances the received audio timeline by
+20 ms, so endpointing and `quiet` keep working. This is why DTX stays off: some encoders, such as Chromium's WebCodecs, drop DTX frames instead of sending
 them. Flush wake pre-roll in capture order as Opus packets before live audio.
 
-Keep microphone codec state across turns and activation gaps on the socket.
-For replies, start fresh encoder/decoder state at the first `speaking` for each
-`turn_id`; further speech in the same turn keeps its state. Reconnect creates
-fresh state in both directions, including for a turn already running. Final
-partial frames are zero-padded; flush encoder delay so the last speech samples
-arrive before `turn_done`. A malformed, non-mono, or non-20-ms input packet
-closes with `4400 bad_audio`. Playback, barge-in, mute, and standby
-follow the same rules for both formats. References to PCM below describe the
+Keep microphone codec state across turns and activation gaps on the socket. For replies, start fresh encoder/decoder state at the first `speaking` for each
+`turn_id`; further speech in the same turn keeps its state. Reconnect creates fresh state in both directions, including for a turn already running. Final
+partial frames are zero-padded; flush encoder delay so the last speech samples arrive before `turn_done`. A malformed, non-mono, or non-20-ms input packet
+closes with `4400 bad_audio`. Playback, barge-in, mute, and standby follow the same rules for both formats. References to PCM below describe the
 samples before encoding or after decoding; binary messages use `ready`'s format.
 
-Reconnect with the same API key and names to continue the device's conversation.
-Do not automatically resend an utterance whose outcome is unknown: its actions
-may already have happened.
+Reconnect with the same credential and names to continue the device's conversation.
+Do not automatically resend an utterance whose outcome is unknown: its actions may already have happened.
 
 | close or error | what to do |
 |---|---|
@@ -198,21 +192,16 @@ All are JSON text frames:
 | `{"type": "controls", "muted": false, "volume": 0.4}` | The device's microphone mute and playback volume, after `ready` and whenever either changes; see section 12. |
 | `{"type": "approval_response", "approval_id": "...", "choice": "once"}` | Answer a pending approval from a screen with one of its `choices`; see "Approvals" in section 4. |
 
-Every control frame has a `type`. To end the session, close the socket: the
-device's conversation and its history are kept for reconnection, and a turn
-still running finishes without being spoken ("Catching up", section 4). To stop
-that turn as well, send `cancel` before closing.
+Every control frame has a `type`. To end the session, close the socket: the device's conversation and its history are kept for reconnection, and a turn
+still running finishes without being spoken ("Catching up", section 4). To stop that turn as well, send `cancel` before closing.
 
 `cancel` only kills the current turn; the socket and conversation carry on. Use
-it when the user hits the action button. Nothing heard is a `cancel`: neither the
-assistant's wake word nor the `cancel` wake word cancels a turn. A wake word
-heard during a turn is reported with `heard` (section 4, "A wake word heard
-during a turn").
+it when the user hits the action button. Nothing heard is a `cancel`: neither the assistant's wake word nor the `cancel` wake word cancels a turn. A wake word
+heard during a turn is reported with `heard` (section 4, "A wake word heard during a turn").
 
 ### What a control frame accepts
 
-A frame the server cannot use never closes the connection, with one exception:
-a bad Opus packet.
+A frame the server cannot use never closes the connection, with one exception: a bad Opus packet.
 
 | Sent | Result |
 |---|---|
@@ -244,29 +233,23 @@ Binary PCM while the control is held, then on release:
 {"type":"endpointing","on":true,"commit":true}
 ```
 
-While endpointing is off the server does not endpoint on silence or Smart Turn;
-a pause mid-sentence remains part of the same request, and only `commit` ends
-it. `commit` submits the audio already sent; an `on` in the same frame takes
-effect after that audio, so it cannot cut the held utterance short. `on` stays
-as last set until the device changes it, and each connection starts with
-endpointing on. The utterance cap still applies as a memory backstop.
+While endpointing is off the server does not endpoint on silence or Smart Turn; a pause mid-sentence remains part of the same request, and only `commit` ends
+it. `commit` submits the audio already sent; an `on` in the same frame takes effect after that audio, so it cannot cut the held utterance short. `on` stays
+as last set until the device changes it, and each connection starts with endpointing on. The utterance cap still applies as a memory backstop.
 
-Quick taps and wake-word turns use normal endpointing. Send no PCM while the
-control is released, including while the reply plays, unless the turn's ending
+Quick taps and wake-word turns use normal endpointing. Send no PCM while the control is released, including while the reply plays, unless the turn's ending
 opens an activation ("Handling `turn_done.next_action`", section 4). Barge-in, `cancel`, and
 every other frame keep their usual meaning, and `commit` with no utterance in progress is ignored.
 
 ### Commands
 
-A chat user types commands such as `/new`. An app gives the person the same
-reach with a control, such as a "New conversation" button, that names one:
+A chat user types commands such as `/new`. An app gives the person the same reach with a control, such as a "New conversation" button, that names one:
 
 ```json
 {"type":"command","name":"new"}
 ```
 
-`name` is the command without a leading slash. `args` is an array of strings,
-one per argument. Omit it for no arguments, the same as `[]`:
+`name` is the command without a leading slash. `args` is an array of strings, one per argument. Omit it for no arguments, the same as `[]`:
 
 ```json
 {"type":"command","name":"title","args":["Kitchen timers"]}
@@ -285,11 +268,9 @@ the next voice submission (section 11). The reply uses the same frame plus the c
 {"type":"command","name":"new","reply":"Started a new conversation."}
 ```
 
-`reply` is text to show, not to speak. Any command the server's Hermes runs
-for a chat user can be named.
+`reply` is text to show, not to speak. Any command the server's Hermes runs for a chat user can be named.
 
-To learn which those are, for a command menu, send `{"type":"commands"}`. The
-server answers with every command a chat can run, in Hermes's own order:
+To learn which those are, for a command menu, send `{"type":"commands"}`. The server answers with every command a chat can run, in Hermes's own order:
 
 ```json
 {"type":"commands","commands":[
@@ -306,24 +287,17 @@ server answers with every command a chat can run, in Hermes's own order:
 | `args_hint` | How the command reads `args`, for display: `<x>` is required, `[x]` optional, `a\|b` a choice. Empty when it takes none. |
 | `subcommands` | Values the first argument may take, for completion. Often empty. |
 
-Hermes has no stricter description of arguments than `args_hint`; each command
-validates its arguments and returns its own explanation when they are wrong.
+Hermes has no stricter description of arguments than `args_hint`; each command validates its arguments and returns its own explanation when they are wrong.
 Commands that only run in a terminal are not listed. The list is the same for every device, like
-Hermes's Telegram command menu: when the server's slash-command access settings
-keep a command from a device, it is still listed, and running it brings Hermes's
-refusal back in `reply`. The list can change when the server's
-Hermes is updated; ask again after each `ready` rather than storing it.
+Hermes's Telegram command menu: when the server's slash-command access settings keep a command from a device, it is still listed, and running it brings Hermes's
+refusal back in `reply`. The list can change when the server's Hermes is updated; ask again after each `ready` rather than storing it.
 
 A command that starts a new conversation, `new` or its alias `reset`, needs nothing special from the
 app. After the command changes the conversation and the server answers, it closes the connection with
-`4410 conversation_changed`. The app reconnects as it would after any drop, and
-`ready` comes back with `new_session: true`, which is where it clears its view
-("Catching up", section 4). The earlier conversation is not deleted; it stays
-in Hermes's history. Other commands, such as `title`, leave the connection
-open.
+`4410 conversation_changed`. The app reconnects as it would after any drop, and `ready` comes back with `new_session: true`, which is where it clears its view
+("Catching up", section 4). The earlier conversation is not deleted; it stays in Hermes's history. Other commands, such as `title`, leave the connection open.
 
-A command that did not run is answered with `error` in place of `reply`, and
-nothing changes:
+A command that did not run is answered with `error` in place of `reply`, and nothing changes:
 
 ```json
 {"type":"command","name":"/new","error":"bad_command"}
@@ -335,8 +309,7 @@ nothing changes:
 | `unknown_command` | Hermes has no command by that name that runs outside a terminal. |
 | `failed` | The server did not accept the command, or it did not finish. |
 
-A command Hermes refuses after it runs, such as one the access settings keep
-from this device or one given bad `args`, is not an error here: its refusal
+A command Hermes refuses after it runs, such as one the access settings keep from this device or one given bad `args`, is not an error here: its refusal
 comes back in `reply`.
 
 Countdowns are unaffected by a command.
@@ -365,10 +338,8 @@ Countdowns are unaffected by a command.
 The `current_model` frame reports the session selection (section 11). Turn liveness is the repeated `thinking` frame; there is no
 separate keep-alive frame. Ignore a frame type you do not recognize.
 
-Reply PCM arrives at about playback speed: the first audio is sent immediately,
-then the server stays at most about 1.5 s ahead of real-time playback. Keep
-reading the socket while you play. A buffer of 1.5 s plus network jitter never
-has to stop reading, so `interrupted`, `turn_done`, and pings reach you without
+Reply PCM arrives at about playback speed: the first audio is sent immediately, then the server stays at most about 1.5 s ahead of real-time playback. Keep
+reading the socket while you play. A buffer of 1.5 s plus network jitter never has to stop reading, so `interrupted`, `turn_done`, and pings reach you without
 waiting behind queued audio.
 
 ### Client diagnostics
@@ -385,39 +356,29 @@ Return a fresh snapshot with the same `request_id`:
 {"type":"client_diagnostics","request_id":"diag-1","version":"1.2.3","build":"145","platform":"macos","diagnostics":{"state":"listening","muted":false,"conversation_window":"hidden"}}
 ```
 
-Always include the running app's `version` and `build` as nonempty strings, read
-from its installed package or firmware, not a release lookup. `diagnostics` is
+Always include the running app's `version` and `build` as nonempty strings, read from its installed package or firmware, not a release lookup. `diagnostics` is
 an object; `platform` is an optional nonempty string. Include the client's connection,
-microphone, wake detection, playback and window state where applicable, plus
-recent bounded diagnostic events already collected by the app. Omit unavailable
-measurements rather than inventing values. Report collection failure with the
-same `request_id` and a nonempty `error` string instead of a snapshot:
+microphone, wake detection, playback and window state where applicable, plus recent bounded diagnostic events already collected by the app. Omit unavailable
+measurements rather than inventing values. Report collection failure with the same `request_id` and a nonempty `error` string instead of a snapshot:
 
 ```json
 {"type":"client_diagnostics","request_id":"diag-1","error":"Microphone diagnostics unavailable."}
 ```
 
 The response is at most 32 KiB of UTF-8 JSON. Exclude credentials, authentication
-headers, audio, transcript text, assistant reply text and other message content.
-This request reads existing diagnostics; it does not enable recording, change
-settings, reconnect, or interrupt the exchange. It works without telemetry export
-being configured. Answer on the socket that received the request; do not send
+headers, audio, transcript text, assistant reply text and other message content. This request reads existing diagnostics; it does not enable recording, change
+settings, reconnect, or interrupt the exchange. It works without telemetry export being configured. Answer on the socket that received the request; do not send
 unsolicited snapshots or carry a pending response to a replacement connection.
 
 ### Microphone streaming and barge-in
 
-Sending microphone audio for barge-in during thinking, playback, and speaker
-drain is optional throughout this spec. The client chooses per turn (push to
-talk) or for the whole client (half duplex, recommended without beamforming).
-No silence packets are needed when it sends no audio. Keep local wake detection
+Sending microphone audio for barge-in during thinking, playback, and speaker drain is optional throughout this spec. The client chooses per turn (push to
+talk) or for the whole client (half duplex, recommended without beamforming). No silence packets are needed when it sends no audio. Keep local wake detection
 running and report detections with `heard`.
 
-Wake-word detection is **client-side**. Before a wake activation, keep the
-microphone local; an open socket and `ready` do not start upstream audio.
-On detection, send `wake` and buffer all microphone audio while waiting up
-to **1000 ms** for the matching decision. Retain the detector's available
-pre-roll and every sample during the wait so the start of the utterance is
-not lost. On a grant or timeout, send that buffer once, in capture order, then stream
+Wake-word detection is **client-side**. Before a wake activation, keep the microphone local; an open socket and `ready` do not start upstream audio.
+On detection, send `wake` and buffer all microphone audio while waiting up to **1000 ms** for the matching decision. Retain the detector's available
+pre-roll and every sample during the wait so the start of the utterance is not lost. On a grant or timeout, send that buffer once, in capture order, then stream
 live PCM continuously for the rest of the activation. Include silence.
 
 | client state or event | microphone transport and server use |
@@ -432,51 +393,36 @@ live PCM continuously for the rest of the activation. Include silence.
 | Activation ends / returns to wake detection | Stop upstream PCM and resume local wake detection; keep the socket available for outbound conversation events. |
 | Explicit user mute or closed session | Stop sending PCM; server-side barge-in is unavailable. |
 
-Microphone input remains available after request endpointing. When the server
-accepts further user speech during thinking, speaking, or playback drain, it
-interrupts the old reply, preserves the new utterance, and transcribes it as a
-continuation in the same conversation. The original request remains context.
-Do not require another wake word or make the user repeat the interruption.
-Playback echo rejection remains the server's responsibility; clients should
-provide clean microphone audio without suppressing user speech. Send it at the
-level it was captured: no automatic gain control and no fixed digital gain on
-the upstream path. Echo cancellation, lossless format conversion and analog
-preamp settings are allowed; a wake word engine that needs another level changes
+Microphone input remains available after request endpointing. When the server accepts further user speech during thinking, speaking, or playback drain, it
+interrupts the old reply, preserves the new utterance, and transcribes it as a continuation in the same conversation. The original request remains context.
+Do not require another wake word or make the user repeat the interruption. Playback echo rejection remains the server's responsibility; clients should
+provide clean microphone audio without suppressing user speech. Send it at the level it was captured: no automatic gain control and no fixed digital gain on
+the upstream path. Echo cancellation, lossless format conversion and analog preamp settings are allowed; a wake word engine that needs another level changes
 only its own copy. The server handles level ([audio.md](audio.md)).
 
 ### Barge-in and cancellation
 
-Barge-in yields the floor to the user. For example, after “turn on the light”,
-the user may add “and make it warm white” while the reply is thinking. Expect
-`interrupted` and `turn_done` without `next_action` for the old turn,
-then a new reply turn for the additional instruction (and a `transcript` if enabled). The
+Barge-in yields the floor to the user. For example, after “turn on the light”, the user may add “and make it warm white” while the reply is thinking. Expect
+`interrupted` and `turn_done` without `next_action` for the old turn, then a new reply turn for the additional instruction (and a `transcript` if enabled). The
 new turn uses the same conversation and includes the original request as context.
 
-If the old reply had finished but none of it had played, it is not lost: it
-arrives first as a server-started reply turn (it carries `event_id`, and
+If the old reply had finished but none of it had played, it is not lost: it arrives first as a server-started reply turn (it carries `event_id`, and
 `next_action` is absent), then the reply to the additional instruction.
 
-The words that follow the assistant's wake word during an activation, such as
-"Hey Arya, actually make it the kitchen" while the reply plays, are barge-in
-like any other speech: the device is already streaming, and the server hears
-them, interrupts the reply, and answers what follows. Do not send `cancel` and
-do not send another `wake`. A wake word that cancelled the turn would throw that
-request away and make the person say the wake word twice. The same goes for
-"cancel", "stop", or "never mind" said during a turn: they are speech to the
-server, and the assistant stops.
+The words that follow the assistant's wake word during an activation, such as "Hey Arya, actually make it the kitchen" while the reply plays, are barge-in
+like any other speech: the device is already streaming, and the server hears them, interrupts the reply, and answers what follows. Do not send `cancel` and
+do not send another `wake`. A wake word that cancelled the turn would throw that request away and make the person say the wake word twice. The same goes for
+"cancel", "stop", or "never mind" said during a turn: they are speech to the server, and the assistant stops.
 
-Explicit `cancel` stops the matching turn. Whether its request is already a
-message of the conversation depends on when it lands ("User and assistant
+Explicit `cancel` stops the matching turn. Whether its request is already a message of the conversation depends on when it lands ("User and assistant
 transcripts" below):
 
 ```json
 {"type":"cancel","turn_id":"turn-1"}
 ```
 
-A stale targeted cancel cannot stop a newer turn. An untargeted
-`{"type":"cancel"}` also abandons a capture in progress: the audio is dropped,
-and when no turn is running no frame answers it. The connection and
-conversation remain usable.
+A stale targeted cancel cannot stop a newer turn. An untargeted `{"type":"cancel"}` also abandons a capture in progress: the audio is dropped,
+and when no turn is running no frame answers it. The connection and conversation remain usable.
 
 ### Frame order when a turn is cut
 
@@ -541,50 +487,36 @@ Speech after `turn_done`, while the reply is still playing:
 ← {"type":"turn_done","turn_id":"A"}
 ```
 
-Local echo cancellation may clean the signal, but must preserve user speech.
-Unmuting lands in standby ("Handling `turn_done.next_action`"); never replay
+Local echo cancellation may clean the signal, but must preserve user speech. Unmuting lands in standby ("Handling `turn_done.next_action`"); never replay
 audio accumulated while muted.
 
-Muting while listening commits what was already said: stop microphone capture,
-send all audio already captured in order, then send
-`{"type":"endpointing","commit":true}` before
-stopping upstream audio. This ends the utterance without waiting for more
-silence. With Opus, finish the partial packet and flush encoder delay before
-`commit`. The server ignores a commit with nothing said. Backgrounding and
+Muting while listening commits what was already said: stop microphone capture, send all audio already captured in order, then send
+`{"type":"endpointing","commit":true}` before stopping upstream audio. This ends the utterance without waiting for more
+silence. With Opus, finish the partial packet and flush encoder delay before `commit`. The server ignores a commit with nothing said. Backgrounding and
 muting in standby or during a reply do not send `commit`.
 
-On `interrupted`, stop and discard queued reply audio for that turn, then report
-the state you move to. `turn_done` means the server finished sending, not that
-playback drained. Leaving `speaking` says playback finished or was discarded,
-not that a person heard the reply.
-Keep streaming until the reply's audio has drained, so the person can still
-interrupt it. Report the state for the old turn's playback only; it must not
-discard a continuation. A bounded playback-tail timeout handles a missing
-report.
+On `interrupted`, stop and discard queued reply audio for that turn, then report the state you move to. `turn_done` means the server finished sending, not that
+playback drained. Leaving `speaking` says playback finished or was discarded, not that a person heard the reply.
+Keep streaming until the reply's audio has drained, so the person can still interrupt it. Report the state for the old turn's playback only; it must not
+discard a continuation. A bounded playback-tail timeout handles a missing report.
 
 ### A wake word heard during a turn
 
-A device that detects wake words keeps detecting them during a turn and while
-an activation is open. When it hears the assistant's wake word or the `cancel`
+A device that detects wake words keeps detecting them during a turn and while an activation is open. When it hears the assistant's wake word or the `cancel`
 wake word (section 10) then, it sends:
 
 ```json
 {"type":"heard","wake_word":"Hey Arya"}
 ```
 
-`wake_word` is the exact phrase detected, as in `wake` (section 8); for the
-`cancel` wake word it is `"cancel"`. The device reports whatever it heard: it
-does not wake, claim or cancel for it. `heard` is neither `cancel` nor barge-in:
-the server records it, and the turn carries on unchanged. No frame answers it.
-The server may hold a turn against interruption by microphone audio; in such a
-turn `heard` is how the person's voice interrupts, and `interrupted` follows it.
-It is mostly for half-duplex devices, where the server cannot hear the person
-while a reply plays.
+`wake_word` is the exact phrase detected, as in `wake` (section 8); for the `cancel` wake word it is `"cancel"`. The device reports whatever it heard: it
+does not wake, claim or cancel for it. `heard` is neither `cancel` nor barge-in: the server records it, and the turn carries on unchanged. No frame answers it.
+The server may hold a turn against interruption by microphone audio; in such a turn `heard` is how the person's voice interrupts, and `interrupted` follows it.
+It is mostly for half-duplex devices, where the server cannot hear the person while a reply plays.
 
 ### The turn's state
 
-The `state` frame goes both ways. During a turn the server says which state to
-show, each time it changes:
+The `state` frame goes both ways. During a turn the server says which state to show, each time it changes:
 
 ```json
 {"type":"state","turn_id":"turn-42","state":"listening"}
@@ -596,36 +528,26 @@ show, each time it changes:
 | `speaking` | Speech is about to play: the reply, or a spoken approval question. |
 | `listening` | The turn is waiting on the person and the server is listening for them, such as for an approval answer once its question has played. |
 
-Show the latest `state` of the active turn. A state that arrives while reply
-audio is still playing takes effect when that audio has drained. A `state` for a
-new `turn_id` starts that turn, as `thinking` or `speaking` would; ignore one for
-a completed, cancelled, or stale turn.
+Show the latest `state` of the active turn. A state that arrives while reply audio is still playing takes effect when that audio has drained. A `state` for a
+new `turn_id` starts that turn, as `thinking` or `speaking` would; ignore one for a completed, cancelled, or stale turn.
 
-Nothing else changes the state during a turn: `thinking` frames carry liveness
-and counters, approval frames open and close the on-screen box, and `speaking`
-marks where the audio begins. What follows `turn_done` is in the table
-under "Handling `turn_done.next_action`". States the device
-knows by itself, such as
+Nothing else changes the state during a turn: `thinking` frames carry liveness and counters, approval frames open and close the on-screen box, and `speaking`
+marks where the audio begins. What follows `turn_done` is in the table under "Handling `turn_done.next_action`". States the device knows by itself, such as
 connecting, arbitrating, or muted, are the device's own (`animations.md`).
 
-The device sends `state` back each time the state it shows changes, with the
-same shape:
+The device sends `state` back each time the state it shows changes, with the same shape:
 
 ```json
 {"type":"state","turn_id":"turn-42","state":"listening"}
 ```
 
-`state` is one of the states in `animations.md` that the device has entered.
-Give the `turn_id` of the turn the change belongs to, and omit it for a change
-outside a turn, such as returning to standby after a quiet period. Leaving
-`speaking` is how the server knows the turn's audio has played or been
-discarded: until then it keeps rejecting the reply's echo, and it holds the
-next server-started reply.
+`state` is one of the states in `animations.md` that the device has entered. Give the `turn_id` of the turn the change belongs to, and omit it for a change
+outside a turn, such as returning to standby after a quiet period. Leaving `speaking` is how the server knows the turn's audio has played or been
+discarded: until then it keeps rejecting the reply's echo, and it holds the next server-started reply.
 
 ### Handling `thinking`
 
-The server sends `thinking` at turn start, then approximately every **5 seconds**
-until the turn ends, including agent/TTS waits and speech:
+The server sends `thinking` at turn start, then approximately every **5 seconds** until the turn ends, including agent/TTS waits and speech:
 
 ```json
 {"type": "thinking", "turn_id": "turn-42", "tool_calls": 3, "reasoning_tokens": 2400}
@@ -642,60 +564,45 @@ Both counters are measured for this turn and reset for each turn:
   unavailable; `0` is a measured zero. The count is updated when a model call
   finishes, so it can lag during a long call and can increase while speaking.
 
-The initial frame has `tool_calls: 0` and `reasoning_tokens: null`. Replies
-prepared without an agent run report `tool_calls: 0` and `reasoning_tokens: null`.
-No tool names, arguments, results, or reasoning text are included. When tracing
-is active, frames also carry the turn's `traceparent`.
+The initial frame has `tool_calls: 0` and `reasoning_tokens: null`. Replies prepared without an agent run report `tool_calls: 0` and `reasoning_tokens: null`.
+No tool names, arguments, results, or reasoning text are included. When tracing is active, frames also carry the turn's `traceparent`.
 
-The first `thinking` starts the turn even without a preceding user `transcript`.
-Mark the turn active. Repeated frames with the same active
-`turn_id` update the count and refresh the inactivity timer; preserve any existing
-speaking/playback state. Do not treat them as new turns or restart playback.
-Ignore late frames for completed/cancelled turns and stale IDs. An unfamiliar ID
-may start a server-originated turn as described in section 9.
+The first `thinking` starts the turn even without a preceding user `transcript`. Mark the turn active. Repeated frames with the same active
+`turn_id` update the count and refresh the inactivity timer; preserve any existing speaking/playback state. Do not treat them as new turns or restart playback.
+Ignore late frames for completed/cancelled turns and stale IDs. An unfamiliar ID may start a server-originated turn as described in section 9.
 
-During an active activation, keep sending microphone PCM so the server can
-accept a continuation. UI state and microphone transport are independent.
+During an active activation, keep sending microphone PCM so the server can accept a continuation. UI state and microphone transport are independent.
 
 Arm an inactivity timer on the initial `thinking` if `transcript` has not already
 armed it. Refresh it on repeated frames for the active turn. Allow more than five
 seconds plus network/scheduling delays (for example, 15 seconds). Record frames in
 the turn trace when tracing is enabled. A short turn may send only the initial frame.
-An unchanged count still indicates turn liveness, not proof that model/tool work
-has advanced.
+An unchanged count still indicates turn liveness, not proof that model/tool work has advanced.
 
-The server ends a turn that makes no progress for `turn_timeout_seconds`
-(default 120 seconds) with an `error` and `turn_done`. Progress is a tool call
+The server ends a turn that makes no progress for `turn_timeout_seconds` (default 120 seconds) with an `error` and `turn_done`. Progress is a tool call
 starting or finishing, a model call, reply text, reply audio, or waiting on a
 pending approval; a turn that keeps working is not cut off. Repeated `thinking` frames are liveness, not
-progress: they never extend this limit, and any absolute client turn limit
-stays independent of them.
-The server stops these updates before terminal `interrupted`, `error`, or
-`turn_done` frames and on disconnect. Network delays can still deliver an old
+progress: they never extend this limit, and any absolute client turn limit stays independent of them.
+The server stops these updates before terminal `interrupted`, `error`, or `turn_done` frames and on disconnect. Network delays can still deliver an old
 frame after local cancellation, so check its turn ID before refreshing timers.
 Continue handling `speaking`, PCM, `interrupted`, `error`, and `turn_done` normally.
 
 ### Approvals
 
-When the assistant needs permission before it acts, the turn waits. The server
-plays the `approval` tone, asks out loud with a short summary, and also sends:
+When the assistant needs permission before it acts, the turn waits. The server plays the `approval` tone, asks out loud with a short summary, and also sends:
 
 ```json
 {"type":"approval_request","turn_id":"turn-42","approval_id":"approval-7","summary":"Arya wants to open a network connection to the Kitchen speaker to read its logs. Okay?","command":"nc 10.0.4.17 6053","choices":["once","session","always","deny"]}
 ```
 
-`thinking` frames continue while it waits. The person can answer by voice on any
-device; the client does nothing special for that, since it already sends
+`thinking` frames continue while it waits. The person can answer by voice on any device; the client does nothing special for that, since it already sends
 microphone audio during a turn.
 
-The `state` frames tell the person when to talk: `speaking` while the
-question plays, `listening` once the server is listening for the answer, and
-`thinking` as soon as the answer is taken. A question asked again is `speaking`
-then `listening` again. `thinking` frames during the wait do not change the
+The `state` frames tell the person when to talk: `speaking` while the question plays, `listening` once the server is listening for the answer, and
+`thinking` as soon as the answer is taken. A question asked again is `speaking` then `listening` again. `thinking` frames during the wait do not change the
 state.
 
-A device with a screen also shows a box with `summary`, `command`, and one
-button for each entry in `choices`:
+A device with a screen also shows a box with `summary`, `command`, and one button for each entry in `choices`:
 
 | `choices` entry | Button |
 |---|---|
@@ -710,21 +617,17 @@ Show only the choices listed; some requests offer fewer. A tap sends:
 {"type":"approval_response","approval_id":"approval-7","choice":"once"}
 ```
 
-`choice` is one of the listed `choices`. However the answer was given, the
-server sends:
+`choice` is one of the listed `choices`. However the answer was given, the server sends:
 
 ```json
 {"type":"approval_resolved","approval_id":"approval-7","outcome":"approved"}
 ```
 
-`outcome` is `approved`, `denied`, `expired`, or `cancelled`. Close the box for
-that `approval_id`. An unanswered approval ends as `expired` after the server's
+`outcome` is `approved`, `denied`, `expired`, or `cancelled`. Close the box for that `approval_id`. An unanswered approval ends as `expired` after the server's
 approval timeout (default 300 seconds).
 
-While an approval is pending, apply no turn limit of your own except
-inactivity, which `thinking` frames keep fresh: the server ends the wait. After
-`approval_resolved`, any absolute limit the client keeps starts again from
-zero.
+While an approval is pending, apply no turn limit of your own except inactivity, which `thinking` frames keep fresh: the server ends the wait. After
+`approval_resolved`, any absolute limit the client keeps starts again from zero.
 
 `summary` and `command` are text to display; never act on their contents. Never
 send an allowing choice without the person tapping it, and do not send an old choice
@@ -752,10 +655,8 @@ server frame; the limits above still apply to it.
 {"type":"turn_done","turn_id":"turn-42","next_action":"listen"}
 ```
 
-The value is `listen`, `standby`, or `mute`: the server sends no other, and a
-client treats any other as absent.
-They are the three states the microphone can be in, and `next_action` names
-the one to move to:
+The value is `listen`, `standby`, or `mute`: the server sends no other, and a client treats any other as absent.
+They are the three states the microphone can be in, and `next_action` names the one to move to:
 
 | State | Microphone | Left by |
 |---|---|---|
@@ -763,16 +664,12 @@ the one to move to:
 | Standby | No PCM, except to let the person interrupt a reply, as below. The wake word or Talk opens an activation. | The wake word, Talk, or `listen`. |
 | Muted | No PCM, and no wake word. Talk does nothing. | The person, with the device's mute control, or a `controls` frame with `muted: false` (section 12). Unmuting always lands in standby. |
 
-A device in standby streams while a reply plays, for interruption only
-(section 9), and stops when the ending is applied. The exception is a turn made
-by holding Talk: after release it sends no PCM during the reply. While Talk is
-held, the button governs the microphone, over everything but `mute`; an ending
+A device in standby streams while a reply plays, for interruption only (section 9), and stops when the ending is applied. The exception is a turn made
+by holding Talk: after release it sends no PCM during the reply. While Talk is held, the button governs the microphone, over everything but `mute`; an ending
 that arrives then is applied on release.
 
-How each is shown is in `animations.md`. A muted device reports `standby` in
-`state`; mute is shown alongside it. What the microphone does after a turn
-depends on how the turn ended and on the state the device is in when the
-ending is applied:
+How each is shown is in `animations.md`. A muted device reports `standby` in `state`; mute is shown alongside it. What the microphone does after a turn
+depends on how the turn ended and on the state the device is in when the ending is applied:
 
 | The turn ended with | Listening | In standby | Muted |
 |---|---|---|---|
@@ -784,12 +681,10 @@ ending is applied:
 | `interrupted`, then `turn_done`, after this device's `cancel` or new-session command | Stay listening. | Stay in standby. | Stay muted. |
 | `interrupted`, then `turn_done`, with neither from this device: the person spoke | Stay listening; the continuation follows. | Listen; the continuation follows. | Stay muted. |
 
-Apply `mute` on receipt: the reply keeps playing with the microphone already
-off. Apply every other row once the turn's audio has drained or been discarded.
+Apply `mute` on receipt: the reply keeps playing with the microphone already off. Apply every other row once the turn's audio has drained or been discarded.
 Then report the state you are in.
 
-Muting is the same whoever asks: the device's own control, `mute` on a
-`turn_done`, or a `controls` frame (section 12). It ends the exchange. Nothing a
+Muting is the same whoever asks: the device's own control, `mute` on a `turn_done`, or a `controls` frame (section 12). It ends the exchange. Nothing a
 turn sends unmutes; only a `controls` frame with `muted: false` does. `cancel` alone leaves the
 microphone as it is, including a `cancel` the device sends for a timeout of its
 own. A Stop control the person presses is `cancel` and then standby; only a
@@ -898,7 +793,7 @@ relaunched, is caught up when it connects. Send the `message_id` of the last tra
 it has shown as `after` in `start`:
 
 ```json
-{"type":"start","key":"<API_SERVER_KEY>","input_rate":16000,"output_rate":24000,
+{"type":"start","key":"<KEY>","input_rate":16000,"output_rate":24000,
  "assistant_name":"Arya","device_name":"Darrell's iPhone","transcripts":true,"after":"m-122"}
 ```
 
@@ -1070,7 +965,7 @@ Without `wake_word_format`, `ready` has no `wake_word` and the server never
 sends `set_wake_word`.
 
 Fetch a model with `GET` on the server's host and port, with
-`Authorization: Bearer <API_SERVER_KEY>`. `sha256` is the hash of the file at
+`Authorization: Bearer <KEY>`. `sha256` is the hash of the file at
 `url`. For microWakeWord, also fetch the manifest's model file, resolving it
 relative to the manifest URL and using the same key. Cache downloads by
 `sha256`; reuse a cached model when its hash matches. If no download is
