@@ -3,6 +3,54 @@
 Server responsibilities behind the [client contract](client.md).
 What the server records is defined in [server tracing](server_tracing.md).
 
+## OAuth voice credentials
+
+Implement the RFC 8628 device authorization grant using Authlib's device endpoint
+and grant, integrated with aiohttp. The public client is `arya`, with authentication
+method `none`, the device-code grant only, and no requested scopes. All issued tokens
+have voice access, including existing commands/tools, using any device name.
+Keep profile-API-key authentication through the existing loopback capabilities probe.
+
+Serve `POST /v1/audio/oauth/device_authorization` and `POST /v1/audio/oauth/token`.
+Use standard form-encoded requests, JSON token/error responses, and no-store headers.
+Codes live for 900 seconds; polling starts at five seconds and follows RFC 8628 backoff.
+Consume approved device codes once. Pending grants are memory-only and bounded to 256;
+unfinished onboarding restarts after a gateway restart. Retain expired grants for at
+most another 900 seconds to report `expired_token`, reclaiming them on new requests.
+Limit creation and administration to ten attempts per minute per peer; token requests
+to 120 per minute per peer, in addition to each grant's polling interval. Rate-limit
+buckets are bounded to 1024. Rate-limit refusals return HTTP 429 with `Retry-After: 60`.
+
+The verification page at `/v1/audio/link` requires explicit approval or denial of the
+short code and accepts a credential label. Decisions (`POST /v1/audio/link`), listing
+(`GET /v1/audio/link/credentials`), and revocation
+(`DELETE /v1/audio/link/credentials/{id}`) require the profile API key as Bearer auth.
+Decisions and revocations require `X-Converse-Device: 1`; reject foreign Origin headers.
+Keep the key in page memory only. Serve a restrictive CSP, block framing, and send no
+referrer. OAuth and browser endpoints require TLS, including through a loopback TLS
+proxy that overwrites `X-Forwarded-Proto` and preserves Host. Do not trust that header
+from remote peers. A reverse proxy must prevent direct external access to its backend.
+
+Persist a random 256-bit HS256 signing secret, unique issuer, and credential records in
+profile-local `plugin-data/hermes-converse/credentials.db`, permission 0600. Store only
+credential IDs and JSON attributes (label, creation and last-use timestamps), never raw
+JWTs. Preserve unknown attributes during updates. JWTs require issuer, voice audience,
+subject (credential ID), issue time and unique token ID; use fixed HS256 validation.
+They have no fixed expiration or refresh token. A valid signature also requires an
+active credential record; revoke it after 365 days without authenticated use. Update
+last use at most once per minute. Active sockets count as use and are checked each minute.
+Credential listing removes inactive expired records. Manual revocation deletes the
+record and closes its sockets with 4401; it does not delete conversations or history.
+
+Accept voice JWTs only on the voice WebSocket and wake-model downloads. Administrative
+routes still probe the API server's profile key. Obtain JWT clients' model catalogs via
+Hermes's `load_picker_context` and `build_model_options_payload`, with unconfigured
+providers excluded and refresh disabled, then apply the existing public catalog filter.
+Never log tokens, device codes, user codes, signing secrets, or profile API keys.
+All short database, library and inventory operations run off the event loop; network
+requests and timers remain async. Back up the credential database with the profile;
+losing it requires clients to repeat onboarding.
+
 ## Voice session instructions
 
 Before sending `ready`, read `CONVERSE.md` from the active Hermes profile. When missing, create

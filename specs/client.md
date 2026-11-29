@@ -39,6 +39,10 @@ keep `device_code` private. Poll `/v1/audio/oauth/token` with
 `slow_down`, add five seconds to the interval; on timeout, double it. Stop on
 other errors. The code expires after 15 minutes and can be redeemed once.
 
+```json
+{"device_code":"<private-code>","user_code":"WDJB-MJHT","verification_uri":"https://voice.example/v1/audio/link","expires_in":900,"interval":5}
+```
+
 Successful approval returns `{"access_token":"<JWT>","token_type":"Bearer"}`.
 Store the token securely and treat it as opaque. It has no fixed expiration or
 refresh token; it is revoked after one year without authenticated use or when

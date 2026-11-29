@@ -23,7 +23,7 @@ from .auth import verify_api_key
 from .device_credentials import CredentialStore
 
 OAUTH_PREFIX = "/v1/audio/oauth"
-DEVICE_PAGE = "/v1/audio/device"
+DEVICE_PAGE = "/v1/audio/link"
 NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
 
 
