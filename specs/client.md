@@ -30,7 +30,7 @@ client_id=arya
 ```
 
 ```json
-{"device_code":"<private-code>","user_code":"WDJB-MJHT","verification_uri":"https://voice.example/v1/audio/device","expires_in":900,"interval":5}
+{"device_code":"<private-code>","user_code":"WDJB-MJHT","verification_uri":"https://voice.example/v1/audio/link","expires_in":900,"interval":5}
 ```
 
 Show or speak `verification_uri` and `user_code`, never `device_code`. The person opens the page, enters the code and profile API key, and explicitly approves or

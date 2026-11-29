@@ -21,10 +21,10 @@ Limit creation and administration to ten attempts per minute per peer; token req
 to 120 per minute per peer, in addition to each grant's polling interval. Rate-limit
 buckets are bounded to 1024. Rate-limit refusals return HTTP 429 with `Retry-After: 60`.
 
-The verification page at `/v1/audio/device` requires explicit approval or denial of the
-short code and accepts a credential label. Decisions (`POST /v1/audio/device`), listing
-(`GET /v1/audio/device/credentials`), and revocation
-(`DELETE /v1/audio/device/credentials/{id}`) require the profile API key as Bearer auth.
+The verification page at `/v1/audio/link` requires explicit approval or denial of the
+short code and accepts a credential label. Decisions (`POST /v1/audio/link`), listing
+(`GET /v1/audio/link/credentials`), and revocation
+(`DELETE /v1/audio/link/credentials/{id}`) require the profile API key as Bearer auth.
 Decisions and revocations require `X-Converse-Device: 1`; reject foreign Origin headers.
 Keep the key in page memory only. Serve a restrictive CSP, block framing, and send no
 referrer. OAuth and browser endpoints require TLS, including through a loopback TLS

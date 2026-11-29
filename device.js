@@ -26,13 +26,13 @@ async function action(button, run) {
 }
 for (const [id, approved] of [["approve", true], ["deny", false]]) {
   element(id).addEventListener("click", event => action(event.target, async () => {
-    await api("/v1/audio/device", "POST", {user_code: element("code").value,
+    await api("/v1/audio/link", "POST", {user_code: element("code").value,
       label: element("label").value, approved});
     element("status").textContent = approved ? "Approved. Return to your voice client." : "Request denied.";
   }));
 }
 async function listCredentials() {
-  const data = await api("/v1/audio/device/credentials");
+  const data = await api("/v1/audio/link/credentials");
   element("credentials").replaceChildren();
   for (const credential of data.credentials) {
     const item = document.createElement("li");
@@ -41,7 +41,7 @@ async function listCredentials() {
     button.type = "button";
     button.textContent = "Revoke";
     button.addEventListener("click", () => action(button, async () => {
-      await api(`/v1/audio/device/credentials/${encodeURIComponent(credential.id)}`, "DELETE");
+      await api(`/v1/audio/link/credentials/${encodeURIComponent(credential.id)}`, "DELETE");
       item.remove();
       element("status").textContent = "Credential revoked. Its voice connections are closed.";
     }));
