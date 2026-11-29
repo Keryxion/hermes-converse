@@ -30,10 +30,10 @@ client_id=arya
 ```
 
 ```json
-{"device_code":"<private-code>","user_code":"WDJB-MJHT","verification_uri":"https://voice.example/v1/audio/link","expires_in":900,"interval":5}
+{"device_code":"<private-code>","user_code":"WDJB-MJHT","verification_uri":"https://voice.example/dashboard/link","expires_in":900,"interval":5}
 ```
 
-Show or speak `verification_uri` and `user_code`, never `device_code`. The person opens the page, enters the code and profile API key, and explicitly approves or
+Show or speak `verification_uri` exactly as returned, and `user_code`, never `device_code`. A server with no dashboard address answers HTTP 503; tell the person and stop. The person opens the page, signs in to the Hermes dashboard, enters the code, and explicitly approves or
 denies access. A label on that page identifies the credential for later revocation. Poll the token endpoint, waiting at least `interval` seconds before each request:
 
 ```http
@@ -63,7 +63,7 @@ Open the WebSocket and send `start` as the first frame. Use either an issued voi
   The server verifies the key before accepting and never echoes it; `start.key` is optional.
 - Other clients: open without subprotocols and include `"key":"<KEY>"` in `start`.
   A bad or missing key closes with `4401 unauthorized`; a non-`start` first frame
-  closes with `4400 bad_start`. Revocation also closes authenticated sockets with `4401`.
+  closes with `4400 bad_start`. Revocation also closes authenticated sockets with `4401`, within seconds.
 
 ## 2. The start frame (send first)
 
