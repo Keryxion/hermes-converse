@@ -18,6 +18,35 @@ The first frame must be `start`. Authenticate with the existing `API_SERVER_KEY`
 | Browser (recommended) | Offer `hermes-voice-v1` and `hermes-key.<API_SERVER_KEY>` in `Sec-WebSocket-Protocol`. The key is checked before acceptance and never echoed. `start.key` is then optional. |
 | Non-browser | Connect without a subprotocol and include `key` in `start`. A missing or bad key closes with `4401 unauthorized`. |
 
+### Obtain a voice credential (OAuth device flow)
+
+Use HTTPS and OAuth 2.0 Device Authorization Grant (RFC 8628). The public
+client ID is `arya`; no client secret is required. Start onboarding on user
+action:
+
+```http
+POST /v1/audio/oauth/device_authorization
+Content-Type: application/x-www-form-urlencoded
+
+client_id=arya
+```
+
+The response includes `device_code`, `user_code`, `verification_uri`,
+`expires_in`, and `interval`. Show or speak the verification URL and user code;
+keep `device_code` private. Poll `/v1/audio/oauth/token` with
+`grant_type=urn:ietf:params:oauth:grant-type:device_code`, `device_code`, and
+`client_id=arya`, waiting at least `interval` seconds between requests. On
+`slow_down`, add five seconds to the interval; on timeout, double it. Stop on
+other errors. The code expires after 15 minutes and can be redeemed once.
+
+Successful approval returns `{"access_token":"<JWT>","token_type":"Bearer"}`.
+Store the token securely and treat it as opaque. It has no fixed expiration or
+refresh token; it is revoked after one year without authenticated use or when
+revoked from the signed-in Hermes dashboard. The token permits voice
+connections and wake-model downloads on this server, but no other Hermes API
+access. It can authenticate in the existing fields in place of the profile API
+key.
+
 ## 2. The start frame (send first)
 
 ```json

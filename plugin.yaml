@@ -18,6 +18,8 @@ tags: [voice, api_server, realtime, websocket, esp32]
 requires_hermes: ">=0.21.6"
 # ONNX Runtime supports default Silero VAD and optional Smart Turn endpointing.
 python_dependencies:
+  - "Authlib>=1.9.10,<2"
+  - "PyJWT>=2.10,<3"
   - "numpy>=2,<3"
   - "av>=14,<20"
   # ONNX Runtime has no current Intel macOS or Android wheels. Those hosts keep the
