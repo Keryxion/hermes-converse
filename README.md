@@ -36,8 +36,9 @@ on Debian/Ubuntu, `brew install opus` on macOS). PCM sessions do not load it.
 
 For a new client, use the [OAuth device flow](specs/client.md#obtain-a-voice-credential-oauth-device-flow):
 request codes with public `client_id=arya`, show or speak the verification URL and code,
-then poll for a voice access token. The person approves using their profile API key at
-`https://<host>/v1/audio/link`. That page also lists and revokes issued credentials.
+then poll for a voice access token. The person signs in to the Hermes dashboard and approves on
+its **Voice devices** tab, which also lists and revokes issued credentials. Set
+`dashboard.public_url` so the server can tell clients where that tab is.
 Tokens survive restarts, need no refresh, and expire after one year without use.
 The OAuth endpoints require HTTPS. A TLS proxy on loopback must preserve `Host` and overwrite
 `X-Forwarded-Proto: https`; forwarding headers from remote peers are not trusted.

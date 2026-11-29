@@ -142,7 +142,7 @@ class ConverseRoute:
         self._named_connections: dict[str, _NamedConnection] = {}
         self.admin = Admin(self._devices, self.hub, base_url_resolver)
         from .device_oauth import DeviceOAuth
-        self._oauth = DeviceOAuth(base_url_resolver)
+        self._oauth = DeviceOAuth()
 
     async def _arbitrator_for_settings(self, settings: Settings) -> Optional[Arbitrator]:
         """Lazily create the shared arbitrator when arbitration is enabled."""

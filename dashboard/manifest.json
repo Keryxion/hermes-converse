@@ -1,0 +1,10 @@
+{
+  "name": "hermes-converse",
+  "label": "Voice devices",
+  "description": "Link a voice client by its code, and list or revoke linked clients",
+  "icon": "KeyRound",
+  "version": "1.0.0",
+  "tab": { "path": "/link", "position": "end" },
+  "entry": "dist/index.js",
+  "api": "plugin_api.py"
+}
