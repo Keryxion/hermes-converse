@@ -346,7 +346,8 @@ async def test_restart_discards_only_pending_grants(tmp_path):
 
 
 @pytest.mark.parametrize("browser", [False, True])
-async def test_voice_jwt_ready_catalog_download_and_revocation(tmp_path, monkeypatch, browser):
+@pytest.mark.parametrize("background_reader", [False, True])
+async def test_voice_jwt_ready_catalog_download_and_revocation(tmp_path, monkeypatch, browser, background_reader):
     import hermes_cli.inventory as inventory
     from tests.test_route import API_KEY, Harness
     from tests.test_arbitrate_integration import _patch
@@ -386,11 +387,19 @@ async def test_voice_jwt_ready_catalog_download_and_revocation(tmp_path, monkeyp
         response = await client.get("/v1/audio/wake/hey_arya/wake.onnx", headers={"Authorization": f"Bearer {token}"})
         assert response.status == 200 and await response.read() == b"wake-model"
         headers = {**TLS, "X-Converse-Device": "1", "Authorization": f"Bearer {API_KEY}"}
-        revoked = asyncio.create_task(client.delete(DEVICE_PAGE + "/credentials/" + identity, headers=headers))
-        for ws in sockets[:2]:
+
+        async def receive_revocation(ws):
             assert (await ws.receive_json(timeout=3)) == {"type": "error", "error": "unauthorized"}
             assert (await ws.receive(timeout=3)).type == web.WSMsgType.CLOSE
             assert ws.close_code == 4401
+
+        readers = [asyncio.create_task(receive_revocation(ws)) for ws in sockets[:2]] if background_reader else []
+        revoked = asyncio.create_task(client.delete(DEVICE_PAGE + "/credentials/" + identity, headers=headers))
+        if readers:
+            await asyncio.gather(*readers)
+        else:
+            for ws in sockets[:2]:
+                await receive_revocation(ws)
         assert (await revoked).status == 200
         assert not sockets[2].closed
         assert await harness.route._oauth.validate(other_token)
@@ -407,3 +416,34 @@ async def test_voice_jwt_ready_catalog_download_and_revocation(tmp_path, monkeyp
             assert (await ws.receive_json())["error"] == "unauthorized"
             assert (await ws.receive()).data == 4401
         await sockets[2].close()
+
+
+async def test_revocation_while_conversation_setup_is_waiting(tmp_path, monkeypatch):
+    from tests.test_route import API_KEY, Harness
+    from tests.test_arbitrate_integration import _patch
+
+    harness = Harness(_patch(monkeypatch))
+    harness.route._oauth.store = CredentialStore(tmp_path / "credentials.db")
+    token = await asyncio.to_thread(harness.route._oauth.store.issue, "Waiting client")
+    identity = await harness.route._oauth.validate(token)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def gateway_wait():
+        entered.set()
+        await release.wait()
+        return None
+
+    monkeypatch.setattr(harness.route, "_gateway", gateway_wait)
+    try:
+        async with harness as client:
+            ws = await client.ws_connect("/v1/audio/converse")
+            await ws.send_json({"type": "start", "key": token, "assistant_name": "Arya", "device_name": "Waiting"})
+            await asyncio.wait_for(entered.wait(), timeout=3)
+            headers = {**TLS, "X-Converse-Device": "1", "Authorization": f"Bearer {API_KEY}"}
+            revoked = asyncio.create_task(client.delete(DEVICE_PAGE + "/credentials/" + identity, headers=headers))
+            assert (await ws.receive_json(timeout=3)) == {"type": "error", "error": "unauthorized"}
+            assert (await ws.receive(timeout=3)).type == web.WSMsgType.CLOSE
+            assert ws.close_code == 4401
+            assert (await asyncio.wait_for(revoked, timeout=3)).status == 200
+    finally:
+        release.set()

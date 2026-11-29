@@ -342,18 +342,16 @@ class DeviceOAuth:
 
     async def _close_sockets(self, identity):
         sockets = self.sockets.pop(identity, set())
-        async def close(ws):
-            # A peer that stopped reading cannot hold up administrative requests.
-            with contextlib.suppress(TimeoutError, ConnectionError, RuntimeError):
-                async with asyncio.timeout(0.1):
-                    await ws.send_json({"type": "error", "error": "unauthorized"})
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(ws.close(code=4401, message=b"unauthorized"), timeout=1)
-        tasks = []
         for ws in sockets:
-            ws._voice_close_task = asyncio.create_task(close(ws))
-            tasks.append(ws._voice_close_task)
-        await asyncio.gather(*tasks)
+            # The connection owner must close after its receive pump has stopped.
+            # Closing here races that owner's normal teardown/HTTP finalization.
+            ws._voice_revoked = True
+            ws._voice_request_task.cancel()
+
+        async def closed(ws):
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(ws._voice_closed.wait(), timeout=3)
+        await asyncio.gather(*(closed(ws) for ws in sockets))
 
     async def validate(self, candidate):
         if not isinstance(candidate, str) or len(candidate) > 8192 or candidate.count(".") != 2:
@@ -365,6 +363,9 @@ class DeviceOAuth:
         async with self.lock:
             identity = await asyncio.to_thread(self.store.validate, candidate)
             if identity is not None:
+                ws._voice_revoked = False
+                ws._voice_request_task = asyncio.current_task()
+                ws._voice_closed = asyncio.Event()
                 self.sockets.setdefault(identity, set()).add(ws)
             return identity
 
