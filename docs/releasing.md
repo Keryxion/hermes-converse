@@ -67,6 +67,14 @@ an update: it replaces the plugin's code, never the user's state."`).
 
 1. Pick a commit on `main` whose **Test** run is green. The tag must never point at a red commit:
    the published install command sends every new customer to exactly this one.
+
+   `Test` is the unit suite, and green there is not the whole story. The live client-contract suite
+   (`.crow/arya-test.yaml`, `Keryxion/arya-test` against penny) runs only on a deployment, so a plain
+   `main` commit has usually never seen it — check
+   `gh api "repos/Keryxion/hermes-converse/deployments?environment=penny"` for the commit before you
+   claim a version is validated. Prefer a commit the live suite has actually run green against. When
+   there is none, cut the tag anyway rather than leave `/start/` tracking `main`, but say in the
+   changelog entry which suites did and did not run — that is what v0.1.0 does.
 2. Bump `version` in `plugin.yaml` if the previous version has already shipped, and add the entry to
    `CHANGELOG.md` — `tests/test_manifest.py` holds the two equal.
 3. Tag and release:

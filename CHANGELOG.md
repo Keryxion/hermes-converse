@@ -18,3 +18,7 @@ hermes plugins install Keryxion/hermes-converse --ref 08c8d1fa79b43e1fdb567a4739
 
 A pinned install stays on that commit — Hermes's auto-updater skips pinned plugins and
 `hermes plugins update` refuses them until the pin is moved on purpose.
+
+What "green" covers here: the **Test** workflow, which is the unit suite. The live client-contract
+suite (`Keryxion/arya-test`, which runs only against a gateway the plugin has been deployed to) has
+never been run against this commit, so it is not evidence either way for this version.
