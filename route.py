@@ -287,11 +287,13 @@ class ConverseRoute:
             finally:
                 if identity is not None:
                     self._oauth.detach(ws, identity)
-                close_task = getattr(ws, "_voice_close_task", None)
-                if close_task is not None:
-                    # Do not finalize the HTTP response while revocation's close
-                    # handshake is still in progress in another coroutine.
-                    await asyncio.shield(close_task)
+                    try:
+                        if ws._voice_revoked:
+                            with contextlib.suppress(TimeoutError):
+                                async with asyncio.timeout(1):
+                                    await _fail(ws, "unauthorized", 4401)
+                    finally:
+                        ws._voice_closed.set()
 
     async def _named_handle(self, ws, frame, names, api_key, http, base_url, settings, recv_ms, address=None):
         connection = _NamedConnection()
@@ -767,7 +769,7 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
         nonlocal explicit_stop
         try:
             async for msg in ws:
-                if named_connection.replaced.is_set():
+                if named_connection.replaced.is_set() or getattr(ws, "_voice_revoked", False):
                     break
                 if msg.type == web.WSMsgType.BINARY:
                     try:
@@ -1130,7 +1132,9 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
             with contextlib.suppress(Exception):
                 await client.stop()  # `stop` and a turn nobody can finish end the run
         with contextlib.suppress(Exception):
-            if named_connection.replaced.is_set():
+            if getattr(ws, "_voice_revoked", False):
+                pass  # The connection owner sends unauthorized/4401 after this cleanup.
+            elif named_connection.replaced.is_set():
                 _mark_closed(ws, "server", 4409)
                 # Send the close frame, but a peer that is not reading cannot hold up admission.
                 await asyncio.wait_for(ws.close(code=4409, message=b'attachment_replaced'), timeout=1.0)
