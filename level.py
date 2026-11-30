@@ -4,7 +4,8 @@ Speech detection needs speech at a usable absolute level, not only above the noi
 Echo Dot 2 (2026-11-15): its front end delivers speech at -38..-55 dBFS over a floor near -83 dBFS,
 and Silero rates speech 50 dB under ``tests/fixtures/jfk-4s.wav`` (16 dB over that floor) at most
 0.24, so no onset, while the same audio 20 dB louder reaches 0.98. A USB or ESP32 microphone's floor
-already sits at or above ``TARGET_FLOOR``, and keeps its level. Clients send raw audio (#138): the
+already sits at or above ``TARGET_FLOOR`` and keeps its level, except that Silero's gain eases from
+``MIN_BOOST`` to 1 at ``NOISY_FLOOR``, so quiet speech over its noise is still heard (#242). Clients send raw audio (#138): the
 level is the server's to handle, on its own copy; traces report levels as received.
 
 The gain is learned from the quietest blocks heard while the session is idle and held while a
@@ -39,6 +40,12 @@ logger = logging.getLogger(__name__)
 # floor the detector is built for (vad.MIN_QUIET_FLOOR), so an ordinary microphone (30-80 on a
 # low-gain one, 50-300 on most) keeps its level and only a quieter one is lifted.
 TARGET_FLOOR = vad.MIN_QUIET_FLOOR
+# A microphone whose own noise sits near that floor still hears quiet speech badly: Silero rated a Muse's
+# request nothing at unity gain and found it at 4x (#242). With Silero, floors up to NOISY_FLOOR are lifted
+# at least MIN_BOOST times, falling to 1 at NOISY_FLOOR, so an ordinary microphone keeps its level. The
+# energy detector does not get it: it reads a lifted step in the room's noise as speech.
+NOISY_FLOOR = 4 * TARGET_FLOOR
+MIN_BOOST = 4.0
 MAX_GAIN = 100.0              # +40 dB: the Echo's -83 dBFS floor (RMS 2-3) comes up to about -59 dBFS
 # The floor falls at once and rises slowly. Blocks are learned until an onset starts a capture, so
 # speech the detector does not hear yet is in the window too: with a 6 s window at its 20th
@@ -96,9 +103,19 @@ def _save() -> None:
         logger.warning("converse input: cannot save %s", path, exc_info=True)
 
 
+def gain_for(floor: float, *, noisy_boost: bool = False) -> float:
+    """The gain for a room floor: the lift to ``TARGET_FLOOR`` for a very quiet one and, with ``noisy_boost``,
+    ``MIN_BOOST`` up to the detector's own floor, then easing to 1 at ``NOISY_FLOOR``."""
+    gain = TARGET_FLOOR / floor
+    if noisy_boost:
+        gain = min(NOISY_FLOOR / floor, max(MIN_BOOST, gain))
+    return min(MAX_GAIN, max(1.0, gain))
+
+
 class InputLevel:
-    def __init__(self, np: Any) -> None:
+    def __init__(self, np: Any, *, noisy_boost: bool = False) -> None:
         self._np = np
+        self._noisy_boost = noisy_boost
         self._idle: deque = deque(maxlen=WINDOW_BLOCKS)
         self.gain = 1.0
         self._logged_db = 0.0
@@ -116,7 +133,7 @@ class InputLevel:
         if floor is not None and not self._idle:
             self._idle.extend([floor] * MIN_BLOCKS)
             self._floor = floor
-            self.gain = min(MAX_GAIN, max(1.0, TARGET_FLOOR / max(floor, TARGET_FLOOR / MAX_GAIN)))
+            self.gain = gain_for(max(floor, TARGET_FLOOR / MAX_GAIN), noisy_boost=self._noisy_boost)
             self._logged_db = self.gain_db
             logger.info("converse input: %s starts from its room floor %.1f RMS, gain %+.1f dB", device, floor, self.gain_db)
 
@@ -147,7 +164,7 @@ class InputLevel:
                 if self._floor is not None and floor > self._floor:     # rises slowly, falls at once
                     floor = min(floor, self._floor * 10 ** (RISE_DB_PER_S * vad.BLOCK_MS / 1000 / 20))
                 self._floor = floor
-                self.gain = min(MAX_GAIN, max(1.0, TARGET_FLOOR / floor))
+                self.gain = gain_for(floor, noisy_boost=self._noisy_boost)
                 self._remember(floor)
                 if abs(self.gain_db - self._logged_db) >= LOG_STEP_DB:
                     self._logged_db = self.gain_db
