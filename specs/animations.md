@@ -167,9 +167,17 @@ The frames named here are defined in [client.md](client.md).
 - Animation only reflects state. It never delays audio, grants a wake, or
   decides that speech is an interruption.
 
-## Mute and overlays
+## Animation priorities
 
-Mute and Do Not Disturb are shown alongside the state, not in place of it.
+When several indications are active, show the highest-priority one on each
+area they share. In the main animation area, the order is **fault, volume,
+voice state, ambient effect**. Keep a separate area for microphone mute where
+the hardware allows it. A single LED uses the mute and fault rules below.
+
+Each indication keeps its own lifetime. A volume adjustment starts or renews
+its timer, a voice transition updates the current voice state, and unmuting
+clears the mute marker. Whenever one changes or expires, select again from
+the indications still active.
 
 - **Muted:** steady red, softer than fault red, with a microphone-off label
   where text is available. Never show green listening while muted, and stop the
@@ -199,10 +207,8 @@ and stop the input meter. A fault takes the main area immediately, even during
 a volume adjustment; keep the mute marker visible.
 
 On a single LED, mute takes the pixel; pulse fault red for a fault while muted.
-Otherwise a fault takes priority over volume, volume over the voice animation,
-and the voice animation over ambient effects. Show volume with neutral
-brightness proportional to the level. When an indication ends, resolve these
-priorities using the current state and the remaining volume time.
+When volume has priority on that LED, show neutral brightness proportional
+to the level.
 
 ## Other indications
 
