@@ -25,14 +25,14 @@ The verification page is the plugin's **Voice devices** tab in the Hermes dashbo
 (`dashboard/`, tab path `/link`), and `verification_uri` is Hermes's dashboard public
 URL (`resolve_public_url`) followed by `/link`. Without that URL, device authorization
 answers 503. The tab requires explicit approval or denial of the short code and accepts
-a credential label. Its routes (`POST decide`, `GET credentials`,
+a credential label. Its routes (`POST check`, `POST decide`, `GET credentials`,
 `DELETE credentials/{id}` under `/api/plugins/hermes-converse/`) are authenticated by
 the dashboard's own sign-in.
 
 The signed-in dashboard calls the profile gateway's registered `devices.manage` plugin RPC
 for decisions, listing and revocation. Only the backend supplies the profile API key to
 authorize management. An unavailable gateway returns 503. The gateway decides live codes
-once, limits decisions to ten per minute per profile and keeps pending grants in memory.
+once, limits code checks and decisions together to ten per minute per profile and keeps pending grants in memory.
 
 OAuth endpoints require TLS, including through a loopback TLS proxy that overwrites
 `X-Forwarded-Proto`. Do not trust that header from remote peers; reject foreign Origin

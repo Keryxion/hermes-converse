@@ -264,6 +264,12 @@ async def test_dashboard_routes_decide_list_and_revoke(oauth, monkeypatch):
     monkeypatch.setattr(gateway_client, "connect_gateway", connect)
     data = await codes(http)
     assert (await service.management_rpc({"action": "credentials"}))["status_code"] == 403
+    with pytest.raises(HTTPException) as unknown:
+        await api.check(api.UserCode(user_code="WRNG-CODE"))
+    assert unknown.value.status_code == 400
+    assert await api.check(api.UserCode(user_code=data["user_code"])) == {"status": "pending"}
+    ready(service, data["device_code"])
+    assert (await (await poll(http, data["device_code"])).json())["error"] == "authorization_pending"
     assert await api.decide(api.Decision(user_code=data["user_code"].lower(), approved=True)) == {"status": "approved"}
     with pytest.raises(HTTPException) as conflict:
         await api.decide(api.Decision(user_code=data["user_code"], approved=False))

@@ -40,14 +40,16 @@ keep `device_code` private. A typical response is:
 ```
 
 Show the returned URL exactly and the user code. The person opens the page,
-signs in to the Hermes dashboard, enters the code, then approves or denies
-access. A server without a dashboard address returns HTTP 503; tell the person
-and stop. Poll `/v1/audio/oauth/token` using the device-code grant, waiting at
-least `interval` seconds between requests. On `slow_down`, add five seconds to
-the interval; on timeout, double it. While pending, the endpoint returns HTTP
-400 with `{"error":"authorization_pending"}`. Stop on other errors, including
-`access_denied`, `expired_token`, and `invalid_grant`. Codes expire after 15
-minutes and can be redeemed once.
+signs in to the Hermes dashboard, enters or pastes the code, then approves or
+denies access. A server without a dashboard address returns HTTP 503; tell the
+person and stop. Poll `/v1/audio/oauth/token` using the device-code grant,
+waiting at least `interval` seconds between requests. On `slow_down`, add five
+seconds to the interval; on timeout, double it. While pending, the endpoint
+returns HTTP 400 with `{"error":"authorization_pending"}`. Stop on other errors,
+including `access_denied`, `expired_token`, and `invalid_grant`. Codes expire
+after 15 minutes and can be redeemed once. If the gateway restarts before token
+redemption, start again with a new code. The dashboard asks for a credential
+label for later revocation.
 
 Successful approval returns `{"access_token":"<JWT>","token_type":"Bearer"}`.
 Store the token securely and treat it as opaque. It has no fixed expiration or
