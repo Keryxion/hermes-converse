@@ -154,6 +154,7 @@ class ConverseRoute:
                     bus=LocalBus(),
                     policy=settings.arbitrate_policy,
                     wake_window=settings.arbitrate_wake_window_seconds,
+                    volume_offsets_db=settings.arbitrate_volume_offsets_db,
                 )
                 logger.info(
                     "converse: arbitration enabled (policy=%s, wake_window=%.2fs)",
@@ -507,7 +508,7 @@ async def _wake_response(frame: dict, *, arbitrator: Optional[Arbitrator], devic
              "claim_id": claim_id, "wake_word": wake_word}
     if not decision.granted and decision.winner is not None:
         reply["winner_device_id"] = decision.winner.device_id
-    message = _wake_message(decision, debug=voice_debug())
+    message = _wake_message(decision, debug=voice_debug(), arbitrator=arbitrator)
     if message:
         reply["message"] = message
     return reply
@@ -525,7 +526,8 @@ def _wake_signals(claim: WakeClaim) -> str:
     return f"c{_wake_score(claim.confidence)} v{_wake_score(claim.volume)}"
 
 
-def _wake_message(decision: WakeDecision, *, debug: bool) -> Optional[str]:
+def _wake_message(decision: WakeDecision, *, debug: bool,
+                  arbitrator: Optional[Arbitrator] = None) -> Optional[str]:
     """The text a device shows with a wake decision, at most MAX_WAKE_MESSAGE_CHARS, or None.
 
     A denial names the device that is answering. With voice debugging on, both decisions also
@@ -541,8 +543,8 @@ def _wake_message(decision: WakeDecision, *, debug: bool) -> Optional[str]:
     elif not debug:
         text = name
     else:
-        decided_by = Arbitrator.deciding_input(winner, claim)
-        if decided_by in ("confidence", "volume"):
+        decided_by = arbitrator.deciding_input(winner, claim) if arbitrator is not None else "score"
+        if decided_by == "score":
             numbers = f"{_wake_signals(winner)} > {_wake_signals(claim)}"
         elif decided_by == "detection_time" and claim.heard_at is not None:
             numbers = f"t-{claim.heard_at - winner.heard_at:.0f}ms"
