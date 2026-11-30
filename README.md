@@ -38,7 +38,7 @@ For a new client, use the [OAuth device flow](specs/client.md#obtain-a-voice-cre
 request codes with public `client_id=arya`, show or speak the verification URL and code,
 then poll for a voice access token. The person signs in to the Hermes dashboard and approves on
 its **Voice devices** tab, which also lists and revokes issued credentials. Set
-`dashboard.public_url` so the server can tell clients where that tab is.
+an HTTPS `dashboard.public_url` so the server can tell clients where that tab is. Linking requires Hermes plugin RPC support and a profile `API_SERVER_KEY`, which the dashboard backend supplies automatically.
 Tokens survive restarts, need no refresh, and expire after one year without use.
 The OAuth endpoints require HTTPS. A TLS proxy on loopback must preserve `Host` and overwrite
 `X-Forwarded-Proto: https`; forwarding headers from remote peers are not trusted.

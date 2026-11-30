@@ -11,12 +11,12 @@ See [server responsibilities](server.md), [audio levels](audio.md),
 
 ## 1. Connect and authenticate
 
-The first frame must be `start`. Authenticate with the existing `API_SERVER_KEY`:
+The first frame must be `start`. Authenticate with a voice credential or the existing `API_SERVER_KEY`:
 
 | Client | Authentication |
 |---|---|
-| Browser (recommended) | Offer `hermes-voice-v1` and `hermes-key.<API_SERVER_KEY>` in `Sec-WebSocket-Protocol`. The key is checked before acceptance and never echoed. `start.key` is then optional. |
-| Non-browser | Connect without a subprotocol and include `key` in `start`. A missing or bad key closes with `4401 unauthorized`. |
+| Browser (recommended) | Offer `hermes-voice-v1` and `hermes-key.<KEY>` in `Sec-WebSocket-Protocol`. The credential is checked before acceptance and never echoed. `start.key` is then optional. |
+| Non-browser | Connect without a subprotocol and include `key` in `start`. A missing or bad credential closes with `4401 unauthorized`. |
 
 ### Obtain a voice credential (OAuth device flow)
 
@@ -33,57 +33,28 @@ client_id=arya
 
 The response includes `device_code`, `user_code`, `verification_uri`,
 `expires_in`, and `interval`. Show or speak the verification URL and user code;
-keep `device_code` private. Poll `/v1/audio/oauth/token` with
-`grant_type=urn:ietf:params:oauth:grant-type:device_code`, `device_code`, and
-`client_id=arya`, waiting at least `interval` seconds between requests. On
-`slow_down`, add five seconds to the interval; on timeout, double it. Stop on
-other errors. The code expires after 15 minutes and can be redeemed once.
+keep `device_code` private. A typical response is:
 
 ```json
 {"device_code":"<private-code>","user_code":"WDJB-MJHT","verification_uri":"https://voice.example/dashboard/link","expires_in":900,"interval":5}
 ```
 
-<<<<<<< HEAD
+Show the returned URL exactly and the user code. The person opens the page,
+signs in to the Hermes dashboard, enters the code, then approves or denies
+access. A server without a dashboard address returns HTTP 503; tell the person
+and stop. Poll `/v1/audio/oauth/token` using the device-code grant, waiting at
+least `interval` seconds between requests. On `slow_down`, add five seconds to
+the interval; on timeout, double it. While pending, the endpoint returns HTTP
+400 with `{"error":"authorization_pending"}`. Stop on other errors, including
+`access_denied`, `expired_token`, and `invalid_grant`. Codes expire after 15
+minutes and can be redeemed once.
+
 Successful approval returns `{"access_token":"<JWT>","token_type":"Bearer"}`.
 Store the token securely and treat it as opaque. It has no fixed expiration or
 refresh token; it is revoked after one year without authenticated use or when
 revoked from the signed-in Hermes dashboard. The token permits voice
 connections and wake-model downloads on this server, but no other Hermes API
-access. It can authenticate in the existing fields in place of the profile API
-key.
-=======
-Show or speak `verification_uri` exactly as returned, and `user_code`, never `device_code`. A server with no dashboard address answers HTTP 503; tell the person and stop. The person opens the page, signs in to the Hermes dashboard, enters the code, and explicitly approves or
-denies access. A label on that page identifies the credential for later revocation. Poll the token endpoint, waiting at least `interval` seconds before each request:
-
-```http
-POST /v1/audio/oauth/token
-Content-Type: application/x-www-form-urlencoded
-
-grant_type=urn:ietf:params:oauth:grant-type:device_code&device_code=<private-code>&client_id=arya
-```
-
-While pending, the response is HTTP 400 with `{"error":"authorization_pending"}`. On `slow_down`, increase the interval by five seconds for all subsequent polls.
-On a connection timeout, double the interval. Stop polling on any other OAuth error, including `access_denied`, `expired_token`, or `invalid_grant`. Codes expire
-after 15 minutes and can be redeemed once; start again on user action if needed. Successful approval returns HTTP 200:
-
-```json
-{"access_token":"<JWT>","token_type":"Bearer"}
-```
-
-Store the token securely and treat it as opaque. There is no refresh token or fixed token expiration. It is revoked after one year without authenticated use,
-or when the person revokes it on the verification page. A revoked token requires new onboarding. The token permits voice connections and wake-model downloads on
-this server, using any device name; it cannot manage credentials or access other Hermes HTTP APIs. Use `Authorization: Bearer <JWT>` for wake-model downloads.
-
-### Authenticate the voice connection
-
-Open the WebSocket and send `start` as the first frame. Use either an issued voice token or the existing profile `API_SERVER_KEY` as `<KEY>`:
-
-- Browser: offer `hermes-voice-v1` and `hermes-key.<KEY>` in `Sec-WebSocket-Protocol`.
-  The server verifies the key before accepting and never echoes it; `start.key` is optional.
-- Other clients: open without subprotocols and include `"key":"<KEY>"` in `start`.
-  A bad or missing key closes with `4401 unauthorized`; a non-`start` first frame
-  closes with `4400 bad_start`. Revocation also closes authenticated sockets with `4401`, within seconds.
->>>>>>> de18a44 (Approve voice clients in the Hermes dashboard)
+access. Use `Authorization: Bearer <JWT>` for wake-model downloads.
 
 ## 2. The start frame (send first)
 

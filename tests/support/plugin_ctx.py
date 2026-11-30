@@ -45,6 +45,7 @@ def recording_ctx() -> SimpleNamespace:
         register_tool=lambda *, name, **kw: tools.append(name),
         register_hook=lambda name, fn, **kw: hooks.append(name),
         register_platform=lambda **kw: None,
+        register_rpc=lambda name, fn: None,
         register_platform_handler=lambda *a, **kw: None,
         register_cli_command=lambda **kw: None,
         get_config=lambda key, default=None: default,

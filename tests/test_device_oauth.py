@@ -1,4 +1,4 @@
-"""OAuth protocol and credential security through real aiohttp requests; approval through the shared store."""
+"""OAuth protocol and credential security through real aiohttp requests; approval through the gateway plugin."""
 import asyncio
 import json
 import logging
@@ -43,14 +43,13 @@ async def poll(client, code, **fields):
 
 
 async def decide(service, code, approved=True, label="Kitchen"):
-    """What the dashboard's approval route does, from its own process, through the shared database."""
-    def run():
-        store = CredentialStore(service.store.path)
-        try:
-            return store.decide(code, approved, label)
-        finally:
-            store.close()
-    return await asyncio.to_thread(run)
+    try:
+        await service.manage("decide", {"user_code": code, "approved": approved, "label": label})
+        return True
+    except web.HTTPConflict:
+        return False
+    except web.HTTPBadRequest:
+        return None
 
 
 def ready(service, code):
@@ -219,15 +218,16 @@ async def test_tls_origin_and_one_decision_per_code(oauth):
                                  headers={**TLS, "Origin": "https://evil.example"})
     assert response.status == 403
     data = await codes(client)
-    assert await asyncio.to_thread(service.store.decision, data["user_code"]) is None
+    assert service.pending[data["device_code"]]["decision"] is None
     assert await decide(service, "WRNG-CODE") is None
     assert await decide(service, data["user_code"]) is True
     assert await decide(service, data["user_code"], False) is False
-    assert await asyncio.to_thread(service.store.decision, data["user_code"]) == (True, "Kitchen")
+    assert service.pending[data["device_code"]]["label"] == "Kitchen"
 
 
-async def test_no_dashboard_address_no_codes(tmp_path):
-    service = DeviceOAuth(store=CredentialStore(tmp_path / "credentials.db"), public_url=lambda: "")
+@pytest.mark.parametrize("url", ["", "http://voice.example/dashboard"])
+async def test_no_dashboard_address_no_codes(tmp_path, url):
+    service = DeviceOAuth(store=CredentialStore(tmp_path / "credentials.db"), public_url=lambda: url)
     app = web.Application()
     service.wire(app)
     async with TestClient(TestServer(app)) as client:
@@ -235,36 +235,46 @@ async def test_no_dashboard_address_no_codes(tmp_path):
         assert response.status == 503 and service.pending == {}
 
 
-def test_dashboard_routes_decide_list_and_revoke(tmp_path, monkeypatch):
-    pytest.importorskip("fastapi")
+async def test_dashboard_routes_decide_list_and_revoke(oauth, monkeypatch):
+    from contextlib import asynccontextmanager
     import importlib.util
     from pathlib import Path
+    from types import SimpleNamespace
     from fastapi import HTTPException
+    from hermes_cli import gateway_client, gateway_runtime
+
+    service, http = oauth
     spec = importlib.util.spec_from_file_location(
         "converse_dashboard_api", Path(device_oauth.__file__).parent / "dashboard" / "plugin_api.py")
     api = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(api)
-    path = tmp_path / "credentials.db"
-    monkeypatch.setattr(api._credentials, "CredentialStore", lambda: CredentialStore(path))
-    gateway = CredentialStore(path)
-    gateway.offer("WDJB-MJHT", time.time() + 900)
-    gateway.offer("GONE-CODE", time.time() - 1)
-    for body, status in ((api.Decision(user_code="GONE-CODE", approved=True), 400),
-                         (api.Decision(user_code="WDJB-MJHT", approved=True, label=" "), 400)):
-        with pytest.raises(HTTPException) as refused:
-            api.decide(body)
-        assert refused.value.status_code == status
-    assert api.decide(api.Decision(user_code=" wdjb-mjht ", approved=True, label=" Den ")) == {"status": "approved"}
-    with pytest.raises(HTTPException) as refused:
-        api.decide(api.Decision(user_code="WDJB-MJHT", approved=False))
-    assert refused.value.status_code == 409
-    assert gateway.decision("WDJB-MJHT") == (True, "Den")
-    token = gateway.issue("Den")
-    row, = api.credentials()["credentials"]
-    assert row["label"] == "Den" and token not in json.dumps(row)
-    assert api.revoke(row["id"]) == {"status": "revoked"}
-    assert gateway.validate(token) is None and api.credentials() == {"credentials": []}
-    gateway.close()
+    endpoint = object()
+    monkeypatch.setattr(gateway_runtime, "discover_gateway_endpoint", lambda home: SimpleNamespace(endpoint=endpoint))
+    monkeypatch.setenv("API_SERVER_KEY", "test-dashboard-key")
+
+    async def rpc(method, **params):
+        assert method == "plugin.hermes-converse.devices.manage"
+        return await service.management_rpc(params)
+
+    @asynccontextmanager
+    async def connect(**kwargs):
+        assert kwargs == {"endpoint": endpoint}
+        yield SimpleNamespace(rpc=rpc)
+
+    monkeypatch.setattr(gateway_client, "connect_gateway", connect)
+    data = await codes(http)
+    assert (await service.management_rpc({"action": "credentials"}))["status_code"] == 403
+    assert await api.decide(api.Decision(user_code=data["user_code"].lower(), approved=True)) == {"status": "approved"}
+    with pytest.raises(HTTPException) as conflict:
+        await api.decide(api.Decision(user_code=data["user_code"], approved=False))
+    assert conflict.value.status_code == 409
+    ready(service, data["device_code"])
+    token = (await (await poll(http, data["device_code"])).json())["access_token"]
+    row, = (await api.credentials())["credentials"]
+    assert row["label"] == "Arya voice client"
+    assert (await service.management_rpc({"action": "revoke", "key": token, "id": row["id"]}))["status_code"] == 403
+    assert await api.revoke(row["id"]) == {"status": "revoked"}
+    assert await service.validate(token) is None
 
 
 def test_forwarding_headers_only_trusted_on_loopback():
@@ -272,6 +282,14 @@ def test_forwarding_headers_only_trusted_on_loopback():
     request._cache["remote"] = "203.0.113.5"
     with pytest.raises(web.HTTPForbidden):
         DeviceOAuth._secure(request)
+
+
+async def test_dashboard_code_guess_limit(oauth):
+    service, _ = oauth
+    for _ in range(10):
+        assert await decide(service, "UNKNOWN") is None
+    with pytest.raises(web.HTTPTooManyRequests):
+        await decide(service, "UNKNOWN")
 
 
 async def test_capacity_limits(oauth):
@@ -354,10 +372,15 @@ async def test_restart_discards_only_pending_grants(tmp_path):
     path = tmp_path / "credentials.db"
     first = DeviceOAuth(store=CredentialStore(path))
     token = await asyncio.to_thread(first.store.issue, "Kitchen")
-    first.pending["unfinished"] = {}
+    app = web.Application()
+    first.public_url = lambda: DASHBOARD
+    first.wire(app)
+    async with TestClient(TestServer(app)) as http:
+        unfinished = await codes(http)
     await asyncio.to_thread(first.store.close)
     second = DeviceOAuth(store=CredentialStore(path))
     assert second.pending == {}
+    assert await decide(second, unfinished["user_code"]) is None
     assert await second.validate(token)
     await asyncio.to_thread(second.store.close)
 
@@ -370,7 +393,6 @@ async def test_voice_jwt_ready_catalog_download_and_revocation(tmp_path, monkeyp
     from tests.test_arbitrate_integration import _patch
 
     fake = _patch(monkeypatch)
-    monkeypatch.setattr(device_oauth, "REVOCATION_POLL", 0.05)
     inventory_calls = []
 
     def build(context, **kwargs):
@@ -411,7 +433,7 @@ async def test_voice_jwt_ready_catalog_download_and_revocation(tmp_path, monkeyp
             assert ws.close_code == 4401
 
         readers = [asyncio.create_task(receive_revocation(ws)) for ws in sockets[:2]] if background_reader else []
-        revoked = asyncio.create_task(asyncio.to_thread(harness.route._oauth.store.revoke, identity))
+        revoked = asyncio.create_task(harness.route._oauth.manage("revoke", {"id": identity}))
         if readers:
             await asyncio.gather(*readers)
         else:
@@ -440,7 +462,6 @@ async def test_revocation_while_conversation_setup_is_waiting(tmp_path, monkeypa
     from tests.test_arbitrate_integration import _patch
 
     harness = Harness(_patch(monkeypatch))
-    monkeypatch.setattr(device_oauth, "REVOCATION_POLL", 0.05)
     harness.route._oauth.store = CredentialStore(tmp_path / "credentials.db")
     token = await asyncio.to_thread(harness.route._oauth.store.issue, "Waiting client")
     identity = await harness.route._oauth.validate(token)
@@ -457,7 +478,7 @@ async def test_revocation_while_conversation_setup_is_waiting(tmp_path, monkeypa
             ws = await client.ws_connect("/v1/audio/converse")
             await ws.send_json({"type": "start", "key": token, "assistant_name": "Arya", "device_name": "Waiting"})
             await asyncio.wait_for(entered.wait(), timeout=3)
-            revoked = asyncio.create_task(asyncio.to_thread(harness.route._oauth.store.revoke, identity))
+            revoked = asyncio.create_task(harness.route._oauth.manage("revoke", {"id": identity}))
             assert (await ws.receive_json(timeout=3)) == {"type": "error", "error": "unauthorized"}
             assert (await ws.receive(timeout=3)).type == web.WSMsgType.CLOSE
             assert ws.close_code == 4401

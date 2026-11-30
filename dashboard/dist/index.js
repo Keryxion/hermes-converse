@@ -26,7 +26,7 @@
         if (approved) setTimeout(load, 8000);
       }).catch(error => setStatus(error.message));
     const revoke = id => SDK.fetchJSON(API + "/credentials/" + encodeURIComponent(id), json("DELETE"))
-      .then(() => { setStatus("Revoked. Its voice connections close within seconds."); return load(); })
+      .then(() => { setStatus("Revoked."); return load(); })
       .catch(error => setStatus(error.message));
     const when = seconds => new Date(seconds * 1000).toLocaleString();
 
