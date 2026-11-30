@@ -298,11 +298,13 @@ class DeviceOAuth:
                 await asyncio.to_thread(self.store.revoke, identity)
                 await self._close_sockets(identity)
                 return {"status": "revoked"}
-            if action != "decide":
+            if action not in ("check", "decide"):
                 raise web.HTTPBadRequest(text="Unknown action")
             self._limit("dashboard", "decide", 10)
             code, label, approved = params.get("user_code"), params.get("label"), params.get("approved")
-            if (not isinstance(code, str) or len(code) > 16 or type(approved) is not bool
+            if not isinstance(code, str) or len(code) > 16:
+                raise web.HTTPBadRequest(text="Invalid code")
+            if action == "decide" and (type(approved) is not bool
                     or not isinstance(label, str) or not label.strip() or len(label) > 100
                     or any(ord(c) < 32 for c in label)):
                 raise web.HTTPBadRequest(text="Invalid code, decision or label")
@@ -311,6 +313,8 @@ class DeviceOAuth:
                 if grant["user_code"] == code and not grant.is_expired():
                     if grant["decision"] is not None:
                         raise web.HTTPConflict(text="Code already decided")
+                    if action == "check":
+                        return {"status": "pending"}
                     grant.update(decision=approved, label=label.strip())
                     return {"status": "approved" if approved else "denied"}
             raise web.HTTPBadRequest(text="Unknown or expired code")

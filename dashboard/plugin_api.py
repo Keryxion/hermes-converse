@@ -27,10 +27,18 @@ async def _gateway(action, **params):
     return result
 
 
-class Decision(BaseModel):
+class UserCode(BaseModel):
     user_code: str = Field(max_length=16)
+
+
+class Decision(UserCode):
     approved: StrictBool
     label: str = Field("Arya voice client", max_length=100)
+
+
+@router.post("/check")
+async def check(body: UserCode):
+    return await _gateway("check", user_code=body.user_code)
 
 
 @router.post("/decide")
