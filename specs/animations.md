@@ -162,14 +162,22 @@ The frames named here are defined in [client.md](client.md).
 - `interrupted` discards queued audio. The state that follows is in the client
   spec ("Handling `turn_done.next_action`"): speech that interrupted leads to
   listening; the device's own `cancel` leaves it as it was. It is not an error.
-- A new state replaces the old one immediately and cancels its timers,
-  including the 1.5 s denial timer.
+- A new voice state replaces the old one immediately and cancels timers owned
+  by that state, including the 1.5 s denial timer. Volume has its own deadline.
 - Animation only reflects state. It never delays audio, grants a wake, or
   decides that speech is an interruption.
 
-## Mute and overlays
+## Animation priorities
 
-Mute and Do Not Disturb are shown alongside the state, not in place of it.
+When several indications are active, show the highest-priority one on each
+area they share. In the main animation area, the order is **fault, volume,
+voice state, ambient effect**. Keep a separate area for microphone mute where
+the hardware allows it. A single LED uses the mute and fault rules below.
+
+Each indication keeps its own lifetime. A volume adjustment starts or renews
+its timer, a voice transition updates the current voice state, and unmuting
+clears the mute marker. Whenever one changes or expires, select again from
+the indications still active.
 
 - **Muted:** steady red, softer than fault red, with a microphone-off label
   where text is available. Never show green listening while muted, and stop the
@@ -184,9 +192,23 @@ Mute and Do Not Disturb are shown alongside the state, not in place of it.
 - **Volume:** neutral proportional bar for 1.5 s. Assistant volume, where it is
   a separate control, uses a speaking-blue bar.
 
-On a device with a single surface, the order of priority is mute and faults,
-then volume, then the voice state, then ambient effects. When an overlay ends,
-show the current state.
+**Volume temporarily replaces the voice animation.** From each volume adjustment,
+show the latest level for 1.5 s, even if the level is unchanged. Apply voice
+state changes underneath. For example, if listening becomes thinking during
+an adjustment, keep showing volume on both the Pyramid display and its side
+LEDs. When the deadline expires, show thinking, or speaking if a reply has
+since started. The same rule applies if the user adjusts volume during thinking.
+
+**Mute stays visible alongside compatible indications.** Reserve a red badge
+on a display or a steady red segment on a ring or strip. Use the remaining
+area for the orange thinking chase, blue speaking animation, or volume level
+as applicable. While muted and listening, show the microphone-off indication
+and stop the input meter. A fault takes the main area immediately, even during
+a volume adjustment; keep the mute marker visible.
+
+On a single LED, mute takes the pixel; pulse fault red for a fault while muted.
+When volume has priority on that LED, show neutral brightness proportional
+to the level.
 
 ## Other indications
 
