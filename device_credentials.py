@@ -32,9 +32,10 @@ class CredentialStore:
             os.close(fd)
             self._db = sqlite3.connect(self.path, check_same_thread=False)
             self._db.executescript('''
+                -- Pending approvals from earlier builds cannot survive a gateway restart.
+                DROP TABLE IF EXISTS pending;
                 CREATE TABLE IF NOT EXISTS metadata (name TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS credentials (id TEXT PRIMARY KEY, attributes TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS pending (user_code TEXT PRIMARY KEY, attributes TEXT NOT NULL);
             ''')
             with self._db:
                 for name, value in (("signing_key", secrets.token_hex(32)),
@@ -107,44 +108,6 @@ class CredentialStore:
             db = self._connection()
             with db:
                 return db.execute("DELETE FROM credentials WHERE id=?", (identity,)).rowcount > 0
-
-    # Codes awaiting a decision. The gateway offers them and the dashboard, a separate
-    # process, decides them, so they live here and not in either process's memory.
-    def offer(self, user_code, expires_at):
-        with self._lock:
-            db = self._connection()
-            with db:
-                db.execute("DELETE FROM pending WHERE json_extract(attributes, '$.expires_at') <= ?", (time.time(),))
-                db.execute("INSERT OR REPLACE INTO pending (user_code, attributes) VALUES (?, ?)",
-                           (user_code, json.dumps({"expires_at": expires_at})))
-
-    def decide(self, user_code, approved, label):
-        """True when this call decided the code, False when it was already decided, None when
-        no unexpired code matches. One statement, so two deciders cannot both win."""
-        with self._lock:
-            db = self._connection()
-            live = "user_code=? AND json_extract(attributes, '$.expires_at') > ?"
-            with db:
-                if db.execute("UPDATE pending SET attributes=json_set(attributes, '$.approved', json(?), "
-                              f"'$.label', ?) WHERE {live} AND json_extract(attributes, '$.approved') IS NULL",
-                              ("true" if approved else "false", label, user_code, time.time())).rowcount:
-                    return True
-            found = db.execute(f"SELECT 1 FROM pending WHERE {live}", (user_code, time.time())).fetchone()
-            return False if found else None
-
-    def decision(self, user_code):
-        """``(approved, label)`` once the code is decided, else None."""
-        with self._lock:
-            row = self._connection().execute("SELECT attributes FROM pending WHERE user_code=?",
-                                             (user_code,)).fetchone()
-        attrs = json.loads(row[0]) if row else {}
-        return (attrs["approved"], attrs.get("label")) if isinstance(attrs.get("approved"), bool) else None
-
-    def forget(self, user_code):
-        with self._lock:
-            db = self._connection()
-            with db:
-                db.execute("DELETE FROM pending WHERE user_code=?", (user_code,))
 
     def close(self):
         with self._lock:

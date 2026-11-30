@@ -29,10 +29,10 @@ a credential label. Its routes (`POST decide`, `GET credentials`,
 `DELETE credentials/{id}` under `/api/plugins/hermes-converse/`) are authenticated by
 the dashboard's own sign-in.
 
-The dashboard is a separate process from the gateway. Pending user codes, with their
-expiry, decision and label, are rows in `credentials.db` that the gateway writes and
-the dashboard decides in one statement, so a code is decided once. The gateway reads
-the decision when the client polls.
+The signed-in dashboard calls the profile gateway's registered `devices.manage` plugin RPC
+for decisions, listing and revocation. Only the backend supplies the profile API key to
+authorize management. An unavailable gateway returns 503. The gateway decides live codes
+once, limits decisions to ten per minute per profile and keeps pending grants in memory.
 
 OAuth endpoints require TLS, including through a loopback TLS proxy that overwrites
 `X-Forwarded-Proto`. Do not trust that header from remote peers; reject foreign Origin
@@ -45,9 +45,9 @@ JWTs. Preserve unknown attributes during updates. JWTs require issuer, voice aud
 subject (credential ID), issue time and unique token ID; use fixed HS256 validation.
 They have no fixed expiration or refresh token. A valid signature also requires an
 active credential record; revoke it after 365 days without authenticated use. Update
-last use at most once per minute. Active sockets count as use and are checked every two seconds.
+last use at most once per minute. Active sockets count as use and are touched every minute.
 Credential listing removes inactive expired records. Manual revocation deletes the
-record; the next check closes its sockets with 4401; it does not delete conversations or history.
+record and closes its sockets with 4401; it does not delete conversations or history.
 
 Accept voice JWTs only on the voice WebSocket and wake-model downloads. Administrative
 routes still probe the API server's profile key. Obtain JWT clients' model catalogs via

@@ -128,7 +128,7 @@ class ConverseRoute:
                  hub: Optional[ConversationHub] = None,
                  device_store: Optional[DeviceStore] = None,
                  settings_setter: Optional[Callable[[str, Any], None]] = None,
-                 wake_words: Optional[WakeWords] = None) -> None:
+                 wake_words: Optional[WakeWords] = None, oauth=None) -> None:
         self._settings_getter = settings_getter
         self._settings_setter = settings_setter
         self._wake_words = wake_words or WakeWords()
@@ -142,7 +142,7 @@ class ConverseRoute:
         self._named_connections: dict[str, _NamedConnection] = {}
         self.admin = Admin(self._devices, self.hub, base_url_resolver)
         from .device_oauth import DeviceOAuth
-        self._oauth = DeviceOAuth()
+        self._oauth = oauth or DeviceOAuth()
 
     async def _arbitrator_for_settings(self, settings: Settings) -> Optional[Arbitrator]:
         """Lazily create the shared arbitrator when arbitration is enabled."""
@@ -1145,12 +1145,20 @@ async def _flush_tracing(app: web.Application) -> None:
 def make_platform_factory(ctx: Any, *, hub: Optional[ConversationHub] = None) -> Callable[[Any, Any], None]:
     """The ``register_platform_handler("api_server", ...)`` factory: ``factory(app, adapter)``."""
 
+    from .device_oauth import DeviceOAuth
+    if hasattr(ctx, "register_rpc"):
+        oauth = DeviceOAuth()
+        ctx.register_rpc("devices.manage", oauth.management_rpc)
+    else:
+        oauth = DeviceOAuth(public_url=lambda: "")
+        logger.warning("converse: dashboard linking requires Hermes plugin RPC support")
+
     def factory(app: web.Application, adapter: Any) -> None:
         def _base_url() -> str:
             return loopback_base_url(adapter, str(ctx.get_config("api_base_url", "") or ""))
 
         route = ConverseRoute(settings_getter=ctx.get_config, base_url_resolver=_base_url, hub=hub,
-                              settings_setter=ctx.set_config)
+                              settings_setter=ctx.set_config, oauth=oauth)
         if route.wire(app):
             logger.info("converse: %s registered on the API server", ROUTE_PATH)
 

@@ -21,7 +21,6 @@ from .device_credentials import CredentialStore
 
 OAUTH_PREFIX = "/v1/audio/oauth"
 LINK_TAB = "/link"  # the dashboard tab in dashboard/manifest.json
-REVOCATION_POLL = 2  # seconds before a credential revoked in the dashboard loses its sockets
 logger = logging.getLogger(__name__)
 NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
 
@@ -96,11 +95,10 @@ class _DeviceEndpoint(DeviceAuthorizationEndpoint):
                 return code
 
     def save_device_credential(self, client_id, scope, data):
-        expires_at = time.time() + self.EXPIRES_IN
-        self.server.owner.store.offer(data["user_code"], expires_at)
         self.server.owner.pending[data["device_code"]] = DeviceCredentialDict(
-            client_id=client_id, scope=scope, user_code=data["user_code"], expires_at=expires_at,
-            next_poll=time.monotonic() + self.INTERVAL, interval=self.INTERVAL)
+            client_id=client_id, scope=scope, user_code=data["user_code"],
+            expires_at=time.time() + self.EXPIRES_IN, next_poll=time.monotonic() + self.INTERVAL,
+            interval=self.INTERVAL, decision=None, label="Arya voice client")
 
 
 class _DeviceGrant(DeviceCodeGrant):
@@ -113,8 +111,10 @@ class _DeviceGrant(DeviceCodeGrant):
         return credential
 
     def query_user_grant(self, user_code):
-        decision = self.server.owner.store.decision(user_code)
-        return decision and ({"label": decision[1]}, decision[0])
+        for credential in self.server.owner.pending.values():
+            if credential["user_code"] == user_code and credential["decision"] is not None:
+                return credential, credential["decision"]
+        return None
 
     def should_slow_down(self, credential):
         now = time.monotonic()
@@ -127,9 +127,9 @@ class _DeviceGrant(DeviceCodeGrant):
     def validate_device_credential(self, credential):
         # Authlib checks the pending interval only before approval. Enforce it for
         # approved grants too, without masking terminal denial/expiry responses.
-        grant = None if credential.is_expired() else self.query_user_grant(credential["user_code"])
-        if grant and grant[1] and self.should_slow_down(credential):
-            raise SlowDownError()
+        if not credential.is_expired() and credential["decision"] is True:
+            if self.should_slow_down(credential):
+                raise SlowDownError()
         return super().validate_device_credential(credential)
 
 
@@ -154,9 +154,7 @@ class _Server(AuthorizationServer):
 
     def save_token(self, token, request):
         # Serialization by DeviceOAuth.lock makes redemption single-use.
-        credential = self.owner.pending.pop(request.payload.data["device_code"], None)
-        if credential:
-            self.owner.store.forget(credential["user_code"])
+        self.owner.pending.pop(request.payload.data["device_code"], None)
 
     def create_oauth2_request(self, request):
         return request
@@ -182,6 +180,7 @@ class DeviceOAuth:
         self.server = _Server(self)
         self.sockets = {}  # credential ID -> authenticated sockets
         self.attempts = {}
+        self.loop = None
 
     def wire(self, app):
         app.router.add_post(OAUTH_PREFIX + "/device_authorization", self.authorize)
@@ -189,18 +188,21 @@ class DeviceOAuth:
         app.cleanup_ctx.append(self.lifecycle)
 
     async def lifecycle(self, app):
+        self.loop = asyncio.get_running_loop()
         task = asyncio.create_task(self._keep_connected_active())
         yield
+        self.loop = None
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
         for identity in list(self.sockets):
             await self._close_sockets(identity)
+        self.pending.clear()
         await asyncio.to_thread(self.store.close)
 
     async def _keep_connected_active(self):
         while True:
-            await asyncio.sleep(REVOCATION_POLL)
+            await asyncio.sleep(60)
             async with self.lock:
                 for identity in list(self.sockets):
                     if not await asyncio.to_thread(self.store.touch, identity):
@@ -220,13 +222,13 @@ class DeviceOAuth:
         if origin and origin != f"https://{request.host}":
             raise web.HTTPForbidden(text="Origin refused", headers=NO_STORE)
 
-    def _limit(self, request, action, count):
+    def _limit(self, peer, action, count):
         now = time.monotonic()
         # Bound memory even when exposed directly to many distinct source addresses.
         for key in list(self.attempts):
             if not self.attempts[key] or now - self.attempts[key][-1] >= 60:
                 del self.attempts[key]
-        key = (request.remote, action)
+        key = (peer, action)
         if key not in self.attempts and len(self.attempts) >= 1024:
             raise web.HTTPTooManyRequests(headers={**NO_STORE, "Retry-After": "60"})
         attempts = self.attempts.setdefault(key, deque())
@@ -261,9 +263,9 @@ class DeviceOAuth:
 
     async def authorize(self, request):
         oauth = await self._oauth_request(request)
-        self._limit(request, "authorize", 10)
+        self._limit(request.remote, "authorize", 10)
         base = await asyncio.to_thread(self.public_url)
-        if not base:
+        if not base or not base.startswith("https://"):
             logger.warning("converse: voice clients cannot be linked until dashboard.public_url is set")
             raise web.HTTPServiceUnavailable(text='{"error":"temporarily_unavailable"}',
                                              content_type="application/json", headers=NO_STORE)
@@ -279,10 +281,57 @@ class DeviceOAuth:
 
     async def token(self, request):
         oauth = await self._oauth_request(request)
-        self._limit(request, "token", 120)
+        self._limit(request.remote, "token", 120)
         async with self.lock:
             result = await _oauth_work(self.server.create_token_response, oauth)
         return self._respond(result)
+
+    async def manage(self, action, params):
+        """Run credential management on the event loop that owns pending grants and sockets."""
+        async with self.lock:
+            if action == "credentials":
+                return {"credentials": await asyncio.to_thread(self.store.list)}
+            if action == "revoke":
+                identity = params.get("id")
+                if not isinstance(identity, str):
+                    raise web.HTTPBadRequest(text="Missing credential ID")
+                await asyncio.to_thread(self.store.revoke, identity)
+                await self._close_sockets(identity)
+                return {"status": "revoked"}
+            if action != "decide":
+                raise web.HTTPBadRequest(text="Unknown action")
+            self._limit("dashboard", "decide", 10)
+            code, label, approved = params.get("user_code"), params.get("label"), params.get("approved")
+            if (not isinstance(code, str) or len(code) > 16 or type(approved) is not bool
+                    or not isinstance(label, str) or not label.strip() or len(label) > 100
+                    or any(ord(c) < 32 for c in label)):
+                raise web.HTTPBadRequest(text="Invalid code, decision or label")
+            code = code.strip().upper()
+            for grant in self.pending.values():
+                if grant["user_code"] == code and not grant.is_expired():
+                    if grant["decision"] is not None:
+                        raise web.HTTPConflict(text="Code already decided")
+                    grant.update(decision=approved, label=label.strip())
+                    return {"status": "approved" if approved else "denied"}
+            raise web.HTTPBadRequest(text="Unknown or expired code")
+
+    async def management_rpc(self, params, *, session_id=None):
+        # Hermes dispatches plugin RPC in a worker loop. Only the API-server loop owns live grants.
+        # session:control also admits non-dashboard peers. Require the dashboard backend's profile key.
+        import hmac
+        from hermes_cli.config import get_env_value
+        key = await asyncio.to_thread(get_env_value, "API_SERVER_KEY")
+        candidate = params.get("key")
+        if not key or not isinstance(candidate, str) or not hmac.compare_digest(key.encode(), candidate.encode()):
+            return {"error": "Permission denied", "status_code": 403}
+        loop = self.loop
+        if loop is None or not loop.is_running():
+            return {"error": "Voice gateway unavailable", "status_code": 503}
+        try:
+            future = asyncio.run_coroutine_threadsafe(self.manage(params.get("action"), params), loop)
+            return await asyncio.wrap_future(future)
+        except web.HTTPException as exc:
+            return {"error": exc.reason if exc.status == 429 else exc.text, "status_code": exc.status}
 
     async def _close_sockets(self, identity):
         sockets = self.sockets.pop(identity, set())
