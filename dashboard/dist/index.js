@@ -9,11 +9,13 @@
     body: body === undefined ? undefined : JSON.stringify(body) });
 
   function VoiceDevices() {
-    const [groups, setGroups] = useState(["", ""]);
+    const [letters, setLetters] = useState("");
+    const [selection, setSelection] = useState(null);
     const [verified, setVerified] = useState(false);
     const [busy, setBusy] = useState(false);
-    const second = SDK.React.useRef(null);
-    const code = groups.join("-");
+    const input = SDK.React.useRef(null);
+    const format = value => value.slice(0, 4) + "-" + value.slice(4);
+    const code = format(letters);
     const [label, setLabel] = useState("Arya voice client");
     const [status, setStatus] = useState("");
     const [credentials, setCredentials] = useState([]);
@@ -36,27 +38,19 @@
       }
     };
 
-    const codeField = index => h(Input, {
-      id: index ? "voice-code-second" : "voice-code", ref: index ? second : undefined,
-      value: groups[index], maxLength: 4, disabled: busy, spellCheck: false,
-      autoComplete: "off", autoCapitalize: "characters",
-      "aria-label": index ? "Last four code letters" : "First four code letters",
-      placeholder: "••••", style: { width: "6em", textAlign: "center", fontFamily: "monospace",
-        letterSpacing: ".18em", fontSize: "1.25rem" },
-      onChange: event => {
-        const value = event.target.value.toUpperCase().replace(/[^A-Z]/g, "");
-        setGroups(index ? [groups[0], value] : [value, groups[1]]);
-        setStatus("");
-        if (!index && value.length === 4) second.current?.focus();
-      },
-      onPaste: event => {
-        const match = event.clipboardData.getData("text").trim().match(/^([a-z]{4})[-\s]?([a-z]{4})$/i);
-        if (!match) return;
+    const trackSelection = event => setSelection([event.target.selectionStart, event.target.selectionEnd]);
+    const cells = Array.from({ length: 8 }, (_, index) => {
+      const active = selection && index >= Math.min(selection[0], 7) && index <= Math.max(selection[0], selection[1] - 1);
+      return h("span", { key: index, "aria-hidden": true, onPointerDown: event => {
+        if (busy) return;
         event.preventDefault();
-        const parts = match.slice(1).map(part => part.toUpperCase());
-        setGroups(parts);
-        check(parts.join("-"));
-      }
+        input.current.focus();
+        input.current.setSelectionRange(index, index + 1);
+      }, style: { display: "grid", placeItems: "center", border: "1px solid", borderRadius: ".4rem",
+        borderColor: active ? "currentColor" : "var(--border, currentColor)",
+        outline: active ? "2px solid currentColor" : undefined, outlineOffset: "-2px",
+        height: "clamp(2.6rem, 8vw, 3.4rem)", minWidth: 0, font: "600 1.45rem monospace",
+        cursor: "text" } }, letters[index] || "");
     });
 
     const decide = approved => {
@@ -64,7 +58,7 @@
       return SDK.fetchJSON(API + "/decide", json("POST", { user_code: code, label, approved }))
       .then(() => {
         setStatus(approved ? "Approved. Return to your voice client." : "Request denied.");
-        setGroups(["", ""]);
+        setLetters("");
         setVerified(false);
         // The client collects its credential on its next poll, a few seconds from now.
         if (approved) setTimeout(load, 8000);
@@ -75,9 +69,9 @@
       .catch(error => setStatus(error.message));
     const when = seconds => new Date(seconds * 1000).toLocaleString();
 
-    return h("div", { className: "flex flex-col gap-4" },
+    return h("div", { className: "flex flex-col gap-4", style: { width: "100%", maxWidth: "30rem", margin: "2rem auto" } },
       h(Card, null,
-        h(CardHeader, null, h(CardTitle, null, "Link a voice client")),
+        h(CardHeader, null, h(CardTitle, null, verified ? "Authorize Arya" : "Link a voice client")),
         h(CardContent, { className: "flex flex-col gap-3" },
           verified ? h(SDK.React.Fragment, null,
             h("p", null, "Approve ", h("strong", null, code), " only if you started this request. " +
@@ -89,20 +83,36 @@
               h(Button, { disabled: busy || !label.trim(), onClick: () => decide(true) }, "Approve"),
               h(Button, { variant: "outline", disabled: busy, onClick: () => decide(false) }, "Deny"),
               h(Button, { variant: "ghost", disabled: busy, onClick: () => {
-                setVerified(false); setGroups(["", ""]); setStatus("");
+                setVerified(false); setLetters(""); setStatus("");
               } }, "Change code")))
             : h("form", { className: "flex flex-col gap-3", onSubmit: event => {
                 event.preventDefault();
-                if (!busy && groups.every(part => part.length === 4)) check(code);
+                if (!busy && letters.length === 8) check(code);
               } },
               h(Label, { htmlFor: "voice-code" }, "Enter or paste the code from your voice client"),
-              h("div", { className: "flex items-center gap-2" },
-                codeField(0), h("span", { "aria-hidden": true }, "–"), codeField(1)),
-              h(Button, { type: "submit", disabled: busy || groups.some(part => part.length !== 4),
-                className: "self-start" }, "Continue")),
+              h("div", { style: { position: "relative", display: "grid", alignItems: "center", gap: ".22rem",
+                gridTemplateColumns: "repeat(4,minmax(0,1fr)) auto repeat(4,minmax(0,1fr))" } },
+                h("input", { id: "voice-code", ref: input, value: letters, disabled: busy, autoFocus: true,
+                  autoComplete: "one-time-code", autoCapitalize: "characters", spellCheck: false,
+                  style: { position: "absolute", inset: 0, width: "100%", opacity: 0, pointerEvents: "none" },
+                  onFocus: trackSelection, onSelect: trackSelection, onBlur: () => setSelection(null),
+                  onChange: event => {
+                    setLetters(event.target.value.toUpperCase().replace(/[^A-Z]/g, "").slice(0, 8));
+                    setStatus("");
+                  },
+                  onPaste: event => {
+                    const text = event.clipboardData.getData("text").trim();
+                    if (!/^[A-Z]{4}[-\s]?[A-Z]{4}$/i.test(text)) return;
+                    event.preventDefault();
+                    const value = text.toUpperCase().replace(/[-\s]/g, "");
+                    setLetters(value);
+                    check(format(value));
+                  } }),
+                ...cells.slice(0, 4), h("span", { "aria-hidden": true }, "–"), ...cells.slice(4)),
+              h(Button, { type: "submit", disabled: busy || letters.length !== 8 }, "Continue")),
           h("p", { className: "text-sm", role: "status", "aria-live": "polite" }, status))),
-      h(Card, null,
-        h(CardHeader, null, h(CardTitle, null, "Linked clients")),
+      h("details", null,
+        h("summary", { style: { cursor: "pointer" } }, "Linked clients"),
         h(CardContent, { className: "flex flex-col gap-2" },
           credentials.length ? credentials.map(credential =>
             h("div", { key: credential.id, className: "flex items-center justify-between gap-2 text-sm" },
