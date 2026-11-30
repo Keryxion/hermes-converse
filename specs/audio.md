@@ -40,7 +40,9 @@ endpointing and transcription expect, on its own copy:
 
 - One gain per device, learned from the quiet end of the room's level while
   its session is idle. A microphone whose room floor is already at a normal
-  level keeps it; a quieter one is raised, up to +40 dB. The server keeps what
+  level keeps it; a quieter one is raised, up to +40 dB, and with Silero one whose
+  own noise sits just above the detector's floor is raised 12 dB, easing to none
+  at four times that floor, so quiet speech over it is still heard. The server keeps what
   it learned per `device_name`, across reconnects and its own restarts, so a
   device's first request after either is heard at its usual level.
 - The gain is held while a capture, a turn, or a reply is under way. A voice

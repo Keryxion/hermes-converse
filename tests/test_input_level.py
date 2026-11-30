@@ -30,8 +30,19 @@ def test_quiet_floor_is_brought_up_and_a_normal_one_left_alone():
     assert 11 <= quiet.gain <= 16  # TARGET_FLOOR 40 over a floor near 3: about +22 dB
     normal = InputLevel(np)
     for i in range(40):
-        normal.apply(block(120, i), learn=True)
+        normal.apply(block(200, i), learn=True)
     assert normal.gain == 1.0
+
+
+def test_a_noisy_floor_is_lifted_less_the_higher_it_is():
+    assert level.gain_for(70) == 1.0 and level.gain_for(25) == pytest.approx(1.6)   # not without Silero
+    gains = {floor: level.gain_for(floor, noisy_boost=True) for floor in (3, 10, 25, 40, 70, 120, 160, 300)}
+    assert gains[3] == pytest.approx(level.TARGET_FLOOR / 3)   # a very quiet device: as before
+    assert gains[25] == level.MIN_BOOST and gains[40] == pytest.approx(level.MIN_BOOST)
+    assert gains[70] == pytest.approx(160 / 70) and gains[120] == pytest.approx(160 / 120)
+    assert gains[160] == 1.0 and gains[300] == 1.0
+    ordered = list(gains.values())
+    assert ordered == sorted(ordered, reverse=True)
 
 
 def test_gain_is_capped_and_waits_for_enough_blocks():
@@ -100,6 +111,32 @@ async def test_quiet_speech_is_heard_on_an_echo_floor(monkeypatch, attenuation_d
         assert heard == "heard", f"speech {attenuation_db} dB down over the Echo's floor was not captured"
     else:
         assert heard is None, "expected the ungained Echo level to be missed (the bug this fixes)"
+
+
+@pytest.mark.parametrize("speech", [True, False])
+async def test_quiet_speech_is_heard_over_a_noisy_floor(monkeypatch, speech):
+    """#242: over a floor of 70 RMS, speech 40 dB under the corpus (RMS 57) was missed at unity gain
+    and is heard with the gain a noisy floor gets; the noise alone starts no turn."""
+    session_loader = lambda: real_silero()  # noqa: E731
+    monkeypatch.setattr("hermes_converse.speech_detector.load_silero_session", session_loader)
+    monkeypatch.setattr("hermes_converse.silero_vad.load_silero_session", session_loader)
+    if real_silero()[0] is None:
+        pytest.skip("Silero model not available")
+    session = ConverseSession(np, vad_model="silero", transcribe=lambda path: "heard")
+    voice = _jfk() * 10 ** (-40 / 20) if speech else np.zeros(64000)
+    pcm = np.concatenate([noise(70, 32000, 1), voice + noise(70, len(voice), 2), noise(70, 48000, 3)])
+    session.start()
+    try:
+        session.stream.feed(np.clip(np.round(pcm), -32768, 32767).astype(np.int16).tobytes())
+        try:
+            heard = await session.transcripts.get_async(8)
+        except Exception:
+            heard = None
+    finally:
+        session.stop()
+        await asyncio.wait_for(session._worker, 2)
+    assert session._level.gain_db > 5
+    assert heard == ("heard" if speech else None)
 
 
 def test_a_devices_floor_carries_over_to_its_next_session(monkeypatch, tmp_path):
