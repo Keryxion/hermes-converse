@@ -48,6 +48,13 @@ async def test_bad_requests_stay_at_gateway(server, fields):
     _, client = server
     response = await start(client, **fields)
     assert response.status == 400 and "Location" not in response.headers
+    body = await response.json()
+    assert body["error"] == "invalid_request"
+    if fields.get("client_id") == "unknown":
+        assert "client_id" in body["error_description"]
+    else:
+        expected = ANDROID if fields.get("client_id") == "arya-android" else WEB
+        assert "redirect_uri" in body["error_description"] and expected in body["error_description"]
 
 
 @pytest.mark.parametrize("fields,error", [

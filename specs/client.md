@@ -57,7 +57,7 @@ Generate a random state and a fresh PKCE verifier (32 random bytes encoded as un
 GET /v1/audio/oauth/authorize?response_type=code&client_id=arya-web&redirect_uri=https%3A%2F%2Farya.keryxion.dev%2F&state=<random-state>&code_challenge=<digest>&code_challenge_method=S256
 ```
 
-Sign in to the Hermes dashboard and approve or deny voice access. The callback receives `?code=<one-time-code>&state=<original-state>` or `?error=access_denied&state=<original-state>`. Both responses include `iss` (the HTTPS gateway origin). Verify it matches the gateway selected at the start of the attempt and reject mismatched or missing state before exchanging a code. Remove callback parameters from browser history before loading other resources. An unknown client or unregistered callback fails at Hermes. Codes expire after five minutes and bind to the public client, callback and challenge.
+Sign in to the Hermes dashboard and approve or deny voice access. The callback receives `?code=<one-time-code>&state=<original-state>` or `?error=access_denied&state=<original-state>`. Both responses include `iss` (the HTTPS gateway origin). Verify it matches the gateway selected at the start of the attempt and reject mismatched or missing state before exchanging a code. Remove callback parameters from browser history before loading other resources. For an unknown client or mismatched callback, Hermes returns HTTP 400 locally with `error: "invalid_request"` and an `error_description` identifying the registration problem. Codes expire after five minutes and bind to the public client, callback and challenge.
 
 ```http
 POST /v1/audio/oauth/token

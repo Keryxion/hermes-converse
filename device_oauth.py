@@ -293,13 +293,13 @@ class DeviceOAuth:
             try:
                 handle = await _oauth_work(self.browser.begin, query, f"https://{request.host}")
             except OAuth2Error as error:
+                if not error.redirect_uri:
+                    return web.json_response(dict(error.get_body()), status=400, headers=NO_STORE)
                 params = {"error": error.error, "iss": f"https://{request.host}"}
                 if error.state:
                     params["state"] = error.state
                 raise web.HTTPFound(location=error.redirect_uri + "?" + urlencode(params),
                                     headers={**NO_STORE, "Referrer-Policy": "no-referrer"}) from None
-            except ValueError:
-                return web.json_response({"error": "invalid_request"}, status=400, headers=NO_STORE)
         raise web.HTTPFound(location=base.rstrip("/") + LINK_TAB + "?login=" + handle,
                             headers={**NO_STORE, "Referrer-Policy": "no-referrer"})
 

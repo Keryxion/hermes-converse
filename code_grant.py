@@ -87,8 +87,10 @@ class BrowserGrants:
 
     def begin(self, fields, issuer):
         client = self.client(fields.get("client_id"))
-        if not client or client.redirect_uri != fields.get("redirect_uri"):
-            raise ValueError("Unregistered callback")
+        if not client:
+            raise InvalidRequestError("The client_id has no registered callback on this Hermes profile.")
+        if client.redirect_uri != fields.get("redirect_uri"):
+            raise InvalidRequestError(f"The redirect_uri must exactly match the registered callback for {client.client_id}: {client.redirect_uri}")
         state = fields.get("state", "")
         error = None
         if fields.get("response_type") != "code":
