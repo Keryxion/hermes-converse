@@ -57,6 +57,27 @@ this server, using any device name; it cannot manage credentials or access other
 
 ### Authenticate the voice connection
 
+### Connect to Hermes from Arya Web or Android
+
+Use public client ID `arya-web` or `arya-android`. Register a separate, exact HTTPS callback for each in the gateway's plugin settings (`web_redirect_uri`, `android_redirect_uri`). Example registrations are `https://arya.example/oauth/callback` and `https://arya.example/android/callback`. Android opens the system browser and returns through a verified Android App Link. The app owns its callback domain and Digital Asset Links association. Web opens a top-level browser navigation.
+
+Generate a random state and a fresh PKCE verifier (32 random bytes encoded as unpadded base64url works for each). Save them with the chosen Hermes URL and redirect URI for this attempt. Hash the ASCII verifier with SHA-256 and encode the digest as unpadded base64url. Navigate to the gateway (query values URL-encoded):
+
+```http
+GET /v1/audio/oauth/authorize?response_type=code&client_id=arya-web&redirect_uri=https%3A%2F%2Farya.example%2Foauth%2Fcallback&state=<random-state>&code_challenge=<digest>&code_challenge_method=S256
+```
+
+Sign in to the Hermes dashboard and approve or deny voice access. The callback receives `?code=<one-time-code>&state=<original-state>` or `?error=access_denied&state=<original-state>`. Reject mismatched or missing state. Remove callback parameters from browser history before loading other resources. An unknown client or unregistered callback fails at Hermes. Codes expire after five minutes and bind to the public client, callback and challenge.
+
+```http
+POST /v1/audio/oauth/token
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=authorization_code&client_id=arya-web&redirect_uri=https%3A%2F%2Farya.example%2Foauth%2Fcallback&code=<one-time-code>&code_verifier=<original-verifier>
+```
+
+Use a credential-free fetch (`credentials: "omit"`). Register the Web origin or the Capacitor WebView origin (`https://localhost`) in the API server's CORS settings for token exchange and WebSocket access. The Android exchange may also run natively. Success returns `{"access_token":"<voice-JWT>","token_type":"Bearer"}`. Use it as the voice key below. Each approval creates a separately revocable credential. There is no fixed expiration or refresh token. After revocation or a year of inactivity, sign in again. A failed or repeated redemption returns an OAuth error. Restart authorization with a new verifier and state.
+
 Open the WebSocket and send `start` as the first frame. Use either an issued voice token or the existing profile `API_SERVER_KEY` as `<KEY>`:
 
 - Browser: offer `hermes-voice-v1` and `hermes-key.<KEY>` in `Sec-WebSocket-Protocol`.
