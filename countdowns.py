@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Optional
 
-from .voice_tools import TOOLSET
+from .voice_tools import register_converse_tool
 
 logger = logging.getLogger(__name__)
 
@@ -284,5 +284,5 @@ class Countdowns:
 
 def register_tool(ctx: Any, hub: Any) -> None:
     hub.countdowns = Countdowns(hub)
-    ctx.register_tool(name="countdown", toolset=TOOLSET, schema=SCHEMA, handler=hub.countdowns.handle,
-                      description=SCHEMA["description"], emoji="⏲️")
+    register_converse_tool(ctx, name="countdown", schema=SCHEMA, handler=hub.countdowns.handle,
+                           description=SCHEMA["description"], emoji="⏲️")
