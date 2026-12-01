@@ -162,7 +162,7 @@ scroll away; the compact indicator stays visible.
 | Pyramid | Shared top display and all four side groups show matching state/activity. Small lights part of each group; level modulates extent/brightness. Adapt travel to layout, retaining direction/period. |
 | Echo screen band | Unrolled ring with talker centered, using ring colors/timing. |
 | Echo face | Attentive listening, searching thinking, mouth moving with reply; state color agrees with band. |
-| Single LED | Travel becomes breath/pulse; small is dimmer than full. |
+| Single LED (Echo Input, Muse Luxe, Spotpear) | Travel becomes breath/pulse; small is dimmer than full. Connecting keeps the state's Blue breath independent of microphone activity; speaking brightness follows reply audio. |
 
 Reduce Motion removes chase, decorative breath/pulse, and animated level
 transitions. Keep static state color with text/icon/shape, visible mute/faults,
