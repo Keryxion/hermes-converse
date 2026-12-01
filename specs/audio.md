@@ -7,26 +7,26 @@ Echo hears them, and a person who talks over a reply interrupts it.
 
 Each device's microphone delivers speech at its own level. The same voice can
 arrive 30 dB apart on two devices, and 20 dB apart on one device between up
-close and across the room. Level is information, not a setting: the server uses
-it to tell a voice raised over a reply from the reply's own echo. So the device
-sends what its microphone hears, and the server makes its decisions not depend
-on how loud that is.
+close and across the room. During a reply, the server uses the difference in level
+between the speaker's echo and a person talking over it to detect interruptions.
 
 ## What the device sends
 
 - Send the microphone's own output: after the device's echo cancellation and
   beamforming where it has them, as mono samples at `input_rate`, sent as
   PCM16 or encoded as Opus when selected in `start` (client spec, section 2).
-- Send it at the level it was captured. No automatic gain control, no fixed
-  digital gain, no dynamic range compression, limiting, noise gate, or noise
-  suppression that lowers speech. Adaptive gain makes a voice raised over a reply look like the
-  voice before it and lifts residual echo into false barge-in; any gain hides
-  what the microphone heard. Quiet PCM16 still carries the speech.
+- Client automatic gain control (AGC) is optional. Hold the microphone gain
+  constant from the start of reply playback through pauses between phrases,
+  buffered playback, and the last audible echo, including after an interruption.
+  Exclude the device's own playback and its returning echo (slapback) from AGC
+  learning so they cannot drive a gain increase during or after the reply.
+- Do not apply additional fixed digital gain, dynamic range compression,
+  limiting, a noise gate, or noise suppression that lowers speech.
 - Allowed: echo cancellation and beamforming, format conversion that loses no
   level (sample rate, a lossless narrowing to 16 bits), and analog preamp
   settings.
-- Opus encoding is allowed when selected, with DTX off; keep the encoder input
-  at the captured level and send every packet as the client spec requires.
+- Opus encoding is allowed when selected. Disable DTX, preserve the upstream
+  microphone level at the encoder input, and send every packet as the client spec requires.
 - A wake word engine that wants a different level changes its own copy, never
   the audio sent upstream.
 
