@@ -314,11 +314,11 @@ The continuation starts after that terminal frame, and its audio after its own `
 ```text
 ← {"type":"speaking","turn_id":"A"}
 ← binary audio for A
-    (the person speaks, or the client sends cancel)
+    (the person speaks)
 ← {"type":"interrupted","turn_id":"A"}
 ← {"type":"turn_done","turn_id":"A"}
 → {"type":"state","turn_id":"A","state":"listening"}
-    (speech continues as turn B; cancel alone creates no B)
+    (speech continues as turn B)
 ← {"type":"state","turn_id":"B","state":"thinking"}
 ← {"type":"thinking","turn_id":"B","tool_calls":0,"reasoning_tokens":null}
 ```
@@ -331,6 +331,8 @@ The continuation starts after that terminal frame, and its audio after its own `
 
 Report the state after discarding playback. An old turn's report must not discard
 a continuation. The server retains echo protection until the report or a bounded timeout.
+Cancel uses the same terminal sequence without B; its microphone state follows
+the turn-ending table below.
 
 ### A wake word heard during a turn
 
@@ -406,7 +408,7 @@ network/scheduling delay (for example 15 s). Trace updates when enabled.
 
 Server no-progress timeout is `turn_timeout_seconds` (default 120 s). Tool-call
 start/finish, model calls, reply text/audio, and pending approvals count as
-progress; liveness frames and pacing waits do not extend that deadline.
+progress; liveness frames do not. Pacing waits are excluded from timeout accounting.
 An unchanged counter proves liveness, not advancement. Client absolute limits
 remain independent, except while approvals wait. Updates stop before terminal
 frames and on disconnect; late arrivals must not refresh a completed turn.
