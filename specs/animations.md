@@ -289,7 +289,7 @@ colors, audio-source rules, and mute visibility as the square indicator.
 | Pyramid top display and side LEDs | The Atom S3R top display shows the shared square indicator. All four side LED groups show the same state and audio activity at the same time as the display, using level-driven extent or brightness within each group. A small state lights a small part of each group. Adapt travelling motion to the LED layout while preserving its direction and period. |
 | Echo screen band | The ring unrolled into a band with the talker at the center, using the ring's colors and timing. |
 | Echo face | Eyes and mouth express the state: attentive while listening, searching while thinking, mouth moving with the reply while speaking. The face uses the state color and agrees with the band. |
-| Single LED (Echo Input) | Travelling states breathe or pulse instead. Color and brightness carry the state: a small state is dimmer than a full one. |
+| Single LED (Echo Input, Muse Luxe, Spotpear) | Travelling states breathe or pulse instead. Color and brightness carry the state: a small state is dimmer than a full one. Connecting uses Blue with a smooth 1.6 s breath independent of microphone activity. Speaking uses Speaking blue, with brightness driven by reply audio level. |
 
 When Reduce Motion is enabled, remove chasing, decorative breathing, and
 pulsing. Show a static state color with text, an icon, or a shape; keep mute
