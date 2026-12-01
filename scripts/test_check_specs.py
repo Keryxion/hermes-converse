@@ -53,9 +53,26 @@ class SpecBudgetTests(unittest.TestCase):
 
     def test_only_same_quote_depth_closes_a_fence(self):
         self.assertEqual(count_lines('```text\n> ```\n```\n'), (3, 3))
-        self.assertEqual(count_lines('> ```mermaid\n```\n> ```\n'), (3, 0))
+        self.assertEqual(count_lines('> ```mermaid\n>> ```\n> ```\n'), (3, 0))
         with self.assertRaisesRegex(ValueError, "unclosed"):
             count_lines('> ```mermaid\n> A --> B\n```\n')
+
+    def test_quoted_fence_must_close_before_leaving_its_quote(self):
+        for language in ('mermaid', 'json'):
+            for boundary in ('\n', 'ordinary prose\n', '> outside inner quote\n'):
+                with self.subTest(language=language, boundary=boundary):
+                    markdown = f'>> ```{language}\n>> content\n{boundary}>> ```\n'
+                    with self.assertRaisesRegex(ValueError, "unclosed fenced block at end of block quote"):
+                        count_lines(markdown)
+
+    def test_separate_quotes_cannot_hide_over_budget_prose(self):
+        markdown = '> ```mermaid\n> A --> B\n\n' + 'ordinary prose\n' * 2501 + '\n> ```\n'
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'bypass.md').write_text(markdown)
+            with redirect_stdout(StringIO()) as output:
+                self.assertEqual(check_specs(root), 1)
+            self.assertIn('bypass.md: unclosed fenced block at end of block quote', output.getvalue())
 
     def test_missing_final_newline(self):
         self.assertEqual(count_lines("one\ntwo"), (2, 2))

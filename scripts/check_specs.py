@@ -21,6 +21,8 @@ def count_lines(markdown: str) -> tuple[int, int]:
         while match := QUOTE.match(line):
             line = line[match.end():]
             depth += 1
+        if fence is not None and depth < fence_depth:
+            raise ValueError("unclosed fenced block at end of block quote")
         if fence is None:
             match = FENCE.fullmatch(line)
             if match and not (match[1][0] == "`" and "`" in match[2]):
