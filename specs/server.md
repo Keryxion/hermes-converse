@@ -34,9 +34,20 @@ for decisions, listing and revocation. Only the backend supplies the profile API
 authorize management. An unavailable gateway returns 503. The gateway decides live codes
 once, limits code checks and decisions together to ten per minute per profile and keeps pending grants in memory.
 
+For `arya-web` and `arya-android`, configure one exact HTTPS callback per public client
+in `web_redirect_uri` and `android_redirect_uri`. Unset registrations disable that client.
+Callbacks have a host and path, with no userinfo, wildcard, query or fragment. Serve
+`GET /v1/audio/oauth/authorize` and exchange codes at the existing token endpoint. Keep
+consent requests for ten minutes and codes for five, bounded to 256 outstanding together.
+The authenticated dashboard inspects and decides the request via the profile gateway RPC.
+Consume each decision and approved code once. Authlib checks the S256 verifier, client and
+redirect URI. Return the HTTPS gateway origin as `iss` on callback. Restart discards outstanding
+requests and codes. The same credential store and socket revocation path serve both grants.
+
 OAuth endpoints require TLS, including through a loopback TLS proxy that overwrites
 `X-Forwarded-Proto`. Do not trust that header from remote peers; reject foreign Origin
-headers. A reverse proxy must prevent direct external access to its backend.
+headers except on authorization-code exchange from the registered Web origin or Android WebView.
+Hermes also enforces its API-server CORS allowlist for cross-origin HTTP and sockets. A reverse proxy must prevent direct external access to its backend.
 
 Persist a random 256-bit HS256 signing secret, unique issuer, and credential records in
 profile-local `plugin-data/hermes-converse/credentials.db`, permission 0600. Store only

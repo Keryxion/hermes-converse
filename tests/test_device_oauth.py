@@ -128,7 +128,7 @@ async def test_disconnected_poll_cannot_redeem_a_code_twice(oauth, monkeypatch):
     oauth_request.payload = BasicOAuth2Payload({"client_id": "arya", "grant_type": GRANT,
                                                "device_code": data["device_code"]})
 
-    async def parsed(request):
+    async def parsed(request, *, token):
         return oauth_request
 
     monkeypatch.setattr(service, "_oauth_request", parsed)

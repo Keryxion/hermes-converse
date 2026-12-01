@@ -1147,7 +1147,7 @@ def make_platform_factory(ctx: Any, *, hub: Optional[ConversationHub] = None) ->
 
     from .device_oauth import DeviceOAuth
     if hasattr(ctx, "register_rpc"):
-        oauth = DeviceOAuth()
+        oauth = DeviceOAuth(settings=ctx.get_config)
         ctx.register_rpc("devices.manage", oauth.management_rpc)
     else:
         oauth = DeviceOAuth(public_url=lambda: "")

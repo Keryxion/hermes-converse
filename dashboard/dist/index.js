@@ -8,7 +8,44 @@
   const json = (method, body) => ({ method, headers: { "Content-Type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body) });
 
+  function LoginConsent({ handle }) {
+    const [request, setRequest] = useState(null);
+    const [error, setError] = useState("");
+    const [busy, setBusy] = useState(false);
+    useEffect(() => {
+      let active = true;
+      SDK.fetchJSON(API + "/login/request", json("POST", { handle }))
+        .then(value => { if (active) setRequest(value); })
+        .catch(e => { if (active) setError(e.message); });
+      return () => { active = false; };
+    }, [handle]);
+    const decide = async approved => {
+      setBusy(true);
+      try {
+        const result = await SDK.fetchJSON(API + "/login/decision", json("POST", { handle, approved }));
+        window.location.replace(result.location);
+      } catch (e) {
+        setError(e.message);
+        setBusy(false);
+      }
+    };
+    return h(Card, null,
+      h(CardHeader, null, h(CardTitle, null, request ? "Connect " + request.client : "Connect to Hermes")),
+      h(CardContent, { className: "flex flex-col gap-3" },
+        request && h("p", null, request.client + " requests voice access to this profile, including commands and tools. " +
+          "You will return to " + request.redirect_uri + "."),
+        request && h("div", { className: "flex gap-2" },
+          h(Button, { disabled: busy, onClick: () => decide(true) }, "Approve"),
+          h(Button, { variant: "outline", disabled: busy, onClick: () => decide(false) }, "Deny")),
+        error && h("p", { role: "alert" }, error)));
+  }
+
   function VoiceDevices() {
+    const handle = new URLSearchParams(window.location.search).get("login");
+    return handle ? h(LoginConsent, { key: handle, handle }) : h(DeviceCodes);
+  }
+
+  function DeviceCodes() {
     const [letters, setLetters] = useState("");
     const [selection, setSelection] = useState(null);
     const [verified, setVerified] = useState(false);

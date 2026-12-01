@@ -1,15 +1,9 @@
 # Client spec — how to be a client to hermes-converse
 
-`hermes-converse` exposes one WebSocket route:
+Connect to `GET /v1/audio/converse` over WebSocket.
 
-```
-GET /v1/audio/converse
-```
-
-Each Arya has a name and uses an existing Hermes conversation, titled `<assistant_name>: <device_name>` by default. A WebSocket carries microphone audio to the server,
-which handles voice activity detection, endpointing, speech-to-text, and the agent turn, then streams reply audio back. Conversation history persists across
-turns and reconnects; closing the socket does not end the Hermes conversation. If the conversation is deleted in Hermes, the next turn reuses a compatible
-conversation with the same title or starts a fresh one, on the open socket or after reconnecting. The device name and routing identity stay the same; deleted history is not restored.
+Each Arya has a name and uses an existing Hermes conversation, titled `<assistant_name>: <device_name>` by default. A WebSocket carries microphone audio to the server, which handles voice activity detection, endpointing, speech-to-text, and the agent turn, then streams reply audio back. Conversation history persists across
+turns and reconnects; closing the socket does not end the Hermes conversation. If the conversation is deleted in Hermes, the next turn reuses a compatible conversation with the same title or starts a fresh one, on the open socket or after reconnecting. The device name and routing identity stay the same; deleted history is not restored.
 
 Wake selection is cooperative: it recommends an answering device without restricting audio processing. Section 8 defines the cooperative wake contract.
 Sections 9–10 define conversation output and countdowns. Section 11 defines changing the chat model. Section 12 defines mute and volume.
@@ -44,18 +38,14 @@ grant_type=urn:ietf:params:oauth:grant-type:device_code&device_code=<private-cod
 ```
 
 While pending, the response is HTTP 400 with `{"error":"authorization_pending"}`. On `slow_down`, increase the interval by five seconds for all subsequent polls.
-On a connection timeout, double the interval. Stop polling on any other OAuth error, including `access_denied`, `expired_token`, or `invalid_grant`. Codes expire
-after 15 minutes and can be redeemed once; start again on user action if needed. Successful approval returns HTTP 200:
+On a connection timeout, double the interval. Stop polling on any other OAuth error, including `access_denied`, `expired_token`, or `invalid_grant`. Codes expire after 15 minutes and can be redeemed once; start again on user action if needed. Successful approval returns HTTP 200:
 
 ```json
 {"access_token":"<JWT>","token_type":"Bearer"}
 ```
 
-Store the token securely and treat it as opaque. There is no refresh token or fixed token expiration. It is revoked after one year without authenticated use,
-or when the person revokes it on the verification page. A revoked token requires new onboarding. The token permits voice connections and wake-model downloads on
+Store the token securely and treat it as opaque. There is no refresh token or fixed token expiration. It is revoked after one year without authenticated use, or when the person revokes it on the verification page. A revoked token requires new onboarding. The token permits voice connections and wake-model downloads on
 this server, using any device name; it cannot manage credentials or access other Hermes HTTP APIs. Use `Authorization: Bearer <JWT>` for wake-model downloads.
-
-### Authenticate the voice connection
 
 ### Connect to Hermes from Arya Web or Android
 
@@ -67,7 +57,7 @@ Generate a random state and a fresh PKCE verifier (32 random bytes encoded as un
 GET /v1/audio/oauth/authorize?response_type=code&client_id=arya-web&redirect_uri=https%3A%2F%2Farya.example%2Foauth%2Fcallback&state=<random-state>&code_challenge=<digest>&code_challenge_method=S256
 ```
 
-Sign in to the Hermes dashboard and approve or deny voice access. The callback receives `?code=<one-time-code>&state=<original-state>` or `?error=access_denied&state=<original-state>`. Reject mismatched or missing state. Remove callback parameters from browser history before loading other resources. An unknown client or unregistered callback fails at Hermes. Codes expire after five minutes and bind to the public client, callback and challenge.
+Sign in to the Hermes dashboard and approve or deny voice access. The callback receives `?code=<one-time-code>&state=<original-state>` or `?error=access_denied&state=<original-state>`. Both responses include `iss` (the HTTPS gateway origin). Verify it matches the gateway selected at the start of the attempt and reject mismatched or missing state before exchanging a code. Remove callback parameters from browser history before loading other resources. An unknown client or unregistered callback fails at Hermes. Codes expire after five minutes and bind to the public client, callback and challenge.
 
 ```http
 POST /v1/audio/oauth/token
@@ -76,15 +66,16 @@ Content-Type: application/x-www-form-urlencoded
 grant_type=authorization_code&client_id=arya-web&redirect_uri=https%3A%2F%2Farya.example%2Foauth%2Fcallback&code=<one-time-code>&code_verifier=<original-verifier>
 ```
 
-Use a credential-free fetch (`credentials: "omit"`). Register the Web origin or the Capacitor WebView origin (`https://localhost`) in the API server's CORS settings for token exchange and WebSocket access. The Android exchange may also run natively. Success returns `{"access_token":"<voice-JWT>","token_type":"Bearer"}`. Use it as the voice key below. Each approval creates a separately revocable credential. There is no fixed expiration or refresh token. After revocation or a year of inactivity, sign in again. A failed or repeated redemption returns an OAuth error. Restart authorization with a new verifier and state.
+Use a credential-free fetch (`credentials: "omit"`). Register the Web origin or the Capacitor WebView origin (`https://localhost`) in the API server's CORS settings for token exchange and WebSocket access. The Android exchange may also run natively. Success returns `{"access_token":"<voice-JWT>","token_type":"Bearer"}`. Use it as the voice key below. Each approval creates a separately revocable credential. There is no fixed expiration or refresh token. After revocation or a year of inactivity, sign in again. Authorization errors after callback validation return `error`, `iss` and the supplied state to that callback. Failed or repeated redemption returns an OAuth JSON error. Restart authorization with a new verifier and state.
 
-Open the WebSocket and send `start` as the first frame. Use either an issued voice token or the existing profile `API_SERVER_KEY` as `<KEY>`:
+### Authenticate the voice connection
+
+Send `start` first. Use the voice token or profile `API_SERVER_KEY` as `<KEY>`:
 
 - Browser: offer `hermes-voice-v1` and `hermes-key.<KEY>` in `Sec-WebSocket-Protocol`.
-  The server verifies the key before accepting and never echoes it; `start.key` is optional.
+  The server verifies the key before accepting, never echoes it, and accepts `start` without `key`.
 - Other clients: open without subprotocols and include `"key":"<KEY>"` in `start`.
-  A bad or missing key closes with `4401 unauthorized`; a non-`start` first frame
-  closes with `4400 bad_start`. Revocation also closes authenticated sockets with `4401`.
+  Invalid keys or revocation close with `4401 unauthorized`. A non-`start` first frame closes with `4400 bad_start`.
 
 ## 2. The start frame (send first)
 
@@ -113,8 +104,7 @@ or carrying one of those fields, closes with `4400 bad_start`. The connection us
 
 ### What `start` accepts
 
-A name is a string of at most 98 characters as sent, with no control characters. The server trims it, collapses each run of whitespace inside it to one space, and
-applies Unicode NFC; `ready` carries the names in use, and two spellings that come out the same are the same device.
+A name is a string of at most 98 characters as sent, with no control characters. The server trims it, collapses each run of whitespace inside it to one space, and applies Unicode NFC; `ready` carries the names in use, and two spellings that come out the same are the same device.
 
 | In `start` | Result |
 |---|---|
@@ -131,9 +121,7 @@ applies Unicode NFC; `ready` carries the names in use, and two spellings that co
 
 Every close before `ready` is preceded by an error frame naming it, such as `{"type":"error","error":"bad_start"}`.
 
-For a wake-word client, detect the wake word locally, buffer microphone PCM while awaiting arbitration for up to **1000 ms**, and start streaming
-on a matching grant or when that deadline expires without a matching decision. Send the buffered audio first, in capture order,
-then live mono audio at `input_rate` without a gap or duplication. For PCM16, send little-endian samples; 30 ms blocks are ideal (e.g. 480 samples
+For a wake-word client, detect the wake word locally, buffer microphone PCM while awaiting arbitration for up to **1000 ms**, and start streaming on a matching grant or when that deadline expires without a matching decision. Send the buffered audio first, in capture order, then live mono audio at `input_rate` without a gap or duplication. For PCM16, send little-endian samples; 30 ms blocks are ideal (e.g. 480 samples
 at 16 kHz). For Opus, use the 20 ms packets defined below. Keep streaming throughout the activation, including thinking and playback (sections 4 and 8).
 A client that does not use wake detection may start streaming after `ready`.
 
@@ -167,11 +155,9 @@ The corresponding `ready` has these `input` and `output` objects; its other fiel
  "output": {"sample_rate": 24000, "format": "opus", "block_ms": 20}}
 ```
 
-Omitting `audio_format` keeps PCM16. Opus accepts rates 8000, 12000, 16000, 24000 and 48000 in either direction, with the same defaults as PCM16. An unknown
-format or invalid Opus rate closes with `4400 bad_start`, and a server that cannot set Opus up closes with `4503 audio_unavailable`; there is no silent fallback. The format stays fixed until reconnect.
+Omitting `audio_format` keeps PCM16. Opus accepts rates 8000, 12000, 16000, 24000 and 48000 in either direction, with the same defaults as PCM16. An unknown format or invalid Opus rate closes with `4400 bad_start`, and a server that cannot set Opus up closes with `4503 audio_unavailable`; there is no silent fallback. The format stays fixed until reconnect.
 
-Each binary WebSocket message is exactly one raw Opus packet containing 20 ms of mono audio: 320 samples at 16 kHz, or 480 at 24 kHz. No Ogg, RTP, or additional
-header. Configure each encoder with libopus `OPUS_APPLICATION_VOIP`, a target bitrate of 24000 bit/s, DTX off, and complexity 5. Packet sizes vary; bitrate is a target, not a packet length.
+Each binary WebSocket message is exactly one raw Opus packet containing 20 ms of mono audio: 320 samples at 16 kHz, or 480 at 24 kHz. No Ogg, RTP, or additional header. Configure each encoder with libopus `OPUS_APPLICATION_VOIP`, a target bitrate of 24000 bit/s, DTX off, and complexity 5. Packet sizes vary; bitrate is a target, not a packet length.
 
 Feed captured samples to the encoder without changing their level. Keep encoding and sending every 20 ms of captured audio during an activation, silence included. Do not omit packets: each advances the received audio timeline by
 20 ms, so endpointing and `quiet` keep working. This is why DTX stays off: some encoders, such as Chromium's WebCodecs, drop DTX frames instead of sending
@@ -179,9 +165,7 @@ them. Flush wake pre-roll in capture order as Opus packets before live audio.
 
 Keep microphone codec state across turns and activation gaps on the socket. For replies, start fresh encoder/decoder state at the first `speaking` for each
 `turn_id`; further speech in the same turn keeps its state. Reconnect creates fresh state in both directions, including for a turn already running. Final
-partial frames are zero-padded; flush encoder delay so the last speech samples arrive before `turn_done`. A malformed, non-mono, or non-20-ms input packet
-closes with `4400 bad_audio`. Playback, barge-in, mute, and standby follow the same rules for both formats. References to PCM below describe the
-samples before encoding or after decoding; binary messages use `ready`'s format.
+partial frames are zero-padded; flush encoder delay so the last speech samples arrive before `turn_done`. A malformed, non-mono, or non-20-ms input packet closes with `4400 bad_audio`. Playback, barge-in, mute, and standby follow the same rules for both formats. References to PCM below describe the samples before encoding or after decoding; binary messages use `ready`'s format.
 
 Reconnect with the same credential and names to continue the device's conversation.
 Do not automatically resend an utterance whose outcome is unknown: its actions may already have happened.
@@ -213,12 +197,10 @@ All are JSON text frames:
 | `{"type": "controls", "muted": false, "volume": 0.4}` | The device's microphone mute and playback volume, after `ready` and whenever either changes; see section 12. |
 | `{"type": "approval_response", "approval_id": "...", "choice": "once"}` | Answer a pending approval from a screen with one of its `choices`; see "Approvals" in section 4. |
 
-Every control frame has a `type`. To end the session, close the socket: the device's conversation and its history are kept for reconnection, and a turn
-still running finishes without being spoken ("Catching up", section 4). To stop that turn as well, send `cancel` before closing.
+Every control frame has a `type`. To end the session, close the socket: the device's conversation and its history are kept for reconnection, and a turn still running finishes without being spoken ("Catching up", section 4). To stop that turn as well, send `cancel` before closing.
 
 `cancel` only kills the current turn; the socket and conversation carry on. Use
-it when the user hits the action button. Nothing heard is a `cancel`: neither the assistant's wake word nor the `cancel` wake word cancels a turn. A wake word
-heard during a turn is reported with `heard` (section 4, "A wake word heard during a turn").
+it when the user hits the action button. Nothing heard is a `cancel`: neither the assistant's wake word nor the `cancel` wake word cancels a turn. A wake word heard during a turn is reported with `heard` (section 4, "A wake word heard during a turn").
 
 ### What a control frame accepts
 
@@ -254,13 +236,10 @@ Binary PCM while the control is held, then on release:
 {"type":"endpointing","on":true,"commit":true}
 ```
 
-While endpointing is off the server does not endpoint on silence or Smart Turn; a pause mid-sentence remains part of the same request, and only `commit` ends
-it. `commit` submits the audio already sent; an `on` in the same frame takes effect after that audio, so it cannot cut the held utterance short. `on` stays
+While endpointing is off the server does not endpoint on silence or Smart Turn; a pause mid-sentence remains part of the same request, and only `commit` ends it. `commit` submits the audio already sent; an `on` in the same frame takes effect after that audio, so it cannot cut the held utterance short. `on` stays
 as last set until the device changes it, and each connection starts with endpointing on. The utterance cap still applies as a memory backstop.
 
-Quick taps and wake-word turns use normal endpointing. Send no PCM while the control is released, including while the reply plays, unless the turn's ending
-opens an activation ("Handling `turn_done.next_action`", section 4). Barge-in, `cancel`, and
-every other frame keep their usual meaning, and `commit` with no utterance in progress is ignored.
+Quick taps and wake-word turns use normal endpointing. Send no PCM while the control is released, including while the reply plays, unless the turn's ending opens an activation ("Handling `turn_done.next_action`", section 4). Barge-in, `cancel`, and every other frame keep their usual meaning, and `commit` with no utterance in progress is ignored.
 
 ### Commands
 
