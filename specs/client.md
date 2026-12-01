@@ -438,11 +438,13 @@ interrupts the old reply, preserves the new utterance, and transcribes it as a
 continuation in the same conversation. The original request remains context.
 Do not require another wake word or make the user repeat the interruption.
 Playback echo rejection remains the server's responsibility; clients should
-provide clean microphone audio without suppressing user speech. Send it at the
-level it was captured: no automatic gain control and no fixed digital gain on
-the upstream path. Echo cancellation, lossless format conversion and analog
-preamp settings are allowed; a wake word engine that needs another level changes
-only its own copy. The server handles level ([audio.md](audio.md)).
+provide clean microphone audio without suppressing user speech. Client AGC is optional. Hold microphone
+gain constant throughout reply playback, including pauses and the final echo
+after playback ends or is interrupted. Exclude speaker output and its echo
+from AGC learning. Do not add fixed digital gain to the upstream path.
+Echo cancellation, lossless format conversion and analog preamp settings are
+allowed. A wake word engine that needs another level changes only its own copy.
+See the [audio contract](audio.md).
 
 ### Barge-in and cancellation
 
