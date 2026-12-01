@@ -4,6 +4,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 import pytest
 import pytest_asyncio
+from yarl import URL
 
 from hermes_converse.device_credentials import CredentialStore
 from hermes_converse.device_oauth import DeviceOAuth, OAUTH_PREFIX
@@ -12,7 +13,7 @@ from hermes_converse.device_oauth import DeviceOAuth, OAUTH_PREFIX
 VERIFIER = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
 CHALLENGE = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
 TLS = {"X-Forwarded-Proto": "https"}
-WEB = "https://client.example/callback"
+WEB = "https://Client.Example:443/callback"  # browser Origin omits the default port
 ANDROID = "https://client.example/app/callback"
 
 
@@ -59,7 +60,8 @@ async def test_authorization_errors_return_to_registered_callback(server, fields
     response = await start(client, **fields)
     assert response.status == 302 and not service.browser.requests
     location = response.headers["Location"]
-    assert location.startswith(WEB + "?") and parse_qs(urlsplit(location).query)["error"] == [error]
+    assert str(URL(location).with_query(None)) == str(URL(WEB))
+    assert parse_qs(urlsplit(location).query)["error"] == [error]
 
 
 @pytest.mark.parametrize("client_id,callback,origin", [("arya-web", WEB, "https://client.example"),

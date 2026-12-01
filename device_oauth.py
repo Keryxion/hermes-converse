@@ -7,9 +7,10 @@ import contextlib
 import ipaddress
 import logging
 import time
-from urllib.parse import parse_qsl, urlencode, urlsplit
+from urllib.parse import parse_qsl, urlencode
 
 from aiohttp import web
+from yarl import URL
 from authlib.oauth2.rfc6749 import AuthorizationServer, OAuth2Request
 from authlib.oauth2.rfc6749.errors import InvalidGrantError, InvalidScopeError, OAuth2Error
 from authlib.oauth2.rfc6749.requests import BasicOAuth2Payload
@@ -329,7 +330,7 @@ class DeviceOAuth:
             allowed = None
             if client and data.grant_type == "authorization_code":
                 allowed = ("https://localhost" if data.client_id == "arya-android"
-                           else "https://" + urlsplit(client.redirect_uri).netloc)
+                           else str(URL(client.redirect_uri).origin()))
             if origin != allowed:
                 raise web.HTTPForbidden(headers=NO_STORE)
         self._limit(request.remote, "token", 120)

@@ -56,6 +56,7 @@ async def credentials():
 async def revoke(identity: str):
     return await _gateway("revoke", id=identity)
 
+
 class LoginRequest(BaseModel):
     handle: str = Field(max_length=64)
 
