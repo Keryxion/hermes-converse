@@ -76,12 +76,13 @@ stateDiagram-v2
     booting --> unconfigured: settings required
     booting --> connecting: settings available
     unconfigured --> connecting: configured
-    connecting --> standby: ready / wake mode
+    connecting --> connected: ready
     connecting --> error: terminal failure
-    standby --> reconnecting: transport lost
+    state "Connected (voice/playback and microphone diagrams)" as connected
+    connected --> reconnecting: transport lost / any connected state
     reconnecting --> connecting: retry
     error --> connecting: retry
-    standby --> ended: session explicitly ended
+    connected --> ended: session explicitly ended
     ended --> idle: fade complete
 ```
 

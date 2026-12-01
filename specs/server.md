@@ -515,8 +515,9 @@ privacy.redact_pii, hashed origin IDs prevent this lookup and yield no transcrip
 Replay only user/assistant messages, including compacted messages still retained.
 Derive spoken assistant text from stored reply/speak_this content, not synthesized
 audio; silent replies are absent. Replay after ready and before live output:
-up to 100 messages after a valid cursor, otherwise the latest 20. Report cursor
-validity in ready.new_session when after was supplied.
+the most recent 100 messages after a valid cursor, otherwise the latest 20, in
+chronological order. Report cursor validity in ready.new_session when after was
+supplied.
 
 ### A turn running at reconnect
 

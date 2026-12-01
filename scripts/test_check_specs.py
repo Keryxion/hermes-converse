@@ -38,6 +38,25 @@ class SpecBudgetTests(unittest.TestCase):
     def test_fence_like_text_does_not_close_block(self):
         self.assertEqual(count_lines("```mermaid\n```json\n~~~\n```\n"), (4, 0))
 
+    def test_quoted_mermaid_excludes_fences_and_body(self):
+        for prefix in ("> ", ">> ", " > > "):
+            with self.subTest(prefix=prefix):
+                markdown = "heading\n" + "".join(prefix + line + "\n" for line in (
+                    "```mermaid", "A --> B", "```")) + "after\n"
+                self.assertEqual(count_lines(markdown), (5, 2))
+
+    def test_quoted_json_is_counted_and_must_close(self):
+        self.assertEqual(count_lines('> ```json\n> {}\n> ```\n'), (3, 3))
+        for markdown in ('> ```json\n> {}\n', '>> ~~~json\n>> {}\n'):
+            with self.subTest(markdown=markdown), self.assertRaisesRegex(ValueError, "unclosed"):
+                count_lines(markdown)
+
+    def test_only_same_quote_depth_closes_a_fence(self):
+        self.assertEqual(count_lines('```text\n> ```\n```\n'), (3, 3))
+        self.assertEqual(count_lines('> ```mermaid\n```\n> ```\n'), (3, 0))
+        with self.assertRaisesRegex(ValueError, "unclosed"):
+            count_lines('> ```mermaid\n> A --> B\n```\n')
+
     def test_missing_final_newline(self):
         self.assertEqual(count_lines("one\ntwo"), (2, 2))
 

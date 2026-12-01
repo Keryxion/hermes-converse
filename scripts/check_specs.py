@@ -6,6 +6,7 @@ import re
 
 LIMIT = 2500
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+QUOTE = re.compile(r"^ {0,3}>[ \t]?")
 
 
 def count_lines(markdown: str) -> tuple[int, int]:
@@ -13,17 +14,25 @@ def count_lines(markdown: str) -> tuple[int, int]:
     lines = markdown.splitlines()
     charged = 0
     fence = None
+    fence_depth = 0
     mermaid = False
     for line in lines:
+        depth = 0
+        while match := QUOTE.match(line):
+            line = line[match.end():]
+            depth += 1
         if fence is None:
             match = FENCE.fullmatch(line)
             if match and not (match[1][0] == "`" and "`" in match[2]):
                 fence = match[1]
+                fence_depth = depth
                 mermaid = match[2].strip() == "mermaid"
             charged += not mermaid
         else:
             charged += not mermaid
-            if re.fullmatch(r" {0,3}" + re.escape(fence[0]) + "{" + str(len(fence)) + r",}[ \t]*", line):
+            if depth == fence_depth and re.fullmatch(
+                r" {0,3}" + re.escape(fence[0]) + "{" + str(len(fence)) + r",}[ \t]*", line
+            ):
                 fence = None
                 mermaid = False
     if fence is not None:
