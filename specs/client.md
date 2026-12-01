@@ -287,8 +287,8 @@ running and report detections with `heard`.
 
 When microphone audio is sent during a reply, the server rejects echo and accepts
 user interruptions as continuations in the same conversation, retaining the original
-request. No second wake or repeated instruction is needed. Preserve captured level
-and user speech as defined in [audio.md](audio.md).
+request. No second wake or repeated instruction is needed. Follow the
+[audio rules](audio.md#what-the-device-sends) for AGC and preserving user speech.
 
 ### Barge-in and cancellation
 

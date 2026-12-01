@@ -1,15 +1,18 @@
 # Arya audio
 
-Clients preserve microphone level; the server normalizes its own processing
-copies for far-field speech detection, endpointing, transcription, and barge-in.
+Clients may adapt microphone gain while idle; the server normalizes its own
+processing copies for speech detection, endpointing, transcription, and barge-in.
 
 ## What the device sends
 
 Send captured mono audio at input_rate, as PCM16 or Opus according to
 [the client transport](client.md#2-the-start-frame-send-first).
 
-- Preserve captured level: no automatic/fixed digital gain, compression,
-  limiting, gating, or noise suppression that lowers speech.
+- Client AGC may adapt while idle. Hold gain constant from capture or turn start
+  through processing, reply playback, pauses, drain, and the final echo, including
+  after interruption. Exclude speaker output and its echo from AGC learning.
+- Do not add fixed digital gain, compression, limiting, gating, or noise
+  suppression that lowers speech.
 - Echo cancellation, beamforming, level-preserving format conversion, and
   analog preamp settings are allowed.
 - A wake engine needing a different level adjusts only its own copy.
