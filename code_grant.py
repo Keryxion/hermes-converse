@@ -28,7 +28,7 @@ def callback_url(value):
 @dataclass
 class CodeClient:
     client_id: str
-    redirect_uri: str
+    redirect_uris: tuple[str, ...]
 
     def get_client_id(self):
         return self.client_id
@@ -63,7 +63,7 @@ class VoiceCodeGrant(AuthorizationCodeGrant):
     def query_authorization_code(self, code, client):
         record = self.server.owner.browser.codes.get(code)
         if (record and record.expires > time.monotonic() and record.client_id == client.client_id
-                and record.redirect_uri == client.redirect_uri):
+                and record.redirect_uri in client.redirect_uris):
             return record
 
     def authenticate_user(self, authorization_code):
@@ -81,16 +81,20 @@ class BrowserGrants:
 
     def client(self, client_id):
         if client_id in CLIENTS:
-            uri = callback_url(self.settings(CLIENTS[client_id][0], ""))
-            if uri:
-                return CodeClient(client_id, uri)
+            value = self.settings(CLIENTS[client_id][0], "")
+            if isinstance(value, str):
+                candidates = value.split() if client_id == "arya-web" else [value]
+                uris = tuple(uri for uri in candidates if callback_url(uri))
+                if uris:
+                    return CodeClient(client_id, uris)
 
     def begin(self, fields, issuer):
         client = self.client(fields.get("client_id"))
         if not client:
             raise InvalidRequestError("The client_id has no registered callback on this Hermes profile.")
-        if client.redirect_uri != fields.get("redirect_uri"):
-            raise InvalidRequestError(f"The redirect_uri must exactly match the registered callback for {client.client_id}: {client.redirect_uri}")
+        redirect_uri = fields.get("redirect_uri")
+        if redirect_uri not in client.redirect_uris:
+            raise InvalidRequestError(f"The redirect_uri must exactly match the registered callback for {client.client_id}: {', '.join(client.redirect_uris)}")
         state = fields.get("state", "")
         error = None
         if fields.get("response_type") != "code":
@@ -102,7 +106,7 @@ class BrowserGrants:
               or not re.fullmatch(r"[!-~]{1,512}", state)):
             error = InvalidRequestError()
         if error:
-            error.redirect_uri = client.redirect_uri
+            error.redirect_uri = redirect_uri
             error.state = state
             raise error
         now = time.monotonic()
@@ -112,14 +116,14 @@ class BrowserGrants:
         if len(self.requests) + len(self.codes) >= 256:
             raise web.HTTPTooManyRequests(headers={"Cache-Control": "no-store", "Retry-After": "60"})
         handle = secrets.token_urlsafe(32)
-        self.requests[handle] = Code(client.client_id, client.redirect_uri, fields["code_challenge"],
+        self.requests[handle] = Code(client.client_id, redirect_uri, fields["code_challenge"],
                                      fields["state"], issuer, now + 600)
         return handle
 
     def consent(self, action, handle, approved):
         record = self.requests.get(handle) if isinstance(handle, str) else None
         client = self.client(record.client_id) if record else None
-        if not record or record.expires <= time.monotonic() or not client or client.redirect_uri != record.redirect_uri:
+        if not record or record.expires <= time.monotonic() or not client or record.redirect_uri not in client.redirect_uris:
             raise web.HTTPBadRequest(text="Unknown or expired sign-in request")
         if action == "inspect_login":
             return {"client": CLIENTS[record.client_id][1], "redirect_uri": record.redirect_uri}

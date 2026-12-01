@@ -37,7 +37,7 @@ config_schema:
   web_redirect_uri:
     type: str
     default: ""
-    description: "Exact HTTPS callback URL registered for the public arya-web OAuth client."
+    description: "Exact HTTPS callback URLs for arya-web, separated by spaces."
   android_redirect_uri:
     type: str
     default: ""

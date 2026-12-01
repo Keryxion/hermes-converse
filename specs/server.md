@@ -34,8 +34,8 @@ for decisions, listing and revocation. Only the backend supplies the profile API
 authorize management. An unavailable gateway returns 503. The gateway decides live codes
 once, limits code checks and decisions together to ten per minute per profile and keeps pending grants in memory.
 
-For `arya-web` and `arya-android`, configure one exact HTTPS callback per public client
-in `web_redirect_uri` and `android_redirect_uri`. Unset registrations disable that client.
+For `arya-web` and `arya-android`, configure exact HTTPS callbacks in `web_redirect_uri` (space-separated)
+and `android_redirect_uri` (one verified App Link). Unset registrations disable that client.
 Callbacks have a host and path, with no userinfo, wildcard, query or fragment. Serve
 `GET /v1/audio/oauth/authorize` and exchange codes at the existing token endpoint. Keep
 consent requests for ten minutes and codes for five, bounded to 256 outstanding together.

@@ -14,12 +14,13 @@ VERIFIER = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
 CHALLENGE = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
 TLS = {"X-Forwarded-Proto": "https"}
 WEB = "https://Client.Example:443/callback"  # browser Origin omits the default port
+PREVIEW = "https://preview.example/"
 ANDROID = "https://client.example/app/callback"
 
 
 @pytest_asyncio.fixture
 async def server(tmp_path):
-    settings = {"web_redirect_uri": WEB, "android_redirect_uri": ANDROID}
+    settings = {"web_redirect_uri": f"{WEB} {PREVIEW}", "android_redirect_uri": ANDROID}
     oauth = DeviceOAuth(store=CredentialStore(tmp_path / "credentials.db"), settings=settings.get,
                         public_url=lambda: "https://dashboard.example/dashboard")
     app = web.Application()
@@ -72,6 +73,7 @@ async def test_authorization_errors_return_to_registered_callback(server, fields
 
 
 @pytest.mark.parametrize("client_id,callback,origin", [("arya-web", WEB, "https://client.example"),
+                                                       ("arya-web", PREVIEW, "https://preview.example"),
                                                        ("arya-android", ANDROID, "https://localhost")])
 async def test_code_binding_single_use_and_revocation(server, client_id, callback, origin):
     service, client = server
@@ -91,7 +93,13 @@ async def test_code_binding_single_use_and_revocation(server, client_id, callbac
     assert auth["state"] == ["random-state"] and auth["iss"] == ["https://" + client.make_url("/").raw_authority]
     code, = auth["code"]
     assert (await exchange(client, code, "https://other.example", **fields)).status == 403
-    for invalid in ({"code_verifier": ""}, {"code_verifier": "x"*43}, {"redirect_uri": callback + "/other"}):
+    if callback == PREVIEW:
+        assert (await exchange(client, code, "https://client.example", **fields)).status == 403
+        other = await exchange(client, code, "https://client.example", redirect_uri=WEB)
+        assert (await other.json())["error"] == "invalid_grant"
+    wrong_callback = {**fields, "redirect_uri": callback + "/other"}
+    assert (await exchange(client, code, origin, **wrong_callback)).status == 403
+    for invalid in ({"code_verifier": ""}, {"code_verifier": "x"*43}):
         assert (await exchange(client, code, origin, **{**fields, **invalid})).status == 400
     r = await exchange(client, code, origin, **fields)
     assert r.status == 200, await r.text()

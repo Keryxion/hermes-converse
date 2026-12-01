@@ -49,7 +49,7 @@ this server, using any device name; it cannot manage credentials or access other
 
 ### Connect to Hermes from Arya Web or Android
 
-Use public client ID `arya-web` or `arya-android`. Register a separate, exact HTTPS callback for each in the gateway's plugin settings (`web_redirect_uri`, `android_redirect_uri`). For the hosted Web client use `https://arya.keryxion.dev/`. An Android App Link on that domain can use a dedicated path such as `https://arya.keryxion.dev/android/callback`. Android opens the system browser and returns through a verified Android App Link. The app owns its callback domain and Digital Asset Links association. Web opens a top-level browser navigation.
+Use public client ID `arya-web` or `arya-android`. Register each exact HTTPS callback (Web can register multiple, separated by spaces) in the gateway's plugin settings (`web_redirect_uri`, `android_redirect_uri`). For the hosted Web client use `https://arya.keryxion.dev/`. An Android App Link on that domain can use a dedicated path such as `https://arya.keryxion.dev/android/callback`. Android opens the system browser and returns through a verified Android App Link. The app owns its callback domain and Digital Asset Links association. Web opens a top-level browser navigation.
 
 Generate a random state and a fresh PKCE verifier (32 random bytes encoded as unpadded base64url works for each). Save them with the chosen Hermes URL and redirect URI for this attempt. Hash the ASCII verifier with SHA-256 and encode the digest as unpadded base64url. Navigate to the gateway (query values URL-encoded):
 

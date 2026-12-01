@@ -328,9 +328,9 @@ class DeviceOAuth:
             data = oauth.payload
             client = await asyncio.to_thread(self.browser.client, data.client_id)
             allowed = None
-            if client and data.grant_type == "authorization_code":
+            if client and data.grant_type == "authorization_code" and data.redirect_uri in client.redirect_uris:
                 allowed = ("https://localhost" if data.client_id == "arya-android"
-                           else str(URL(client.redirect_uri).origin()))
+                           else str(URL(data.redirect_uri).origin()))
             if origin != allowed:
                 raise web.HTTPForbidden(headers=NO_STORE)
         self._limit(request.remote, "token", 120)

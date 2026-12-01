@@ -40,7 +40,8 @@ then poll for a voice access token. The person signs in to the Hermes dashboard 
 its **Voice devices** tab, which also lists and revokes issued credentials. Set
 an HTTPS `dashboard.public_url` so the server can tell clients where that tab is. Linking requires Hermes plugin RPC support and a profile `API_SERVER_KEY`, which the dashboard backend supplies automatically.
 For Arya Web or Capacitor Android, set the plugin's `web_redirect_uri` or `android_redirect_uri`
-to the application's exact HTTPS callback. Android uses its verified App Link. Add the Web
+to the application's exact HTTPS callback. For Web previews, append each exact callback to
+`web_redirect_uri`, separated by spaces. Android uses its verified App Link. Add each Web
 origin or Capacitor's `https://localhost` to the API server's `cors_origins` allowlist.
 The [browser authorization contract](specs/client.md#connect-to-hermes-from-arya-web-or-android)
 uses the same dashboard sign-in and individually revocable voice credentials.
