@@ -559,7 +559,6 @@ class GatewayTurns:
         turn_id = turn_id or uuid.uuid4().hex
         event = MessageEvent(
             text=text, message_type=MessageType.TEXT, source=self._source, message_id=turn_id,
-            metadata={"input_modality": input_modality},
             channel_prompt="\n\n".join(part for part in (instructions, f"Input: {input_modality}.") if part),
             # Device input stays conversational, including text that starts with a slash.
             allow_gateway_control=False)
