@@ -141,7 +141,8 @@ class FakeHermes:
             self.commands.append(event.text)
             return self.command_replies[event.get_command()]
         override = self.store.models.get(key) or {}
-        turn = {"text": event.text, "instructions": event.channel_prompt, "chat_id": event.source.chat_id,
+        turn = {"text": event.text, "instructions": event.channel_prompt,
+                "metadata": event.metadata, "chat_id": event.source.chat_id,
                 "chat_name": event.source.chat_name, "user_id": event.source.user_id,
                 "user_name": event.source.user_name, "model": override.get("model"),
                 "provider": override.get("provider"), "status": "running", "output": "", "redirects": []}

@@ -41,65 +41,76 @@ async def test_voice_turn_runs_in_the_gateway_conversation(tmp_path, monkeypatch
     assert turn["text"] == "hello" and turn["status"] == "completed"
     assert turn["chat_name"] == "Arya: Den Echo" and turn["user_name"] == "Den Echo"
     assert turn["user_id"] == ready["recipient_id"]
+    assert turn["metadata"]["input_modality"] == "speech"
+    assert turn["instructions"].endswith("Input: speech.")
     assert "Your name is Arya" in turn["instructions"] and '"device_name": "Den Echo"' in turn["instructions"]
 
 
-async def test_typed_text_runs_in_gateway_without_microphone(tmp_path, monkeypatch):
+async def test_typed_runs_in_gateway_without_microphone(tmp_path, monkeypatch):
     fake = _patch(monkeypatch)
     async with Harness(fake, device_store=DeviceStore(tmp_path / "devices.db")) as client:
         ws, ready = await _connect(client)
-        await ws.send_json({"type": "text", "text": "  Send diagnostic report  ", "request_id": "draft-1"})
-        assert await ws.receive_json(timeout=3) == {
-            "type": "text_ack", "request_id": "draft-1", "accepted": True}
+        await ws.send_json({"type": "typed", "text": "  Send diagnostic report  "})
         frames, pcm = await _collect_turn(ws)
         assert pcm
         assert any(f["type"] == "transcript" and f["role"] == "user"
                    and f["text"] == "Send diagnostic report" for f in frames)
         assert frames[-1]["type"] == "turn_done"
         await ws.close()
-    assert len(fake.turns) == 1
-    assert fake.turns[0]["text"] == "Send diagnostic report"
-    assert fake.turns[0]["user_id"] == ready["recipient_id"]
+    (turn,) = fake.turns
+    assert turn["text"] == "Send diagnostic report"
+    assert turn["user_id"] == ready["recipient_id"]
+    assert turn["metadata"]["input_modality"] == "text"
+    assert turn["instructions"].endswith("Input: text.")
 
 
-async def test_typed_text_rejects_invalid_payloads_without_turn(monkeypatch):
+async def test_typed_ignores_unusable_text_and_keeps_socket(monkeypatch):
     fake = _patch(monkeypatch)
     async with Harness(fake) as client:
         ws, _ = await _connect(client)
-        for request_id, text, error in [
-            ("", "hello", "bad_request_id"),
-            ("a space", "hello", "bad_request_id"),
-            ("id-1", "  ", "bad_text"),
-            ("id-2", 5, "bad_text"),
-            ("id-3", "🙂" * 32769, "bad_text"),
-            ("x" * 81, "hello", "bad_request_id"),
-        ]:
-            await ws.send_json({"type": "text", "request_id": request_id, "text": text})
-            assert await ws.receive_json(timeout=3) == {
-                "type": "text_ack", "request_id": request_id if error == "bad_text" else "",
-                "accepted": False, "error": error}
+        await ws.send_json({"type": "typed"})
+        for text in [None, 5, False, [], {}, "", "  "]:
+            await ws.send_json({"type": "typed", "text": text})
+        await ws.send_json({"type": "typed", "text": "hello"})
+        frames, _ = await _collect_turn(ws)
+        assert all(f["type"] not in {"error", "typed_ack", "text_ack"} for f in frames)
         await ws.close()
-    assert fake.turns == []
+    assert [turn["text"] for turn in fake.turns] == ["hello"]
 
 
-async def test_typed_text_accepts_128kb_utf8_boundary(monkeypatch):
+async def test_typed_has_no_custom_size_limit_or_deduplication(monkeypatch):
     fake = _patch(monkeypatch)
     async with Harness(fake) as client:
         ws, _ = await _connect(client)
-        text = "🙂" * 32768
-        await ws.send_json({"type": "text", "text": text, "request_id": "boundary"})
-        assert await ws.receive_json(timeout=3) == {
-            "type": "text_ack", "request_id": "boundary", "accepted": True}
-        await ws.send_json({"type": "text", "text": "again", "request_id": "boundary"})
-        # A turn may emit frames between independent acknowledgements.
-        while True:
-            frame = await ws.receive_json(timeout=3)
-            if frame["type"] == "text_ack":
-                break
-        assert frame == {"type": "text_ack", "request_id": "boundary", "accepted": False,
-                         "error": "duplicate_request_id"}
-        # The gateway turn may still be running; the acknowledgement is queue admission only.
+        text = "🙂" * 32769
+        for _ in range(2):
+            await ws.send_json({"type": "typed", "text": text})
+            await _collect_turn(ws)
         await ws.close()
+    assert [turn["text"] for turn in fake.turns] == [text, text]
+
+
+async def test_typed_waits_for_active_turn_and_speech_keeps_its_modality(monkeypatch):
+    fake = _patch(monkeypatch)
+    fake.hang = True
+    async with Harness(fake) as client:
+        ws, _ = await _connect(client)
+        for chunk in _speech_then_silence_pcm():
+            await ws.send_bytes(chunk)
+        while not fake.turns:
+            await ws.receive_json(timeout=3)
+        await ws.send_json({"type": "typed", "text": "follow up"})
+        # The command response fences the typed frame's arrival while speech is still running.
+        await ws.send_json({"type": "commands"})
+        while (await ws.receive_json(timeout=3))["type"] != "commands":
+            pass
+        assert len(fake.turns) == 1
+        fake.hang = False
+        await _collect_turn(ws)
+        await _collect_turn(ws)
+        await ws.close()
+    assert [turn["text"] for turn in fake.turns] == ["hello", "follow up"]
+    assert [turn["metadata"]["input_modality"] for turn in fake.turns] == ["speech", "text"]
 
 
 async def test_reconnect_keeps_the_same_gateway_conversation(tmp_path, monkeypatch):

@@ -80,7 +80,7 @@ async def test_streamed_reply_is_spoken_once_and_final_is_the_result(rig):
     result = await turns.run_turn(text="weather?", on_delta=spoken.append, instructions="be brief")
     assert (result.reply, result.error, result.status) == ("It is sunny.", None, "completed")
     assert spoken == ["It is ", "sunny."]
-    assert seen == {"text": "weather?", "prompt": "be brief", "control": False, "chat": "den",
+    assert seen == {"text": "weather?", "prompt": "be brief\n\nInput: speech.", "control": False, "chat": "den",
                     "name": "Arya: Den Echo"}
     assert (turns.tool_calls, turns.reasoning_tokens) == (1, 42)
     assert turns.settled

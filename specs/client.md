@@ -135,6 +135,7 @@ Controls are JSON text objects with a `type`:
 | `{"type":"countdown","countdown_id":"...","ringing":true}` | Report ringing or, with `ended`, completion (section 10). |
 | `{"type":"commands"}` | Request the command catalog. |
 | `{"type":"command","name":"new"}` | Run a gateway command. |
+| `{"type":"typed","text":"What is on my calendar?"}` | Submit a typed user message (below). |
 | `{"type":"say","text":"Help is available."}` | Speak fixed text: `thinking`, `speaking` + audio, `turn_done` with `standby`; no agent, history, or transcript. |
 | `{"type":"controls","muted":false,"volume":0.4}` | Report microphone mute and playback volume (section 12). |
 | `{"type":"approval_response","approval_id":"...","choice":"once"}` | Answer a screen approval (section 4). |
@@ -155,6 +156,7 @@ Unusable controls never close the socket; invalid Opus audio does.
 | `endpointing.commit` other than `true` | No commit; a Boolean `on` still applies. |
 | Missing/non-string/unknown `countdown_id`, or neither `ringing: true` nor `ended: true` | Ignore. |
 | Non-string or trimmed-empty `say.text` | Ignore; otherwise trim and speak at most 400 characters. |
+| Missing, non-string, or trimmed-empty `typed.text` | Ignore. |
 | Stale, duplicate, or unoffered `approval_response` | Ignore. |
 | `heard`, whatever its contents | Record; no answering frame. See the interruption exception below. |
 | Unsolicited or late `client_diagnostics` | Ignore. |
@@ -164,29 +166,17 @@ Unusable controls never close the socket; invalid Opus audio does.
 
 ### Typed messages
 
-After `ready`, send `{"type":"text","text":"...","request_id":"draft-1"}`.
-`request_id` is a nonempty ASCII identifier of 1–80 characters (`A–Z`, `a–z`,
-`0–9`, `_`, `-`), chosen uniquely per submission on this socket. `text` is a
-nonempty string after trimming surrounding whitespace, at most 131072 UTF-8
-bytes after trimming. The server does not truncate it. It responds once per
-frame with `{"type":"text_ack","request_id":"draft-1","accepted":true}`
-when queued for the agent, or `{"type":"text_ack","request_id":"draft-1","accepted":false,"error":"bad_text"}`
-for invalid text. Reusing an identifier on the same socket returns
-`"accepted":false,"error":"duplicate_request_id"` without submitting again.
-A valid identifier accompanies rejection; if the identifier
-is invalid or missing, the rejection has `"request_id":""` and
-`"error":"bad_request_id"`. Only accepted messages enter the device's
-conversation. `accepted` means queued, **not** that the agent has finished,
-performed an action, or even started. Keep a draft until its matching positive
-acknowledgement; if the socket drops without it, show the outcome as unknown
-and do not automatically retry (the agent may already have received it).
+After `ready`, send `{"type":"typed","text":"What is on my calendar?"}`.
+The server trims surrounding whitespace and ignores missing, non-string, or
+empty text. A typed message queues behind any active turn and its playback tail,
+then takes the ordinary agent-turn path:
+a user `transcript` when enabled, followed by the usual `thinking`, reply, and
+`turn_done` frames. It enters the same device conversation as speech, and the
+agent is told whether the input was typed text or transcribed speech.
 
-A typed message takes the ordinary agent-turn path and is sent as a user
-`transcript` when transcripts are enabled, with the usual `thinking`, reply,
-and `turn_done` frames. It is not a `say` prompt. Sending text does not open the
-microphone, synthesize an input utterance, or switch the client to listening;
-any reply audio is still played as normal. The client controls its listening
-state independently of this exchange.
+Sending a typed message does not open the microphone or switch the client to
+listening; reply audio plays as normal. The client controls its listening state
+independently of this exchange.
 
 ### Push to talk
 

@@ -1677,6 +1677,8 @@ async def drive_converse_turns(
             d.record_transcript({'type': 'transcript', 'role': 'user', 'text': str(transcript),
                                  **meta, 'activation': {'kind': source, 'claim_id': claim_id}})
         turn.input_text = "\n".join([*unsubmitted, str(transcript)])
+        if isinstance(transcript, TypedMessage):
+            turn.input_text = TypedMessage(turn.input_text)
         try:
             session.reserve_turn(turn_id, turn.tts_stop, transcript)
             if d.transcripts and d.message_ids is not None:

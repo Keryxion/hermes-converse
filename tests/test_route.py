@@ -204,7 +204,7 @@ async def test_subprotocol_key_accept_full_turn_through_the_gateway(monkeypatch)
     assert turn["instructions"] == voice_system_prompt(
         DEFAULT_FILE.read_text(encoding="utf-8"), ASSISTANT_NAME, device_name=DEVICE_NAME,
         recipient_id=ready["recipient_id"], commands=command_catalog.catalog(),
-        current_model=ready["current_model"])
+        current_model=ready["current_model"]) + "\n\nInput: speech."
     assert turn["model"] is None and turn["provider"] is None and not fake.commands
     assert streamer.requests == ["Turn it on."]
 
@@ -270,10 +270,10 @@ async def test_session_snapshots_guidance_but_refreshes_commands(monkeypatch, tm
         assert default == DEFAULT_FILE.read_text(encoding="utf-8")
         path.write_text("Use short answers.", encoding="utf-8")
         first = await speak(ws)
-        assert default.strip() in first and first.endswith('[{"name":"first"}]')
+        assert default.strip() in first and first.endswith('[{"name":"first"}]\n\nInput: speech.')
         commands[:] = [{"name": "second"}]
         second = await speak(ws)
-        assert default.strip() in second and second.endswith('[{"name":"second"}]')
+        assert default.strip() in second and second.endswith('[{"name":"second"}]\n\nInput: speech.')
         await _end(ws)
 
         ws = await client.ws_connect("/v1/audio/converse")
@@ -283,7 +283,7 @@ async def test_session_snapshots_guidance_but_refreshes_commands(monkeypatch, tm
         assert await speak(ws) == voice_system_prompt(
             "Use short answers.", ASSISTANT_NAME, device_name=DEVICE_NAME,
             recipient_id=ready["recipient_id"], commands=commands,
-            current_model=reconnected["current_model"])
+            current_model=reconnected["current_model"]) + "\n\nInput: speech."
         await _end(ws)
 
 
@@ -344,7 +344,7 @@ async def test_settings_drive_the_model_and_the_prompt(monkeypatch):
     assert turn["instructions"] == voice_system_prompt(
         DEFAULT_FILE.read_text(encoding="utf-8"), "Hal", device_name=DEVICE_NAME,
         recipient_id=ready["recipient_id"], commands=command_catalog.catalog(),
-        current_model=ready["current_model"])
+        current_model=ready["current_model"]) + "\n\nInput: speech."
 
 
 @pytest.mark.asyncio

@@ -469,7 +469,6 @@ def _resolve_session(settings: Settings, input_rate: int, output_rate: int, quie
 
 
 MAX_SAY_CHARS = 400
-MAX_TEXT_BYTES = 128 * 1024
 
 
 def _say_text(raw: Any) -> str:
@@ -713,7 +712,6 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
         recording.frame({'type': 'turn_started', 'turn_id': session._active_turn_id,
                          'source': 'resume'}, direction='diagnostic')
     explicit_stop = False
-    text_request_ids: set[str] = set()
     after_reply = None  # only the final reply returned by _run_turn, never an approval output
     async def _reply_wake(frame: dict) -> None:
         reply, sent = None, False
@@ -793,29 +791,10 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
                         session.heard()
                         logger.info("converse heard: session=%s turn=%s wake_word=%r", session.session_id,
                                     getattr(session, "_active_turn_id", None), str(frame.get("wake_word"))[:80])
-                    if frame.get("type") == "text":
-                        request_id = frame.get("request_id")
-                        if not isinstance(request_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", request_id):
-                            await ws.send_json({"type": "text_ack", "request_id": "", "accepted": False,
-                                                "error": "bad_request_id"})
-                            continue
-                        if request_id in text_request_ids:
-                            await ws.send_json({"type": "text_ack", "request_id": request_id,
-                                                "accepted": False, "error": "duplicate_request_id"})
-                            continue
-                        raw_text = frame.get("text")
-                        text = raw_text.strip() if isinstance(raw_text, str) else ""
-                        try:
-                            text_bytes = len(text.encode("utf-8"))
-                        except UnicodeEncodeError:
-                            text_bytes = MAX_TEXT_BYTES + 1
-                        if not text or text_bytes > MAX_TEXT_BYTES:
-                            await ws.send_json({"type": "text_ack", "request_id": request_id,
-                                                "accepted": False, "error": "bad_text"})
-                            continue
-                        text_request_ids.add(request_id)
-                        session.transcripts.put(TypedMessage(text))
-                        await ws.send_json({"type": "text_ack", "request_id": request_id, "accepted": True})
+                    if frame.get("type") == "typed":
+                        text = frame.get("text")
+                        if isinstance(text, str) and text.strip():
+                            session.transcripts.put(TypedMessage(text.strip()))
                         continue
                     if frame.get("type") == "say":
                         text = _say_text(frame.get("text"))
@@ -1001,6 +980,7 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
         state = await snapshot()
         result = await client.run_turn(
             text=transcript, on_delta=on_delta, turn_id=getattr(session, "_active_turn_id", None),
+            input_modality="text" if isinstance(transcript, TypedMessage) else "speech",
             instructions=voice_system_prompt(
                 guidance, name,
                 device_name=named_device.device_name, recipient_id=named_device.recipient_id, commands=commands,
