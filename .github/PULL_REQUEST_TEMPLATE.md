@@ -17,6 +17,10 @@
 ## What Changed
 
 <!-- List concrete changes. One bullet per logical change. -->
+<!-- For specs: name the user need, explain new exceptions or removed requirements,
+     and report before/after counts from python3 scripts/check_specs.py. Edit the
+     existing rule; keep rationale here. Explain any budget increase and why
+     consolidation cannot accommodate the feature. -->
 
 -
 
