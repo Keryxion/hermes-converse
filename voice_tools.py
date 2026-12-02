@@ -10,7 +10,9 @@ import time
 import uuid
 from typing import Any, Callable
 
-TOOLSET = "converse"
+TOOLSET = "converse_voice"
+PLATFORMS = ("converse",)  # converse_voice defaults on for voice conversations only
+GLOBAL_TOOLSET = "converse_global"  # on everywhere: tools that work from any conversation
 TONES = ("confirm", "error")
 TONE_TTL = 30  # seconds a tone may wait behind queued speech before it is stale
 
@@ -252,11 +254,27 @@ def make_handlers(hub: Any) -> dict[str, Callable[..., Any]]:
             "set_wake_word": set_wake_word, "controls": controls}
 
 
+def register_converse_tool(ctx: Any, **kw: Any) -> None:
+    """Register a tool in the converse_voice toolset, on for voice conversations only.
+
+    Hermes enables a plugin toolset on every platform until a user chooses, and scopes it only when
+    every tool in it names its platforms. A Hermes without ``default_platforms`` rejects the keyword;
+    the tool then registers unscoped.
+    """
+    try:
+        ctx.register_tool(toolset=TOOLSET, default_platforms=PLATFORMS, **kw)
+    except TypeError:
+        ctx.register_tool(toolset=TOOLSET, **kw)
+
+
 def register_tools(ctx: Any, hub: Any) -> None:
     for name, handler in make_handlers(hub).items():
-        ctx.register_tool(name=name, toolset=TOOLSET, schema=SCHEMAS[name], handler=handler,
-                          description=SCHEMAS[name]["description"], emoji="🎙️",
-                          is_async=asyncio.iscoroutinefunction(handler))
+        kw = dict(name=name, schema=SCHEMAS[name], handler=handler, description=SCHEMAS[name]["description"],
+                  emoji="🎙️", is_async=asyncio.iscoroutinefunction(handler))
+        if name == "announce":
+            ctx.register_tool(toolset=GLOBAL_TOOLSET, **kw)
+        else:
+            register_converse_tool(ctx, **kw)
 
     # Hermes turns an empty model response into a warning before the adapter sees it. Keep the
     # tool's explicit silence with the exact agent turn, even for server-started turns that have

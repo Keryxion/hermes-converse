@@ -139,6 +139,12 @@ A countdown is a timer that ends with a tone on a device; see
 [client spec section 10](specs/client.md#10-countdowns). Spoken reminders come from a scheduler
 plugin such as Cadence and play as ordinary server-started turns.
 
+### Announcements from a chat
+
+Ask the agent from any conversation, Telegram included, to "announce dinner's ready" and every
+connected voice device speaks it. The `announce` tool is in the `converse_global` toolset; the
+other voice tools are in `converse_voice`, which is on by default for voice conversations only.
+
 ### Announcements from Home Assistant
 
 The [Arya Devices](https://github.com/Keryxion/arya-homeassistant) integration for Home Assistant speaks a message on Arya devices, after a chime
