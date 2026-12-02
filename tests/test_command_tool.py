@@ -456,3 +456,60 @@ async def test_tail_cancel_drops_new_without_requiring_disconnect(monkeypatch, d
     finally:
         await ws.close()
         await harness.__aexit__(None, None, None)
+
+
+@pytest.mark.parametrize("held", [False, True])
+async def test_talk_over_the_question_answers_it(monkeypatch, device_env, held):
+    """Talk while the question is still being spoken: the device reports `listening`, the rest of the
+    question is not sent, and the "yes" that follows approves."""
+    chunk = b"\x01\x02" * 12000  # half a second
+    fake = ToolHermes("compress")
+    streamer = _FakeStreamer([chunk] * 20)  # ten seconds a sentence
+    _patch_speech(monkeypatch, streamer, transcript="compress this")
+    monkeypatch.setattr("hermes_converse.approvals._aux",
+                        lambda system, user, n: "once" if "User's reply: yes" in user else "unclear")
+    harness = Harness(fake)
+    fake.hub = harness.route.hub
+    client = await harness.__aenter__()
+    ws = await client.ws_connect("/v1/audio/converse", protocols=(VOICE_PROTOCOL, _key_protocol()))
+    try:
+        await ws.send_str(_start_msg())
+        assert (await ws.receive_json())["type"] == "ready"
+        (device_env["HERMES_SESSION_CHAT_ID"],) = harness.route.hub._attachments
+        for pcm in _speech_then_silence_pcm():
+            await ws.send_bytes(pcm)
+        turn_id = (await _frames_until(ws, "approval_request"))[-1]["turn_id"]
+        while (await _recv(ws)).type != web.WSMsgType.BINARY:
+            pass
+        monkeypatch.setattr("hermes_converse.speech.transcribe_wav", lambda *_a, **_kw: "yes")
+        if held:
+            await ws.send_json({"type": "endpointing", "on": False})
+        await ws.send_json({"type": "state", "turn_id": turn_id, "state": "listening"})
+
+        frames, audio = [], 0
+        async def until(match):
+            nonlocal audio
+            while True:
+                msg = await _recv(ws)
+                if msg.type == web.WSMsgType.BINARY:
+                    audio += len(msg.data)
+                    continue
+                frames.append(json.loads(msg.data))
+                if match(frames[-1]):
+                    return
+
+        await until(lambda f: f["type"] == "state" and f["state"] == "listening")
+        assert audio < 6 * len(chunk)  # only what was already on its way, of 20 chunks a sentence
+        audio = 0
+        for pcm in _speech_then_silence_pcm():
+            await ws.send_bytes(pcm)
+        if held:
+            await ws.send_json({"type": "endpointing", "on": True, "commit": True})
+        await until(lambda f: f["type"] == "approval_resolved")
+        assert frames[-1]["outcome"] == "approved" and audio == 0  # no more of the question
+        await until(lambda f: f["type"] == "turn_done")
+        assert not [f for f in frames if f["type"] == "interrupted"]
+        assert [f for f in frames if f["type"] == "speaking"] and audio  # the reply is spoken
+        assert fake.commands == ["/compress"] and fake.results == ["Compressed."]
+    finally:
+        await _close(harness, ws)
