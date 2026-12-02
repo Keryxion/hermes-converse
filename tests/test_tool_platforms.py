@@ -1,4 +1,4 @@
-"""The converse toolset is on for voice conversations only, not every Hermes platform (#237)."""
+"""The converse toolset is on for voice conversations only; announce is on every platform (#237)."""
 
 from types import SimpleNamespace
 
@@ -7,15 +7,16 @@ from hermes_converse.voice_tools import register_converse_tool
 from tests.support.plugin_ctx import recording_ctx
 
 
-def test_every_registered_tool_names_the_converse_platform():
+def test_only_announce_is_on_every_platform():
     seen = {}
     ctx = recording_ctx()
     ctx.register_tool = lambda *, name, **kw: seen.update({name: kw})
     hermes_converse.register(ctx)
-    assert seen
+    announce = seen.pop("announce")
+    assert announce["toolset"] == "converse_announce" and not announce.get("default_platforms")
     # Hermes scopes a toolset only when every tool in it names platforms.
-    assert {name: kw.get("default_platforms") for name, kw in seen.items()} == {
-        name: ("converse",) for name in seen}
+    assert seen and {(kw["toolset"], kw.get("default_platforms")) for kw in seen.values()} == {
+        ("converse", ("converse",))}
 
 
 def test_a_hermes_without_default_platforms_still_registers_the_tool():
@@ -26,4 +27,3 @@ def test_a_hermes_without_default_platforms_still_registers_the_tool():
 
     register_converse_tool(SimpleNamespace(register_tool=register_tool), name="x")
     assert registered == [("x", "converse")]
-

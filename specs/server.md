@@ -443,6 +443,8 @@ and conversation. Broadcast device_removed for each deletion.
 ## Announcements
 
 Accept [admin announce requests](admin.md#announce) or the agent announce tool.
+The tool is in the `converse_announce` toolset, on for every platform; the other
+voice tools are in `converse`, on by default for voice conversations only.
 Normalize targets as device_name and match exactly; use whichever conversation
 is attached. Render the announcement tone before prepared speech. Wait behind
 capture/reply/drain, expiring after 60 s; never queue for later attachment.

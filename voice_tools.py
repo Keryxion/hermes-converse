@@ -12,6 +12,7 @@ from typing import Any, Callable
 
 TOOLSET = "converse"
 PLATFORMS = ("converse",)  # the toolset defaults on for voice conversations only
+ANNOUNCE_TOOLSET = "converse_announce"  # on everywhere: announce works from any conversation
 TONES = ("confirm", "error")
 TONE_TTL = 30  # seconds a tone may wait behind queued speech before it is stale
 
@@ -268,9 +269,12 @@ def register_converse_tool(ctx: Any, **kw: Any) -> None:
 
 def register_tools(ctx: Any, hub: Any) -> None:
     for name, handler in make_handlers(hub).items():
-        register_converse_tool(ctx, name=name, schema=SCHEMAS[name], handler=handler,
-                               description=SCHEMAS[name]["description"], emoji="🎙️",
-                               is_async=asyncio.iscoroutinefunction(handler))
+        kw = dict(name=name, schema=SCHEMAS[name], handler=handler, description=SCHEMAS[name]["description"],
+                  emoji="🎙️", is_async=asyncio.iscoroutinefunction(handler))
+        if name == "announce":
+            ctx.register_tool(toolset=ANNOUNCE_TOOLSET, **kw)
+        else:
+            register_converse_tool(ctx, **kw)
 
     # Hermes turns an empty model response into a warning before the adapter sees it. Keep the
     # tool's explicit silence with the exact agent turn, even for server-started turns that have
