@@ -2,6 +2,7 @@
 import asyncio
 
 from fastapi import APIRouter, HTTPException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, StrictBool
 
 router = APIRouter()
@@ -54,3 +55,23 @@ async def credentials():
 @router.delete("/credentials/{identity}")
 async def revoke(identity: str):
     return await _gateway("revoke", id=identity)
+
+
+class LoginRequest(BaseModel):
+    handle: str = Field(max_length=64)
+
+
+class LoginDecision(LoginRequest):
+    approved: StrictBool
+
+
+@router.post("/login/request")
+async def login_request(body: LoginRequest):
+    details = await _gateway("inspect_login", handle=body.handle)
+    return JSONResponse(details, headers={"Cache-Control": "no-store"})
+
+
+@router.post("/login/decision")
+async def login_decision(body: LoginDecision):
+    result = await _gateway("decide_login", handle=body.handle, approved=body.approved)
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})

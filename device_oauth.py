@@ -7,16 +7,20 @@ import contextlib
 import ipaddress
 import logging
 import time
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, urlencode
 
 from aiohttp import web
+from yarl import URL
 from authlib.oauth2.rfc6749 import AuthorizationServer, OAuth2Request
-from authlib.oauth2.rfc6749.errors import InvalidGrantError, InvalidScopeError
+from authlib.oauth2.rfc6749.errors import InvalidGrantError, InvalidScopeError, OAuth2Error
 from authlib.oauth2.rfc6749.requests import BasicOAuth2Payload
 from authlib.oauth2.rfc8628 import DeviceAuthorizationEndpoint, DeviceCodeGrant, DeviceCredentialDict
 from authlib.oauth2.rfc8628.device_code import DEVICE_CODE_GRANT_TYPE
 from authlib.oauth2.rfc8628.errors import SlowDownError
 
+from authlib.oauth2.rfc7636 import CodeChallenge
+
+from .code_grant import BrowserGrants, VoiceCodeGrant
 from .device_credentials import CredentialStore
 
 OAUTH_PREFIX = "/v1/audio/oauth"
@@ -62,6 +66,15 @@ class _TokenLogFilter(logging.Filter):
 
 
 logging.getLogger("authlib.oauth2.rfc8628.device_code").addFilter(_TokenLogFilter())
+
+
+logging.getLogger("authlib.oauth2.rfc6749.grants.authorization_code").addFilter(_TokenLogFilter())
+
+
+class _Request(OAuth2Request):
+    @property
+    def form(self):
+        return self.payload.data
 
 
 class _Client:
@@ -140,10 +153,11 @@ class _Server(AuthorizationServer):
         self.verification_uri = ""
         self.register_endpoint(_DeviceEndpoint)
         self.register_grant(_DeviceGrant)
+        self.register_grant(VoiceCodeGrant, [CodeChallenge(required=True)])
         self.register_token_generator("default", self._generate)
 
     def query_client(self, client_id):
-        return _Client() if client_id == "arya" else None
+        return _Client() if client_id == "arya" else self.owner.browser.client(client_id)
 
     def validate_requested_scope(self, scope):
         if scope:
@@ -154,7 +168,8 @@ class _Server(AuthorizationServer):
 
     def save_token(self, token, request):
         # Serialization by DeviceOAuth.lock makes redemption single-use.
-        self.owner.pending.pop(request.payload.data["device_code"], None)
+        if request.payload.grant_type == DEVICE_CODE_GRANT_TYPE:
+            self.owner.pending.pop(request.payload.data["device_code"], None)
 
     def create_oauth2_request(self, request):
         return request
@@ -172,9 +187,10 @@ def _dashboard_public_url():
 
 
 class DeviceOAuth:
-    def __init__(self, *, store=None, public_url=None):
+    def __init__(self, *, store=None, public_url=None, settings=lambda key, default: default):
         self.store = store or CredentialStore()
         self.public_url = public_url or _dashboard_public_url
+        self.browser = BrowserGrants(settings)
         self.pending = {}
         self.lock = asyncio.Lock()
         self.server = _Server(self)
@@ -183,6 +199,7 @@ class DeviceOAuth:
         self.loop = None
 
     def wire(self, app):
+        app.router.add_get(OAUTH_PREFIX + "/authorize", self.browser_authorize)
         app.router.add_post(OAUTH_PREFIX + "/device_authorization", self.authorize)
         app.router.add_post(OAUTH_PREFIX + "/token", self.token)
         app.cleanup_ctx.append(self.lifecycle)
@@ -198,6 +215,8 @@ class DeviceOAuth:
         for identity in list(self.sockets):
             await self._close_sockets(identity)
         self.pending.clear()
+        self.browser.requests.clear()
+        self.browser.codes.clear()
         await asyncio.to_thread(self.store.close)
 
     async def _keep_connected_active(self):
@@ -209,7 +228,7 @@ class DeviceOAuth:
                         await self._close_sockets(identity)
 
     @staticmethod
-    def _secure(request):
+    def _secure(request, *, check_origin=True):
         # A local TLS-terminating proxy must overwrite X-Forwarded-Proto and preserve Host.
         # Never trust forwarding headers sent directly by remote clients.
         try:
@@ -219,7 +238,7 @@ class DeviceOAuth:
         if not request.secure and not (local_proxy and request.headers.get("X-Forwarded-Proto") == "https"):
             raise web.HTTPForbidden(text="HTTPS required", headers=NO_STORE)
         origin = request.headers.get("Origin")
-        if origin and origin != f"https://{request.host}":
+        if check_origin and origin and origin != f"https://{request.host}":
             raise web.HTTPForbidden(text="Origin refused", headers=NO_STORE)
 
     def _limit(self, peer, action, count):
@@ -238,8 +257,8 @@ class DeviceOAuth:
             raise web.HTTPTooManyRequests(headers={**NO_STORE, "Retry-After": "60"})
         attempts.append(now)
 
-    async def _oauth_request(self, request):
-        self._secure(request)
+    async def _oauth_request(self, request, *, token=False):
+        self._secure(request, check_origin=not token)
         if request.content_type != "application/x-www-form-urlencoded":
             raise web.HTTPBadRequest(text='{"error":"invalid_request"}', content_type="application/json",
                                      headers=NO_STORE)
@@ -252,7 +271,7 @@ class DeviceOAuth:
         if len({key for key, _ in pairs}) != len(pairs):
             raise web.HTTPBadRequest(text='{"error":"invalid_request"}', content_type="application/json",
                                      headers=NO_STORE)
-        oauth = OAuth2Request("POST", f"https://{request.host}{request.path}", headers=dict(request.headers))
+        oauth = _Request("POST", f"https://{request.host}{request.path}", headers=dict(request.headers))
         oauth.payload = BasicOAuth2Payload({k: v for k, v in pairs if v})
         return oauth
 
@@ -260,6 +279,29 @@ class DeviceOAuth:
         status, body, headers = result
         headers = {k: v for k, v in headers if k.lower() != "content-type"}
         return web.json_response(body, status=status, headers={**headers, **NO_STORE})
+
+    async def browser_authorize(self, request):
+        self._secure(request)
+        self._limit(request.remote, "authorize", 10)
+        base = await asyncio.to_thread(self.public_url)
+        if not base or not base.startswith("https://"):
+            return web.json_response({"error": "temporarily_unavailable"}, status=503, headers=NO_STORE)
+        query = request.query
+        if len(query) != len(set(query)) or len(request.query_string) > 4096:
+            return web.json_response({"error": "invalid_request"}, status=400, headers=NO_STORE)
+        async with self.lock:
+            try:
+                handle = await _oauth_work(self.browser.begin, query, f"https://{request.host}")
+            except OAuth2Error as error:
+                if not error.redirect_uri:
+                    return web.json_response(dict(error.get_body()), status=400, headers=NO_STORE)
+                params = {"error": error.error, "iss": f"https://{request.host}"}
+                if error.state:
+                    params["state"] = error.state
+                raise web.HTTPFound(location=error.redirect_uri + "?" + urlencode(params),
+                                    headers={**NO_STORE, "Referrer-Policy": "no-referrer"}) from None
+        raise web.HTTPFound(location=base.rstrip("/") + LINK_TAB + "?login=" + handle,
+                            headers={**NO_STORE, "Referrer-Policy": "no-referrer"})
 
     async def authorize(self, request):
         oauth = await self._oauth_request(request)
@@ -280,7 +322,17 @@ class DeviceOAuth:
         return self._respond(result)
 
     async def token(self, request):
-        oauth = await self._oauth_request(request)
+        oauth = await self._oauth_request(request, token=True)
+        origin = request.headers.get("Origin")
+        if origin and origin != f"https://{request.host}":
+            data = oauth.payload
+            client = await asyncio.to_thread(self.browser.client, data.client_id)
+            allowed = None
+            if client and data.grant_type == "authorization_code" and data.redirect_uri in client.redirect_uris:
+                allowed = ("https://localhost" if data.client_id == "arya-android"
+                           else str(URL(data.redirect_uri).origin()))
+            if origin != allowed:
+                raise web.HTTPForbidden(headers=NO_STORE)
         self._limit(request.remote, "token", 120)
         async with self.lock:
             result = await _oauth_work(self.server.create_token_response, oauth)
@@ -289,6 +341,8 @@ class DeviceOAuth:
     async def manage(self, action, params):
         """Run credential management on the event loop that owns pending grants and sockets."""
         async with self.lock:
+            if action in ("inspect_login", "decide_login"):
+                return await _oauth_work(self.browser.consent, action, params.get("handle"), params.get("approved"))
             if action == "credentials":
                 return {"credentials": await asyncio.to_thread(self.store.list)}
             if action == "revoke":
