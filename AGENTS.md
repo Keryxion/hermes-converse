@@ -39,6 +39,16 @@
 
 ## Specifications
 
+- Keep `specs/**/*.md` within 2,500 total lines, excluding fenced Mermaid blocks;
+  run `python3 scripts/check_specs.py`. Keep readable wrapping and examples.
+- Give each rule one home and link to it. Edit existing rules instead of adding
+  asides; put rationale, history, and repeated test checklists in the PR.
+- Tie new requirements and exceptions to a user need or demonstrated failure.
+  Trace uncertain requirements through history; code or agent authorship alone
+  does not establish intent. Explain requirement removals in the PR.
+- Use Mermaid for transitions and tables for conditional rules. Do not hide prose
+  in diagrams or move it elsewhere to evade the budget. Explain any requested
+  budget increase and why consolidation cannot accommodate the feature.
 - The client spec is written from the client's point of view: what JSON to send,
   what JSON comes back, and observable behavior. Show concrete JSON examples.
 - Put server storage, Hermes integration, persistence, and recovery details in
@@ -57,6 +67,7 @@
 These files have copies or dependents in other Keryxion repositories; a change here also belongs there.
 
 - `specs/client.md`: arya-test asserts it, and arya-echo, arya-esp32, arya-ios and arya-macos implement it; a contract change that stops here fails the live suite on the old contract and leaves the clients on the old protocol.
+- `specs/admin.md`: arya-homeassistant implements it; a change to a frame there is a change to the Home Assistant integration.
 - `specs/tones.md`, `specs/animations.md` and `specs/client_tracing.md` are implemented by the Arya clients: a change here is client work too.
 - `.github/workflows/alpha.yml` and `.crow/alpha.yaml` are the same deploy pipeline as Keryxion/cadence's: a deploy fix here is needed there.
 - `.github/workflows/code-owner-approval.yml`, `code-owner-review.yml` and `.github/CODEOWNERS` are the setup in DTTerastar/code-owner-approval's README: the gate changes there and this copy follows it. Only public repos run it, because GitHub cannot enforce a required check on a private one.

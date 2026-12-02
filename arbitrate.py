@@ -16,6 +16,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Optional
 
 from .tracing import emit_span
+from . import _server_recording as diagnostic
 
 logger = logging.getLogger(__name__)
 
@@ -46,11 +47,23 @@ class WakeClaim:
     heard_at: Optional[float]
     volume: Optional[float]
     claimed_at: float
-    # Trace only: when it arrived, its place among the election's claims, and who sent it.
+    # When it arrived, its place among the election's claims, and who sent it. Never ranked.
+    # A decision's display message may name the winner to the other claimants of its election.
     received_ns: int = 0
     arrival: int = 0
     device_name: Optional[str] = None
     session_id: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class WakeDecision:
+    """One claim's decision, with what its election compared. ``winner`` is a claim of the same
+    election as ``claim``, so nothing here comes from outside that election."""
+    granted: bool
+    claim_id: str
+    claim: Optional[WakeClaim] = None  # None when the device was not registered
+    winner: Optional[WakeClaim] = None
+    claimants: int = 0  # claims the election ranked
 
 
 @dataclass
@@ -121,6 +134,7 @@ class _WakeElection:
         # Set once every registered device has claimed: no later claim can change the outcome.
         self.complete = asyncio.Event()
         self.winner: Optional[WakeClaim] = None
+        self.claimants = 0  # claims ranked when the election closed
         self.immediate = False
         self.records: list[_ClaimRecord] = []
         self.created_ns = time.time_ns()
@@ -185,9 +199,21 @@ class Arbitrator:
         With *track_sent* the caller reports, through :meth:`note_decision_sent`, whether it sent
         the decision; the election's trace waits for that report.
         """
+        decision = await self.decide_wake(
+            device_id, claim_id=claim_id, wake_word=wake_word, confidence=confidence,
+            heard_at=heard_at, volume=volume, track_sent=track_sent)
+        return (decision.granted, decision.winner.device_id if decision.winner else None,
+                decision.claim_id)
+
+    async def decide_wake(
+        self, device_id: str, *, claim_id: str, wake_word: str,
+        confidence: Optional[float] = None, heard_at: Optional[float] = None,
+        volume: Optional[float] = None, track_sent: bool = False,
+    ) -> WakeDecision:
+        """:meth:`claim_wake`, returning the claim and the winning claim of its election."""
         async with self._lock:
             if device_id not in self._devices:
-                return False, None, claim_id
+                return WakeDecision(False, claim_id)
             claim = WakeClaim(claim_id, device_id, wake_word, confidence, heard_at, volume,
                               time.monotonic(), time.time_ns(), 0, *self._labels.get(device_id, (None, None)))
             if self.policy == POLICY_FIRST_TO_ENDPOINT:
@@ -195,6 +221,7 @@ class Arbitrator:
                 election.immediate = True
                 claim = replace(claim, arrival=1)
                 election.winner = claim
+                election.claimants = 1
                 election.done.set()
                 record = self._enter(election, claim)
             else:
@@ -231,7 +258,7 @@ class Arbitrator:
             record.outcome = "granted" if winner is claim else "denied"
             if track_sent:
                 self._awaiting_sent[(device_id, claim_id)] = (election, record)
-            return winner is claim, winner.device_id if winner else None, claim_id
+            return WakeDecision(winner is claim, claim_id, claim, winner, election.claimants)
         except asyncio.CancelledError:
             record.outcome = record.outcome or "withdrawn"
             raise
@@ -290,6 +317,14 @@ class Arbitrator:
                 if record.sent is not None:
                     event["decision.sent"] = record.sent
                 events.append(("wake.claim", claim.received_ns, event))
+            diagnostic.record_for_sessions({r.claim.session_id for r in election.records}, {
+                'type': 'arbitration', 'election_id': election.election_id, 'policy': self.policy,
+                'decided_by': election.decided_by or ('only_claim' if len(election.records) == 1 else 'immediate'),
+                'window_ms': attrs['election.window_ms'],
+                'winner_device_id': election.winner.device_id if election.winner else None,
+                'winner_session_id': election.winner.session_id if election.winner else None,
+                'claims': [event for _, _, event in events],
+            })
             emit_span("voice.wake.election", election.created_ns, election.decided_ns, attrs, events=events)
         except Exception:
             logger.debug("wake election trace failed", exc_info=True)
@@ -305,6 +340,7 @@ class Arbitrator:
                 except asyncio.TimeoutError:
                     pass
             async with self._lock:
+                election.claimants = len(election.claims)
                 if election.claims:
                     election.winner = min(election.claims, key=self._rank_wake_signal)
                     election.decided_by = self._deciding_input(election)
@@ -334,6 +370,15 @@ class Arbitrator:
             if won != lost:
                 return name
         return None
+
+    @classmethod
+    def deciding_input(cls, winner: WakeClaim, other: WakeClaim) -> str:
+        """The first ranking input on which *winner* outranks *other*."""
+        for name, won, lost in zip(("confidence", "volume", "detection_time"),
+                                   cls._rank_wake_signal(winner), cls._rank_wake_signal(other)):
+            if won != lost:
+                return name
+        return "arrival_order"
 
     @staticmethod
     def _rank_wake_signal(claim: WakeClaim) -> tuple[float, float, float, float]:

@@ -1,0 +1,268 @@
+"""Conversation boundaries, overlapping turns, and the writer/decoder contract."""
+import asyncio
+import json
+import time
+import wave
+
+import pytest
+
+from hermes_converse import _server_recording as recording
+from tests.test_recording_privacy import configure, session
+
+
+def frame(kind, *, direction='diagnostic', **fields):
+    return {'event': direction, 'received_unix_ms': int(time.time() * 1000),
+            'frame': {'type': kind, **fields}}
+
+
+def events(root):
+    return [json.loads(line) for line in next(root.glob('*.jsonl')).read_text().splitlines()]
+
+
+@pytest.fixture
+def files(tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    f = recording._ConversationFiles(session())
+    yield f
+    f.finish('shutdown')
+
+
+def capture(f, cid):
+    assert f.write(frame('capture_started', capture_id=cid, wake=False))
+
+
+def start(f, tid, cid=None):
+    if cid:
+        f.write(frame('capture_finished', capture_id=cid, outcome='request'))
+    assert f.write(frame('turn_started', turn_id=tid, capture_id=cid, source='speech' if cid else 'server'))
+
+
+def finish(f, tid, *, action='standby', playback=False, outcome='completed'):
+    assert f.write(frame('turn_finished', turn_id=tid, next_action=action,
+                         playback_pending=playback, outcome=outcome))
+
+
+def test_idle_audio_and_setup_do_not_allocate_files(files):
+    for _ in range(200):
+        files.write(recording._Audio(bytes(640)))
+        files.write(frame('vad', accepted=False, reason='quiet'))
+    files.write(frame('ready', direction='server'))
+    files.write(frame('state', direction='client', state='standby'))
+    assert not recording.ROOT.exists()
+    assert files.pre_roll_bytes == 38400
+    assert len(files.pre_roll) <= recording.QUEUE_SIZE
+
+
+def test_preroll_is_trimmed_by_samples_and_rebased(files):
+    for value in range(4):
+        files.write(recording._Audio(bytes([value, 0]) * 8000))
+    capture(files, 'c1')
+    files.write(recording._Audio(b'\x04\x00' * 1600))
+    files.write(frame('capture_finished', capture_id='c1', outcome='empty'))
+    timeline = events(recording.ROOT)
+    path = next(recording.ROOT.glob('*.wav'))
+    with wave.open(str(path)) as wav:
+        assert wav.readframes(30000) == b'\x01\x00' * 3200 + b'\x02\x00' * 8000 + b'\x03\x00' * 8000 + b'\x04\x00' * 1600
+    chunks = [e for e in timeline if e['event'] == 'audio']
+    assert [e['offset_samples'] for e in chunks] == [0, 3200, 11200, 19200]
+    assert timeline[-1]['reason'] == 'empty'
+    assert not list(recording.ROOT.glob('*-output.wav'))
+
+
+def test_followups_and_barge_in_stay_in_one_file_until_standby(files):
+    capture(files, 'c1'); start(files, 't1', 'c1')
+    files.write(frame('speaking', direction='server', turn_id='t1'))
+    files.write((b'\x01\x00' * 240, int(time.time() * 1000)))
+    finish(files, 't1', action='listen', playback=True)
+    capture(files, 'c2')  # accepted before interruption ends the first playback
+    files.write(frame('interrupted', direction='server', turn_id='t1'))
+    files.write(frame('playback_ended', turn_id='t1', reason='interrupted'))
+    start(files, 't2', 'c2')
+    finish(files, 't2', action='listen')
+    capture(files, 'c3'); start(files, 't3', 'c3')
+    finish(files, 't3', playback=True)
+    files.write(frame('state', direction='client', turn_id='t1', state='standby'))
+    assert files.events is not None  # stale report cannot finish the current playback
+    files.write(recording._Audio(b'\x03\x00' * 160))
+    files.write(frame('playback_ended', turn_id='t3', reason='reported'))
+    assert files.events is None
+    assert len(list(recording.ROOT.glob('*.jsonl'))) == 1
+    timeline = events(recording.ROOT)
+    assert [e['frame']['turn_id'] for e in timeline if e.get('frame', {}).get('type') == 'turn_started'] == ['t1', 't2', 't3']
+    assert timeline[-1]['reason'] == 'standby'
+    assert next(e for e in timeline if e.get('direction') == 'output')['turn_id'] == 't1'
+    # Late reports cannot leak into the next conversation.
+    files.write(frame('playback_ended', turn_id='t2', reason='reported'))
+    files.write(frame('stt_completed', capture_id='c2', text='old'))
+    start(files, 't4')
+    finish(files, 't4')
+    paths = list(recording.ROOT.glob('*.jsonl'))
+    assert len(paths) == 2
+    newest = next(p for p in paths if 't4' in p.read_text())
+    assert 't2' not in newest.read_text() and 'old' not in newest.read_text()
+    assert not newest.with_suffix('.wav').exists()  # text-only server turn
+
+
+@pytest.mark.parametrize('ending', ['empty', 'abandoned', 'answer', 'no_audio_data', 'stt_error'])
+def test_unsuccessful_captures_have_terminal_reasons(files, ending):
+    capture(files, 'c1')
+    if ending == 'no_audio_data':
+        files.write(frame('stt_skipped', capture_id='c1', reason=ending))
+    elif ending == 'stt_error':
+        files.write(frame('stt_error', capture_id='c1'))
+    files.write(frame('capture_finished', capture_id='c1', outcome=ending if ending in ('answer', 'abandoned') else 'empty'))
+    assert files.events is None
+    assert events(recording.ROOT)[-1]['reason'] == ending
+    assert len(list(recording.ROOT.iterdir())) == 1
+
+
+def test_failed_followup_does_not_end_active_conversation(files):
+    start(files, 't1'); finish(files, 't1', action='listen')
+    capture(files, 'c2')
+    files.write(frame('capture_finished', capture_id='c2', outcome='empty'))
+    assert files.events is not None
+    files.write(frame('state', direction='client', state='standby', turn_id='t1'))
+    assert events(recording.ROOT)[-1]['reason'] == 'standby'
+
+
+def test_standby_during_capture_waits_for_new_turn_and_playback(files):
+    capture(files, 'c1')
+    files.write(frame('state', direction='client', state='standby'))
+    assert files.events is not None
+    start(files, 't1', 'c1')
+    finish(files, 't1', action='listen', playback=True)
+    files.write(frame('playback_ended', turn_id='t1', reason='timeout'))
+    assert files.events is not None  # new turn's listen supersedes early standby
+    files.write(frame('state', direction='client', state='standby', turn_id='t1'))
+    assert files.events is None
+
+
+def test_denied_wake_closes_but_not_during_capture(files):
+    files.write(frame('wake', direction='client', claim_id='w1'))
+    capture(files, 'c1')
+    files.write(frame('wake_deny', direction='server', claim_id='w1'))
+    assert files.events is not None
+    start(files, 't1', 'c1'); finish(files, 't1')
+    assert events(recording.ROOT)[-1]['reason'] == 'standby'
+
+
+async def test_wake_timeout_and_max_age_are_per_recording(tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    monkeypatch.setattr(recording, 'WAKE_TIMEOUT_SECONDS', .02)
+    r = recording.ServerRecording(session())
+    r.frame({'type': 'wake', 'claim_id': 'wake'}, direction='client')
+    async with asyncio.timeout(3):
+        while not list(recording.ROOT.glob('*.jsonl')) or 'wake_timeout' not in next(recording.ROOT.glob('*.jsonl')).read_text():
+            await asyncio.sleep(.01)
+    assert r._queue is not None  # the socket remains able to record a new conversation
+    monkeypatch.setattr(recording, 'MAX_AGE_SECONDS', .02)
+    r.diagnostic({'type': 'turn_started', 'turn_id': 't2', 'source': 'server'})
+    async with asyncio.timeout(3):
+        while len(list(recording.ROOT.glob('*.jsonl'))) < 2 or not any('max_age' in p.read_text() for p in recording.ROOT.glob('*.jsonl')):
+            await asyncio.sleep(.01)
+    r.close(); await r.wait_closed()
+
+
+def test_overlapping_turns_label_output_samples_with_their_turn_id(files):
+    capture(files, 'c1'); start(files, 't1', 'c1')
+    files.write(frame('transcript', role='user', turn_id='t1', text='First'))
+    files.write(frame('speaking', direction='server', turn_id='t1'))
+    now = int(time.time() * 1000)
+    files.write((b'\x01\x00' * 240, now))
+    capture(files, 'c2')
+    files.write(frame('interrupted', direction='server', turn_id='t1'))
+    finish(files, 't1', action='listen', outcome='barged')
+    start(files, 't2', 'c2')
+    files.write(frame('speaking', direction='server', turn_id='t2'))
+    files.write((b'\x02\x00' * 240, now))
+    finish(files, 't2')
+    path = next(recording.ROOT.glob('*.jsonl'))
+    timeline = [json.loads(line) for line in path.read_text().splitlines()]
+    assert [e['frame']['turn_id'] for e in timeline
+            if e.get('frame', {}).get('type') == 'turn_started'] == ['t1', 't2']
+    assert timeline[-1]['reason'] == 'standby'
+    chunks = [e for e in timeline if e.get('direction') == 'output']
+    assert [(e['turn_id'], e['offset_samples'], e['samples']) for e in chunks] == [
+        ('t1', 0, 240), ('t2', 240, 240)]
+    with wave.open(str(path.with_name(path.stem + '-output.wav'))) as wav:
+        assert wav.readframes(240) == b'\x01\x00' * 240
+        assert wav.readframes(240) == b'\x02\x00' * 240
+
+
+
+@pytest.mark.parametrize('interrupt_tail', [False, True])
+async def test_socket_followup_and_tail_barge_share_recording(tmp_path, monkeypatch, interrupt_tail):
+    from hermes_converse import speech
+    from tests.test_arbitrate_integration import _patch
+    from tests.test_gateway_route import _connect
+    from tests.test_route import Harness, _FakeStreamer, _patch_speech, _collect_turn, _speech_then_silence_pcm
+    configure(monkeypatch, tmp_path)
+    fake = _patch(monkeypatch)
+    _patch_speech(monkeypatch, _FakeStreamer([b'\x01\x00' * 2400]))
+    words = iter(['first', 'second', 'third'])
+    monkeypatch.setattr(speech, 'transcribe_wav', lambda *a, **kw: next(words, ''))
+
+    async def wait_for(predicate):
+        async with asyncio.timeout(5):
+            while not predicate():
+                await asyncio.sleep(.01)
+
+    async with Harness(fake) as client:
+        ws, _ = await _connect(client)
+        await ws.send_json({'type': 'state', 'state': 'standby'})
+        await asyncio.sleep(.03)
+        assert not list(recording.ROOT.glob('*.jsonl'))
+        await ws.send_bytes(b''.join(_speech_then_silence_pcm()))
+        first, _ = await _collect_turn(ws, drain=not interrupt_tail)
+        tid1 = first[-1]['turn_id']
+        await ws.send_bytes(b''.join(_speech_then_silence_pcm()))
+        if interrupt_tail:
+            interrupted, _ = await _collect_turn(ws)
+            assert any(f['type'] == 'interrupted' and f['turn_id'] == tid1 for f in interrupted)
+        second, _ = await _collect_turn(ws)
+        tid2 = second[-1]['turn_id']
+        assert tid1 != tid2
+        await ws.send_json({'type': 'state', 'turn_id': tid2, 'state': 'standby'})
+        await wait_for(lambda: any('recording_ended' in p.read_text() for p in recording.ROOT.glob('*.jsonl')))
+        paths = list(recording.ROOT.glob('*.jsonl'))
+        assert len(paths) == 1
+        first_recording = paths[0].read_text()
+        assert tid1 in first_recording and tid2 in first_recording
+        timeline = [json.loads(line) for line in first_recording.splitlines()]
+        started = [e['frame'] for e in timeline if e.get('frame', {}).get('type') == 'turn_started']
+        assert len(started) == 2 and all(f['capture_id'] for f in started)
+        for f in started:
+            assert any(e.get('frame', {}).get('capture_id') == f['capture_id'] and
+                       e.get('frame', {}).get('type') == 'capture_started' for e in timeline)
+        await ws.send_bytes(b''.join(_speech_then_silence_pcm()))
+        third, _ = await _collect_turn(ws)
+        await wait_for(lambda: len(list(recording.ROOT.glob('*.jsonl'))) == 2)
+        assert third[-1]['turn_id'] not in paths[0].read_text()
+        await ws.send_json({'stop': True})
+        await ws.close()
+
+
+def test_expired_idle_preroll_is_not_replayed(files, monkeypatch):
+    now = time.time()
+    files.write(recording._Audio(b'\x01\x00' * 1600))
+    monkeypatch.setattr(recording.time, 'time', lambda: now + 3)
+    capture(files, 'c1')
+    assert not list(recording.ROOT.glob('*.wav'))
+    assert not any(e['event'] == 'audio' for e in events(recording.ROOT))
+
+
+def test_deletion_restarts_active_turn_without_copying_removed_audio(files):
+    import shutil
+    capture(files, 'c1'); start(files, 't1', 'c1')
+    files.write(recording._Audio(b'\x01\x00' * 160))
+    old = files._stem
+    shutil.rmtree(recording.ROOT)
+    files.write(recording._Audio(b'\x02\x00' * 160))
+    assert files._stem != old
+    timeline = events(recording.ROOT)
+    assert timeline[0]['reason'] == 'files_replaced'
+    assert any(e.get('frame', {}).get('type') == 'turn_started' and e['frame']['turn_id'] == 't1' for e in timeline)
+    with wave.open(str(next(recording.ROOT.glob('*.wav')))) as wav:
+        assert wav.readframes(1000) == b'\x02\x00' * 160
+    finish(files, 't1')
+    assert events(recording.ROOT)[-1]['reason'] == 'standby'

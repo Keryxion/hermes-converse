@@ -11,6 +11,7 @@ from hermes_converse import client_diagnostics
 from hermes_converse.conversation import ConversationHub
 from hermes_converse.voice_tools import make_handlers, register_tools
 from tests.support.fake_hermes import FakeHermes
+from tests.support.plugin_ctx import tool_ctx
 from tests.test_command_tool import _frames_until
 from tests.test_route import (API_KEY, VOICE_PROTOCOL, Harness, _FakeStreamer, _end, _key_protocol,
                               _patch_speech, _speech_then_silence_pcm, _start_msg)
@@ -66,7 +67,7 @@ class DiagnosticsHermes(FakeHermes):
     def _call_tool(self):
         from tools.registry import ToolRegistry
         registry = ToolRegistry()
-        register_tools(SimpleNamespace(register_tool=registry.register), self.hub)
+        register_tools(tool_ctx(registry), self.hub)
         return json.loads(registry.dispatch("client_diagnostics", {}))
 
     async def handle(self, event):
@@ -174,12 +175,12 @@ async def test_other_socket_and_mismatched_ids_cannot_answer(connected):
     await other.send_str(_start_msg(device_name="Other Echo"))
     assert (await other.receive_json())["type"] == "ready"
     await other.send_json({**request, **SNAPSHOT, "build": "wrong client"})
-    await other.send_json({"type": "set_model"})
-    assert (await other.receive_json())["type"] == "model_error"
+    await other.send_json({"type": "current_model"})
+    assert (await other.receive_json())["type"] == "current_model"
     for request_id in ("unsolicited", [], None):
         await connected.ws.send_json({**request, "request_id": request_id, **SNAPSHOT})
-    await connected.ws.send_json({"type": "set_model"})
-    assert (await connected.ws.receive_json())["type"] == "model_error"
+    await connected.ws.send_json({"type": "current_model"})
+    assert (await connected.ws.receive_json())["type"] == "current_model"
     assert not task.done()
     await connected.ws.send_json({**request, **SNAPSHOT})
     assert await _result(task) == SNAPSHOT
