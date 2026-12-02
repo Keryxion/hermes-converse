@@ -808,6 +808,8 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
                     if frame.get("type") == "state":
                         # Leaving `speaking` for a turn: its audio has played or been discarded.
                         if isinstance(frame.get("turn_id"), str) and frame.get("state") != "speaking":
+                            if frame.get("state") == "listening":
+                                session.listening_reported(frame["turn_id"])  # Talk over a question
                             session.playback_ended(frame["turn_id"])
                     if (frame.get("type") == "countdown" and attachment is not None
                             and getattr(hub, "countdowns", None) is not None):
