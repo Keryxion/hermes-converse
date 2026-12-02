@@ -10,9 +10,9 @@ import time
 import uuid
 from typing import Any, Callable
 
-TOOLSET = "converse"
-PLATFORMS = ("converse",)  # the toolset defaults on for voice conversations only
-ANNOUNCE_TOOLSET = "converse_announce"  # on everywhere: announce works from any conversation
+TOOLSET = "converse_voice"
+PLATFORMS = ("converse",)  # converse_voice defaults on for voice conversations only
+GLOBAL_TOOLSET = "converse_global"  # on everywhere: tools that work from any conversation
 TONES = ("confirm", "error")
 TONE_TTL = 30  # seconds a tone may wait behind queued speech before it is stale
 
@@ -255,7 +255,7 @@ def make_handlers(hub: Any) -> dict[str, Callable[..., Any]]:
 
 
 def register_converse_tool(ctx: Any, **kw: Any) -> None:
-    """Register a tool in the converse toolset, on for voice conversations only.
+    """Register a tool in the converse_voice toolset, on for voice conversations only.
 
     Hermes enables a plugin toolset on every platform until a user chooses, and scopes it only when
     every tool in it names its platforms. A Hermes without ``default_platforms`` rejects the keyword;
@@ -272,7 +272,7 @@ def register_tools(ctx: Any, hub: Any) -> None:
         kw = dict(name=name, schema=SCHEMAS[name], handler=handler, description=SCHEMAS[name]["description"],
                   emoji="🎙️", is_async=asyncio.iscoroutinefunction(handler))
         if name == "announce":
-            ctx.register_tool(toolset=ANNOUNCE_TOOLSET, **kw)
+            ctx.register_tool(toolset=GLOBAL_TOOLSET, **kw)
         else:
             register_converse_tool(ctx, **kw)
 

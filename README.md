@@ -142,8 +142,8 @@ plugin such as Cadence and play as ordinary server-started turns.
 ### Announcements from a chat
 
 Ask the agent from any conversation, Telegram included, to "announce dinner's ready" and every
-connected voice device speaks it. The `announce` tool is in the `converse_announce` toolset; the
-other voice tools are in `converse`, which is on by default for voice conversations only.
+connected voice device speaks it. The `announce` tool is in the `converse_global` toolset; the
+other voice tools are in `converse_voice`, which is on by default for voice conversations only.
 
 ### Announcements from Home Assistant
 
