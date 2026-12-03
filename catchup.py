@@ -13,7 +13,6 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from . import speech
 from .audio_transport import on_audio_thread
 
 logger = logging.getLogger(__name__)
@@ -137,9 +136,10 @@ class MessageIds:
         return None if found is None else str(found)
 
 
-def _spoken_text(rows: list[dict[str, Any]]) -> str:
-    """What was submitted for speech in a turn's assistant messages: the text given to
-    ``speak_this`` when it was used, otherwise the reply text."""
+def _transcript_text(rows: list[dict[str, Any]]) -> str:
+    """What a turn's assistant messages said: the text given to ``speak_this`` when it was used,
+    otherwise the reply text. Markdown and links stay as written: this is the transcript, not
+    what the synthesizer was handed."""
     tool_texts, used = [], False
     for row in rows:
         for call in row.get("tool_calls") or []:
@@ -155,9 +155,8 @@ def _spoken_text(rows: list[dict[str, Any]]) -> str:
                 tool_texts.append(text)
     texts = tool_texts if used else [r["content"] for r in rows if isinstance(r.get("content"), str)
                                      and not r["content"].lstrip().startswith(INTERRUPT_NOTICE)]
-    cleaned = [speech.strip_markdown(text).strip() for text in texts]
-    spoken = " ".join(text for text in cleaned if text)
-    return "" if spoken.upper() == SILENT else spoken
+    joined = " ".join(text.strip() for text in texts if text.strip())
+    return "" if joined.upper() == SILENT else joined
 
 
 def replay_frames(rows: list[dict[str, Any]], after: Optional[str]) -> list[dict[str, Any]]:
@@ -179,7 +178,7 @@ def replay_frames(rows: list[dict[str, Any]], after: Optional[str]) -> list[dict
         if words.strip():
             frames.append((user["id"], {"type": "transcript", "message_id": str(user["id"]),
                                         "role": "user", **extra, "text": words, "replay": True}))
-        text = _spoken_text(assistants)
+        text = _transcript_text(assistants)
         if text and assistants:
             last = assistants[-1]["id"]
             frames.append((last, {"type": "transcript", "message_id": str(last),
