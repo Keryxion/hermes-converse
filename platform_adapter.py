@@ -552,14 +552,13 @@ class GatewayTurns:
         return self._turn is None or self._turn.done.is_set()
 
     async def run_turn(self, *, text: str, on_delta: Callable[[str], None],
-                       instructions: Optional[str] = None, turn_id: Optional[str] = None,
-                       input_modality: str = "speech") -> TurnResult:
+                       instructions: Optional[str] = None, turn_id: Optional[str] = None) -> TurnResult:
         adapter = self._adapter
         # The client's turn id is the message's platform id, so replay names the turn as live did.
         turn_id = turn_id or uuid.uuid4().hex
         event = MessageEvent(
             text=text, message_type=MessageType.TEXT, source=self._source, message_id=turn_id,
-            channel_prompt="\n\n".join(part for part in (instructions, f"Input: {input_modality}.") if part),
+            channel_prompt=instructions,
             # Device input stays conversational, including text that starts with a slash.
             allow_gateway_control=False)
         turn = _VoiceTurn(event, on_delta, self._session_key)

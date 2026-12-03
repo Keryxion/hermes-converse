@@ -58,33 +58,6 @@ async def test_connect_links_the_hub_and_disconnect_unlinks(rig):
     assert rig.hub.gateway is None
 
 
-@pytest.mark.parametrize("modality", ["speech", "text"])
-async def test_input_passes_native_admission_with_modality_context(rig, modality):
-    from gateway.session_envelope import _validate_native
-
-    turns, _ = await _turns(rig)
-    runner = SimpleNamespace(
-        config=SimpleNamespace(multiplex_profiles=False),
-        _adapter_flag=lambda *args: False,
-        _adapter_profile_for_source=lambda source: None,
-        _is_user_authorized_for_source=lambda source, **kwargs: True,
-        _adapter_for_source=lambda source: rig.adapter,
-    )
-    seen = []
-
-    async def handler(event):
-        _validate_native(runner, event)
-        seen.append(event)
-        return "Hello."
-
-    rig.adapter.set_message_handler(handler)
-    result = await turns.run_turn(text="hello", on_delta=lambda _: None, input_modality=modality)
-    assert result.status == "completed"
-    (event,) = seen
-    assert event.text == "hello" and event.metadata == {}
-    assert event.channel_prompt == f"Input: {modality}."
-
-
 async def test_streamed_reply_is_spoken_once_and_final_is_the_result(rig):
     turns, key = await _turns(rig)
     seen = {}
@@ -107,7 +80,7 @@ async def test_streamed_reply_is_spoken_once_and_final_is_the_result(rig):
     result = await turns.run_turn(text="weather?", on_delta=spoken.append, instructions="be brief")
     assert (result.reply, result.error, result.status) == ("It is sunny.", None, "completed")
     assert spoken == ["It is ", "sunny."]
-    assert seen == {"text": "weather?", "prompt": "be brief\n\nInput: speech.", "control": False, "chat": "den",
+    assert seen == {"text": "weather?", "prompt": "be brief", "control": False, "chat": "den",
                     "name": "Arya: Den Echo"}
     assert (turns.tool_calls, turns.reasoning_tokens) == (1, 42)
     assert turns.settled

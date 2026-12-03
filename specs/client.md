@@ -171,8 +171,7 @@ The server trims surrounding whitespace and ignores missing, non-string, or
 empty text. A typed message queues behind any active turn and its playback tail,
 then takes the ordinary agent-turn path:
 a user `transcript` when enabled, followed by the usual `thinking`, reply, and
-`turn_done` frames. It enters the same device conversation as speech, and the
-agent is told whether the input was typed text or transcribed speech.
+`turn_done` frames. It enters the same device conversation as speech.
 
 Sending a typed message does not open the microphone or switch the client to
 listening; reply audio plays as normal. The client controls its listening state

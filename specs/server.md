@@ -184,8 +184,6 @@ Tail interruption replaces pending completion as specified in the client contrac
 
 Count tool starts and provider-reported reasoning tokens, not estimates or
 reasoning previews. Emit thinking every 5 s until terminal output/disconnect.
-Carry input modality (`text` or `speech`) in the gateway event's per-turn channel
-prompt, without adding it to the user's message text.
 Send transcript pieces on speech submission without delaying PCM. Generated
 text, transmitted PCM, and client drain are distinct; never describe them to the
 agent as proof the person heard the reply.

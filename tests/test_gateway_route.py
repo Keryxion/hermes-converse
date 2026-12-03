@@ -41,7 +41,6 @@ async def test_voice_turn_runs_in_the_gateway_conversation(tmp_path, monkeypatch
     assert turn["text"] == "hello" and turn["status"] == "completed"
     assert turn["chat_name"] == "Arya: Den Echo" and turn["user_name"] == "Den Echo"
     assert turn["user_id"] == ready["recipient_id"]
-    assert turn["instructions"].endswith("Input: speech.")
     assert "Your name is Arya" in turn["instructions"] and '"device_name": "Den Echo"' in turn["instructions"]
 
 
@@ -59,7 +58,6 @@ async def test_typed_runs_in_gateway_without_microphone(tmp_path, monkeypatch):
     (turn,) = fake.turns
     assert turn["text"] == "Send diagnostic report"
     assert turn["user_id"] == ready["recipient_id"]
-    assert turn["instructions"].endswith("Input: text.")
 
 
 async def test_typed_ignores_unusable_text_and_keeps_socket(monkeypatch):
@@ -88,7 +86,7 @@ async def test_typed_has_no_custom_size_limit_or_deduplication(monkeypatch):
     assert [turn["text"] for turn in fake.turns] == [text, text]
 
 
-async def test_typed_waits_for_active_turn_and_speech_keeps_its_modality(monkeypatch):
+async def test_typed_waits_for_active_turn(monkeypatch):
     fake = _patch(monkeypatch)
     fake.hang = True
     async with Harness(fake) as client:
@@ -108,8 +106,6 @@ async def test_typed_waits_for_active_turn_and_speech_keeps_its_modality(monkeyp
         await _collect_turn(ws)
         await ws.close()
     assert [turn["text"] for turn in fake.turns] == ["hello", "follow up"]
-    assert fake.turns[0]["instructions"].endswith("Input: speech.")
-    assert fake.turns[1]["instructions"].endswith("Input: text.")
 
 
 async def test_reconnect_keeps_the_same_gateway_conversation(tmp_path, monkeypatch):
