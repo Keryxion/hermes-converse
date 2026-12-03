@@ -43,7 +43,7 @@ For Arya Web or Capacitor Android, set the plugin's `web_redirect_uri` or `andro
 to the application's exact HTTPS callback. For Web previews, append each exact callback to
 `web_redirect_uri`, separated by spaces. Android uses its verified App Link. Add each Web
 origin or Capacitor's `https://localhost` to the API server's `cors_origins` allowlist.
-The [browser authorization contract](specs/client.md#connect-to-hermes-from-arya-web-or-android)
+The [browser authorization contract](specs/client.md#sign-in-with-oauth)
 uses the same dashboard sign-in and individually revocable voice credentials.
 
 Tokens survive restarts, need no refresh, and expire after one year without use.
