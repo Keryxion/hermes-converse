@@ -666,6 +666,7 @@ Tools act on their calling turn, whether started by speech or server output.
 | `play_tone` | `tone`: `confirm` or `error` | That tone plays in the reply audio (`tones.md`). |
 | `standby` | None | The device goes to standby when this turn's playback has drained: `turn_done` carries `next_action: "standby"`. It stops sending audio and waits for the wake word or Talk. |
 | `no_barge_in` | None | From the call until this turn's playback has ended, microphone audio does not interrupt the turn. |
+| `report_false_wake` | `reason` (optional) | Records a false wake in the diagnostic recording (`report_false_wake`). |
 | `command` | `name`: a gateway command without a leading slash; `args`: an array of strings, default `[]` | Runs the command in this conversation and returns its reply to the agent. |
 | `client_diagnostics` | None | Returns a fresh diagnostic snapshot from the attached client, as described above. |
 
@@ -702,6 +703,15 @@ next_action; server-requested listen is defined by the client contract.
 
 Results are ok, not_a_device, or not_attached. The latter two have no effect
 and queue nothing.
+
+### `report_false_wake`
+
+A debugging tool, offered only while [diagnostic recording](recordings.md) is
+configured. It records a `false_wake` event for the capture the current wake
+opened, also when called in a follow-up, then silences the turn as an empty
+`speak_this` does and acts as `standby`. Results are ok, recording_off (nothing
+is recording this device), no_wake (no wake opened this exchange),
+not_a_device, or not_attached. Only ok has any effect.
 
 ### `controls`
 
