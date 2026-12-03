@@ -135,6 +135,7 @@ Controls are JSON text objects with a `type`:
 | `{"type":"countdown","countdown_id":"...","ringing":true}` | Report ringing or, with `ended`, completion (section 10). |
 | `{"type":"commands"}` | Request the command catalog. |
 | `{"type":"command","name":"new"}` | Run a gateway command. |
+| `{"type":"typed","text":"What is on my calendar?"}` | Submit a typed user message (below). |
 | `{"type":"say","text":"Help is available."}` | Speak fixed text: `thinking`, `speaking` + audio, `turn_done` with `standby`; no agent, history, or transcript. |
 | `{"type":"controls","muted":false,"volume":0.4}` | Report microphone mute and playback volume (section 12). |
 | `{"type":"approval_response","approval_id":"...","choice":"once"}` | Answer a screen approval (section 4). |
@@ -155,12 +156,26 @@ Unusable controls never close the socket; invalid Opus audio does.
 | `endpointing.commit` other than `true` | No commit; a Boolean `on` still applies. |
 | Missing/non-string/unknown `countdown_id`, or neither `ringing: true` nor `ended: true` | Ignore. |
 | Non-string or trimmed-empty `say.text` | Ignore; otherwise trim and speak at most 400 characters. |
+| Missing, non-string, or trimmed-empty `typed.text` | Ignore. |
 | Stale, duplicate, or unoffered `approval_response` | Ignore. |
 | `heard`, whatever its contents | Record; no answering frame. See the interruption exception below. |
 | Unsolicited or late `client_diagnostics` | Ignore. |
 | `wake` without nonempty string `claim_id` and `wake_word` | `{"type":"error","error":"bad_wake"}`. |
 | Invalid command name or arguments | A `command` error, below. |
 | Malformed, non-mono, or non-20-ms Opus | Close `4400 bad_audio`. |
+
+### Typed messages
+
+After `ready`, send `{"type":"typed","text":"What is on my calendar?"}`.
+The server trims surrounding whitespace and ignores missing, non-string, or
+empty text. A typed message queues behind any active turn and its playback tail,
+then takes the ordinary agent-turn path:
+a user `transcript` when enabled, followed by the usual `thinking`, reply, and
+`turn_done` frames. It enters the same device conversation as speech.
+
+Sending a typed message does not open the microphone or switch the client to
+listening; reply audio plays as normal. The client controls its listening state
+independently of this exchange.
 
 ### Push to talk
 

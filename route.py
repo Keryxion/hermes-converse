@@ -71,7 +71,7 @@ from .named import DeviceStore, NamedError, parse_names
 from .platform_adapter import GatewayTurns
 from .model_selection import public_model_catalog
 from .instructions import load_voice_guidance, voice_system_prompt
-from .loop import (ConversationOutput, ConverseSession, drive_converse_turns,
+from .loop import (ConversationOutput, ConverseSession, TypedMessage, drive_converse_turns,
                    parse_start_config)
 from .settings import Settings, load_settings
 from .vad import voice_debug
@@ -791,6 +791,11 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
                         session.heard()
                         logger.info("converse heard: session=%s turn=%s wake_word=%r", session.session_id,
                                     getattr(session, "_active_turn_id", None), str(frame.get("wake_word"))[:80])
+                    if frame.get("type") == "typed":
+                        text = frame.get("text")
+                        if isinstance(text, str) and text.strip():
+                            session.transcripts.put(TypedMessage(text.strip()))
+                        continue
                     if frame.get("type") == "say":
                         text = _say_text(frame.get("text"))
                         if text:

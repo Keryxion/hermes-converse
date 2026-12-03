@@ -559,7 +559,7 @@ class GatewayTurns:
         event = MessageEvent(
             text=text, message_type=MessageType.TEXT, source=self._source, message_id=turn_id,
             channel_prompt=instructions,
-            # A transcript is speech, never a gateway command.
+            # Device input stays conversational, including text that starts with a slash.
             allow_gateway_control=False)
         turn = _VoiceTurn(event, on_delta, self._session_key)
         earlier, self._turn = self._run(), turn

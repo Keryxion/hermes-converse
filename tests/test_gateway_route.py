@@ -44,6 +44,70 @@ async def test_voice_turn_runs_in_the_gateway_conversation(tmp_path, monkeypatch
     assert "Your name is Arya" in turn["instructions"] and '"device_name": "Den Echo"' in turn["instructions"]
 
 
+async def test_typed_runs_in_gateway_without_microphone(tmp_path, monkeypatch):
+    fake = _patch(monkeypatch)
+    async with Harness(fake, device_store=DeviceStore(tmp_path / "devices.db")) as client:
+        ws, ready = await _connect(client)
+        await ws.send_json({"type": "typed", "text": "  Send diagnostic report  "})
+        frames, pcm = await _collect_turn(ws)
+        assert pcm
+        assert any(f["type"] == "transcript" and f["role"] == "user"
+                   and f["text"] == "Send diagnostic report" for f in frames)
+        assert frames[-1]["type"] == "turn_done"
+        await ws.close()
+    (turn,) = fake.turns
+    assert turn["text"] == "Send diagnostic report"
+    assert turn["user_id"] == ready["recipient_id"]
+
+
+async def test_typed_ignores_unusable_text_and_keeps_socket(monkeypatch):
+    fake = _patch(monkeypatch)
+    async with Harness(fake) as client:
+        ws, _ = await _connect(client)
+        await ws.send_json({"type": "typed"})
+        for text in [None, 5, False, [], {}, "", "  "]:
+            await ws.send_json({"type": "typed", "text": text})
+        await ws.send_json({"type": "typed", "text": "hello"})
+        frames, _ = await _collect_turn(ws)
+        assert all(f["type"] not in {"error", "typed_ack", "text_ack"} for f in frames)
+        await ws.close()
+    assert [turn["text"] for turn in fake.turns] == ["hello"]
+
+
+async def test_typed_has_no_custom_size_limit_or_deduplication(monkeypatch):
+    fake = _patch(monkeypatch)
+    async with Harness(fake) as client:
+        ws, _ = await _connect(client)
+        text = "🙂" * 32769
+        for _ in range(2):
+            await ws.send_json({"type": "typed", "text": text})
+            await _collect_turn(ws)
+        await ws.close()
+    assert [turn["text"] for turn in fake.turns] == [text, text]
+
+
+async def test_typed_waits_for_active_turn(monkeypatch):
+    fake = _patch(monkeypatch)
+    fake.hang = True
+    async with Harness(fake) as client:
+        ws, _ = await _connect(client)
+        for chunk in _speech_then_silence_pcm():
+            await ws.send_bytes(chunk)
+        while not fake.turns:
+            await ws.receive_json(timeout=3)
+        await ws.send_json({"type": "typed", "text": "follow up"})
+        # The command response fences the typed frame's arrival while speech is still running.
+        await ws.send_json({"type": "commands"})
+        while (await ws.receive_json(timeout=3))["type"] != "commands":
+            pass
+        assert len(fake.turns) == 1
+        fake.hang = False
+        await _collect_turn(ws)
+        await _collect_turn(ws)
+        await ws.close()
+    assert [turn["text"] for turn in fake.turns] == ["hello", "follow up"]
+
+
 async def test_reconnect_keeps_the_same_gateway_conversation(tmp_path, monkeypatch):
     fake = _patch(monkeypatch)
     async with Harness(fake, device_store=DeviceStore(tmp_path / "devices.db")) as client:
