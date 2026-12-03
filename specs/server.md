@@ -85,7 +85,7 @@ sockets use fresh codecs in their selected format, including for a running turn.
 
 ## Voice lifecycle
 
-The server receives microphone PCM continuously throughout a granted activation,
+The server receives microphone PCM continuously from a wake claim through its activation,
 including capture, transcription, thinking, speech output, and speaker drain,
 when the client chooses to send it for barge-in (client spec, section 4).
 An open socket alone is not an activation. Keep incoming audio processing
@@ -401,10 +401,17 @@ independent of the wake phrase.
 | `arbitrate_wake_window_seconds` | 0.75 | Collect same-phrase claims by server arrival time. |
 | `arbitrate_device_id` | none | Optional label prefix; append a unique socket ID for distinct candidates. |
 
-These are server settings, not start fields. Selection does not use start.device_id,
+These are server settings, not start fields. Ranking does not use start.device_id,
 area, person, transcripts, or streamed audio. Keep the client deadline at 1000 ms;
-a larger server window leaves less transit/scheduling time. Existing saved window
-values are retained until changed.
+a larger server window or a slow check leaves less transit/scheduling time.
+Existing saved window values are retained until changed.
+
+Audio a device sends after its claim, starting with the wake pre-roll, belongs
+to that claim. Hold it, unprocessed, until the decision. A grant passes it on as
+the activation's first audio, pre-roll included. A denial keeps it only in the
+[diagnostic recording](recordings.md). Before deciding, the server may run its own
+detector, such as openWakeWord, over the claim's audio. A claim it does not
+confirm is denied and leaves the election, whether or not arbitration is enabled.
 
 ### Wake decision message
 
@@ -427,7 +434,8 @@ numbers are plain ASCII and are kept whole; the name is shortened to make room
 for them. A device name is sent as the device gave it on `start`.
 
 A decision made without an election has no `message` in either mode: with
-arbitration disabled, or for a device that is not registered.
+arbitration disabled, or for a device that is not registered. A claim denied by
+the server's own check has no winner; its `message` is `Not heard` in both modes.
 
 A message only says things about the election its own claim was in. The name
 and numbers of a winner reach only the devices that competed with it, which are

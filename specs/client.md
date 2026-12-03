@@ -130,7 +130,7 @@ Each binary WebSocket message is one raw 20 ms mono Opus packet, without Ogg,
 RTP, or an extra header. Use `OPUS_APPLICATION_VOIP`, target 24000 bit/s, DTX
 off, and complexity 5. Packet size varies. Encode at captured level and send
 every captured packet, including silence, while streaming: decoded samples
-advance endpointing and `quiet`. Flush wake pre-roll before live packets.
+advance endpointing and `quiet`. Send wake pre-roll before live packets.
 
 Keep microphone codec state across turns and activation gaps on the socket.
 Reset reply codec state at the first `speaking` for each `turn_id`; subsequent
@@ -324,7 +324,7 @@ Do not send unsolicited snapshots or carry requests across sockets.
 ### Microphone streaming and barge-in
 
 Microphone transport is independent of the displayed voice state. During an
-activation, send captured mono audio including silence; wake buffering is defined
+activation, send captured mono audio including silence; wake streaming is defined
 in section 8. Sending during thinking, playback, and drain for barge-in is
 optional, per turn or client. Half-duplex is recommended without beamforming;
 when transport is paused, no silence packets are required. Keep local wake detection
@@ -508,16 +508,16 @@ stateDiagram-v2
     state "Standby (local wake detection)" as standby
     state "Listening (activation open)" as listening
     state "Muted (no capture or wake detection)" as muted
-    state "Buffering wake claim" as buffering
+    state "Streaming wake claim" as claiming
     [*] --> standby
-    standby --> buffering: local wake / send claim
-    buffering --> listening: matching grant before 1000 ms or timeout / flush once
-    buffering --> standby: timely denial or abandon / discard buffer
+    standby --> claiming: local wake / send claim, pre-roll, live audio
+    claiming --> listening: matching grant before 1000 ms or timeout
+    claiming --> standby: timely denial or abandon / stop sending
     standby --> listening: manual Talk or next_action listen
     listening --> standby: quiet threshold, Stop listening, next_action standby
     listening --> muted: local mute, controls muted true, next_action mute
     standby --> muted: mute
-    buffering --> muted: mute / abandon claim
+    claiming --> muted: mute / abandon claim
     muted --> standby: local unmute or controls muted false
 ```
 
@@ -655,7 +655,7 @@ no extra time; explicit standby endings still apply.
 ## 6. Typical flow
 
 1. Connect, authenticate, send `start`, receive `ready`.
-2. Detect wake locally; follow section 8's buffer/decision gate.
+2. Detect wake locally; claim and stream as section 8 describes.
 3. Stream the activation. The server endpoints and sends state/thinking, then
    the user transcript if enabled. Wake/mid-request pauses may last up to
    `endpoint_max_silence_ms` (default 3 s) without splitting the request.
@@ -721,12 +721,13 @@ ready omits the wake word and no switch is sent. The cancel detector stays local
 A wake recommendation covers the detected phrase and ensuing follow-up exchange
 until standby. Do not elect per utterance or completion; a new detection after
 the exchange starts a new activation. Other devices can open independent activations.
-Selection is advisory: even denied/nonparticipating devices' audio is processed.
-Cooperating clients must follow the gate below; denial does not close or cancel.
+The server holds a claim's audio until it decides and never captures or
+transcribes denied audio. Audio without a claim is processed as usual.
+Denial does not close or cancel.
 
 ### Wake request and decision frames
 
-After ready, send immediately on local detection and buffer microphone audio:
+After ready, send immediately on local detection, then stream (see below):
 
 ```json
 {"type":"wake","claim_id":"activation-42","wake_word":"Hey Arya","confidence":0.93,"volume":0.098,"heard_at":1794142800123}
@@ -760,36 +761,38 @@ truncation but no rewriting, translation, parsing, or action. No-text clients ig
 Claims for the exact phrase within the server collection window compete; later
 claims start another election. Ranking: highest confidence, highest volume,
 earliest detection time, then server arrival. Missing signals rank behind present
-ones at that tier; no signals means arrival order. Audio/STT is not used to rank.
+ones at that tier; no signals means arrival order. Audio/STT is not used to rank,
+but the server may deny a claim whose audio fails its own check of the phrase.
 Server settings/defaults are in [server.md](server.md#wake-selection).
 Disabled arbitration grants immediately, still echoing ID and phrase.
 
 ### Cooperating client flows
 
-Start a monotonic 1000 ms deadline when sending wake. Buffer detector pre-roll
-and every sample during the wait; send no activation audio before resolution.
+Start a monotonic 1000 ms deadline when sending wake. Immediately after the
+claim, send the detector pre-roll oldest-first, then live audio, without waiting
+for the decision. The pre-roll is at least the 1.5 s before detection and holds
+the whole detected phrase, so the server can check it.
 
 | Outcome | Action |
 |---|---|
-| Matching grant before deadline | Enter listening, play its tone once, flush oldest-first once, then live audio. |
-| Matching denial before deadline | Discard buffer, return to local wake detection; no listening tone or upstream audio. |
+| Matching grant before deadline | Enter listening and play its tone once; keep streaming. |
+| Matching denial before deadline | Stop sending audio at once and return to local wake detection; no listening tone. |
 | No matching decision by deadline | Proceed exactly as grant; no extra wake, cancel, or stop. |
-| Late decision or wrong ID/phrase/socket | Ignore; never flush twice or reopen a completed/abandoned activation. |
+| Late decision or wrong ID/phrase/socket | Ignore; never replay the tone, resend pre-roll, or reopen a completed/abandoned activation. |
 
 Match both ID and exact phrase on the originating socket. At or after the
 deadline a decision is late even before the timer callback runs; resolve timeout
 once. Act immediately on a timely decision rather than waiting the full second.
 
 Disconnect, mute, Stop listening, session close, bad wake, or buffer failure
-abandons the pending activation: discard buffer and cancel its timer. These
+abandons the pending activation: stop sending and cancel its timer. These
 guards also apply during handoff; queued audio/cues cannot run after abandonment.
 Never transfer a claim or audio to a replacement socket. A later detection gets
 a fresh ID. No server release is needed.
 
-Provision the full wait plus pre-roll (the wait is 32,000 bytes at 16 kHz PCM16).
-On allocation/overflow failure abandon rather than truncate the beginning.
-Timeout favors preserving speech over exclusivity, so multiple devices may
-answer. Timely denial still forbids that activation's streaming.
+Provision the pre-roll (48,000 bytes for 1.5 s at 16 kHz PCM16). On allocation
+or overflow failure abandon rather than truncate the beginning. Timeout favors
+preserving speech over exclusivity, so multiple devices may answer.
 
 ## 9. Conversation output without user input
 
