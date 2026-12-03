@@ -839,6 +839,14 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
         if wake_word is not None:
             wake_word.close()
 
+    close_task = None
+
+    async def _close_changed() -> None:
+        nonlocal close_task
+        _mark_closed(ws, "server", 4410)
+        close_task = asyncio.create_task(ws.close(code=4410, message=b"conversation_changed"))
+        await asyncio.shield(close_task)
+
     async def _command(frame: dict, *, approved=False) -> None:
         nonlocal dispatched
         name = frame.get("name")
@@ -889,8 +897,7 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
             if ("reply" in reply and command == "new"
                     and await asyncio.to_thread(client.session_id) != previous_session):
                 # The client reconnects and finds the fresh conversation with a normal start.
-                _mark_closed(ws, "server", 4410)
-                await ws.close(code=4410, message=b"conversation_changed")
+                await _close_changed()
 
     async def _command_tool(name: str, args: list[str], timeout: float) -> str:
         gateway = getattr(hub, "gateway", None)
@@ -944,8 +951,7 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
                 if result is None:
                     logger.warning("converse: approved command %r failed after playback", text)
                 elif not ws.closed and await asyncio.to_thread(client.session_id) != previous_session:
-                    _mark_closed(ws, "server", 4410)
-                    await ws.close(code=4410, message=b"conversation_changed")
+                    await _close_changed()
 
             origin.after_playback = start_new
             return "Approved. The new conversation starts when this reply has played."
@@ -1071,6 +1077,10 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
             pump.cancel()
         if not detached:
             driver.cancel()
+        # aiohttp marks the socket closed before its close frame has drained.
+        # Let the close owner finish before cleanup cancels the command task.
+        if close_task is not None:
+            await asyncio.shield(close_task)
         for task in wake_tasks:
             if task is not model_change or not dispatched:
                 task.cancel()
