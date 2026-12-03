@@ -2,7 +2,6 @@
 import asyncio
 import fcntl
 import os
-import stat
 import subprocess
 import sys
 import time
@@ -96,54 +95,23 @@ def test_retention_keeps_a_thousand_sets_for_a_week(tmp_path, monkeypatch):
         path = root / f'input-{index:04}.jsonl'
         path.touch()
         os.utime(path, (day - index, day - index))
-
-    def names():
-        return {p.name for p in root.glob('input-*')} | {p.name for p in (root / 'archive').glob('input-*')}
-
     recording._cleanup()
-    assert len(names()) == recording.MAX_RECORDINGS - 1
+    assert len(list(root.iterdir())) == recording.MAX_RECORDINGS - 1
     files = recording._Files(session())
     try:
         assert files.open()  # the thousandth set fits without eviction
     finally:
         files.close()
-    assert len(names()) == recording.MAX_RECORDINGS
+    assert len(list(root.iterdir())) == recording.MAX_RECORDINGS
     files = recording._Files(session())
     try:
         assert files.open()  # the next set replaces the oldest
     finally:
         files.close()
-    assert len(names()) == recording.MAX_RECORDINGS
-    assert f'input-{recording.MAX_RECORDINGS - 2:04}.jsonl' not in names()
-    assert 'input-0000.jsonl' in names()
-
-
-def test_only_recent_sets_stay_at_the_top_level(tmp_path, monkeypatch):
-    configure(monkeypatch, tmp_path)
-    root = recording.ROOT
-    root.mkdir()
-    now = time.time()
-    for index in range(recording.RECENT_RECORDINGS + 3):
-        for suffix in ('.wav', '-output.wav', '.jsonl'):
-            path = root / f'input-{index:02}{suffix}'
-            path.touch()
-            os.utime(path, (now - index, now - index))
-    active = (root / 'input-22.jsonl').open('rb')  # oldest, but a recorder still owns it
-    fcntl.flock(active, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    try:
-        recording._cleanup()
-    finally:
-        active.close()
-    top = {p.name for p in root.iterdir() if p.is_file()}
-    archived = {p.name for p in (root / 'archive').iterdir()}
-    assert archived == {f'input-{i}{s}' for i in (20, 21) for s in ('.wav', '-output.wav', '.jsonl')}
-    assert len(top) == 3 * (recording.RECENT_RECORDINGS + 1) and 'input-22.jsonl' in top
-    assert stat.S_IMODE((root / 'archive').stat().st_mode) == 0o700
-    old = now - recording.MAX_AGE_SECONDS - 1
-    for path in (root / 'archive').iterdir():
-        os.utime(path, (old, old))
-    recording._cleanup()  # archived sets expire too
-    assert {p.name for p in (root / 'archive').iterdir()} == {f'input-22{s}' for s in ('.wav', '-output.wav', '.jsonl')}
+    names = {p.name for p in root.iterdir()}
+    assert len(names) == recording.MAX_RECORDINGS
+    assert f'input-{recording.MAX_RECORDINGS - 2:04}.jsonl' not in names
+    assert 'input-0000.jsonl' in names
 
 
 def test_low_disk_space_skips_new_recordings(tmp_path, monkeypatch):

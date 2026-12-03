@@ -17,9 +17,8 @@ and recording metadata. Opus transport audio is decoded before recording.
 A direction with no audio has no WAV. A failed wake can have only JSONL.
 
 The server keeps up to 1,000 sets as wake-word training material: a new set replaces the
-oldest inactive one, and inactive sets older than 7 days are removed. Only the newest 20
-stay in the recordings directory; older inactive sets move to its `archive/` subdirectory.
-No set starts with under 1 GiB of disk free, and then none is evicted.
+oldest inactive one, and inactive sets older than 7 days are removed. No set starts with
+under 1 GiB of disk free, and then none is evicted.
 
 A wake claim, accepted capture, or turn starts a recording, including up to 1.2 seconds
 of buffered microphone audio and events. It ends after standby and playback completion,

@@ -47,13 +47,11 @@ be captured. Server mute closes and permanently disarms recording for the proces
 resets this. Remove either flag and restart to disable recording.
 
 Files are local, owned by the service user (directory 0700, files 0600). Retain at most 1,000
-sets, kept for wake-word training; opening a new set replaces the oldest inactive set. The
-newest 20 stay in the recordings directory, which voice-debugger lists; older inactive sets
-move to its `archive/` subdirectory. If all sets are active, under 1 GiB of disk is free
-(nothing is evicted then), or the bounded writer queue fills, recording stops accepting data.
-Files older than 7 days are removed from both on startup, hourly and when opening a set,
-except while in use. Household audio and transcripts therefore stay on the host for up to a
-week. A set is typically 1-3 MB, so a full directory uses about 1-3 GB. With the service stopped,
+sets, kept for wake-word training; opening a new set replaces the oldest inactive set. If all
+sets are active, under 1 GiB of disk is free (nothing is evicted then), or the bounded writer
+queue fills, recording stops accepting data. Files older than 7 days are removed on startup, hourly and when opening a set,
+except while in use. Household audio and transcripts therefore stay on the host for up to a week.
+A set is typically 1-3 MB, so a full directory uses about 1-3 GB. With the service stopped,
 remove retained files manually. Audio is not uploaded.
 
 Diagnostics also include each wake election's candidates, reported confidence/volume/time,
