@@ -21,6 +21,8 @@ MAX_RECORDINGS = 1000
 MAX_AGE_SECONDS = 7 * 24 * 60 * 60
 MAX_DURATION_SECONDS = 24 * 60 * 60
 MIN_FREE_BYTES = 1024 ** 3
+RECENT_RECORDINGS = 20
+ARCHIVE = 'archive'
 MAX_PCM_BYTES = 48000 * 2 * 60
 QUEUE_SIZE = 2048
 PRE_ROLL_SECONDS = 1.2
@@ -54,10 +56,9 @@ def _locked_directory(*, create=False):
         os.close(fd)
 
 
-def _prune(directory, *, reserve=False):
-    """Count retained stems, including legacy captures and sidecars without audio."""
+def _groups(directory):
+    """Map each retained stem, including legacy captures and sidecars without audio, to its files."""
     groups = {}
-    cutoff = time.time() - MAX_AGE_SECONDS
     for name in os.listdir(directory):
         stem, _, suffix = name.rpartition('.')
         if ((stem.startswith('input-') and suffix in ('wav', 'jsonl'))
@@ -69,32 +70,90 @@ def _prune(directory, *, reserve=False):
             if stem.endswith('-output'):
                 stem, suffix = stem[:-7], 'output'
             groups.setdefault(stem, {})[suffix] = (name, info)
-    for stem, files in sorted(groups.items(), key=lambda pair: max(info.st_mtime for _, info in pair[1].values())):
-        if (not reserve or len(groups) < MAX_RECORDINGS) and any(info.st_mtime > cutoff for _, info in files.values()):
-            continue
-        timeline = files.get('jsonl')
-        fd = None
-        try:
-            if timeline is not None and stat.S_ISREG(timeline[1].st_mode):
-                try:
-                    fd = os.open(timeline[0], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-                except FileNotFoundError:
-                    pass
-                if fd is not None:
-                    try:
-                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except BlockingIOError:
-                        continue  # a recorder still owns this set
-            for name, info in files.values():
-                if not stat.S_ISDIR(info.st_mode):
-                    with suppress(FileNotFoundError):
-                        os.unlink(name, dir_fd=directory)
-            if not any(stat.S_ISDIR(info.st_mode) for _, info in files.values()):
-                del groups[stem]
-        finally:
+    return groups
+
+
+def _open_archive(directory, *, create=False):
+    if create:
+        with suppress(FileExistsError):
+            os.mkdir(ARCHIVE, mode=0o700, dir_fd=directory)
+    try:
+        fd = os.open(ARCHIVE, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+    except FileNotFoundError:
+        return None
+    if os.fstat(fd).st_uid != os.getuid():
+        os.close(fd)
+        raise PermissionError('diagnostic archive must be owned by the service user')
+    return fd
+
+
+@contextmanager
+def _inactive(directory, files):
+    """Yield whether no recorder owns the set, holding its timeline lock meanwhile."""
+    timeline = files.get('jsonl')
+    fd = None
+    try:
+        if timeline is not None and stat.S_ISREG(timeline[1].st_mode):
+            with suppress(FileNotFoundError):
+                fd = os.open(timeline[0], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
             if fd is not None:
-                os.close(fd)
-    return len(groups)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    yield False
+                    return
+        yield True
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _prune(directory, *, reserve=False):
+    """Expire and evict sets across both folders, archive all but the newest few, and count the rest."""
+    archive = _open_archive(directory)
+    try:
+        sets = [(directory, files) for files in _groups(directory).values()]
+        if archive is not None:
+            sets += [(archive, files) for files in _groups(archive).values()]
+        sets.sort(key=lambda item: max(info.st_mtime for _, info in item[1].values()))
+        cutoff = time.time() - MAX_AGE_SECONDS
+        retained, recent = len(sets), []
+        for where, files in sets:
+            if (not reserve or retained < MAX_RECORDINGS) and any(info.st_mtime > cutoff for _, info in files.values()):
+                if where == directory:
+                    recent.append(files)
+                continue
+            with _inactive(where, files) as inactive:
+                if not inactive:
+                    if where == directory:
+                        recent.append(files)
+                    continue
+                for name, info in files.values():
+                    if not stat.S_ISDIR(info.st_mode):
+                        with suppress(FileNotFoundError):
+                            os.unlink(name, dir_fd=where)
+            if not any(stat.S_ISDIR(info.st_mode) for _, info in files.values()):
+                retained -= 1
+            elif where == directory:
+                recent.append(files)
+        # voice-debugger parses every top-level set on each listing, so older ones move to archive/.
+        older = recent[:max(0, len(recent) - RECENT_RECORDINGS)]
+        try:
+            for files in older:
+                if not all(stat.S_ISREG(info.st_mode) for _, info in files.values()):
+                    continue
+                if archive is None:
+                    archive = _open_archive(directory, create=True)
+                with _inactive(directory, files) as inactive:
+                    for name, _ in files.values() if inactive else ():
+                        with suppress(FileNotFoundError):
+                            os.rename(name, name, src_dir_fd=directory, dst_dir_fd=archive)
+        except OSError:
+            log.warning('diagnostic recording archive failed', exc_info=True)
+        return retained
+    finally:
+        if archive is not None:
+            os.close(archive)
 
 
 def _cleanup():
