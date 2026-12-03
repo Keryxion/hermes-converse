@@ -84,6 +84,47 @@ def test_maintenance_removes_old_pairs_orphans_and_legacy(tmp_path, monkeypatch)
     assert not (root / 'input-active.wav').exists()
 
 
+def test_retention_keeps_a_thousand_sets_for_a_week(tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    assert recording.MAX_RECORDINGS == 1000
+    assert recording.MAX_AGE_SECONDS == 7 * 24 * 60 * 60
+    root = recording.ROOT
+    root.mkdir()
+    day = time.time() - 24 * 60 * 60 - 1
+    for index in range(recording.MAX_RECORDINGS - 1):
+        path = root / f'input-{index:04}.jsonl'
+        path.touch()
+        os.utime(path, (day - index, day - index))
+    recording._cleanup()
+    assert len(list(root.iterdir())) == recording.MAX_RECORDINGS - 1
+    files = recording._Files(session())
+    try:
+        assert files.open()  # the thousandth set fits without eviction
+    finally:
+        files.close()
+    assert len(list(root.iterdir())) == recording.MAX_RECORDINGS
+    files = recording._Files(session())
+    try:
+        assert files.open()  # the next set replaces the oldest
+    finally:
+        files.close()
+    names = {p.name for p in root.iterdir()}
+    assert len(names) == recording.MAX_RECORDINGS
+    assert f'input-{recording.MAX_RECORDINGS - 2:04}.jsonl' not in names
+    assert 'input-0000.jsonl' in names
+
+
+def test_low_disk_space_skips_new_recordings(tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    monkeypatch.setattr(recording, 'MIN_FREE_BYTES', 1 << 62)
+    files = recording._Files(session())
+    try:
+        assert not files.open()
+    finally:
+        files.close()
+    assert list(recording.ROOT.iterdir()) == []
+
+
 def test_storage_is_bounded_across_processes(tmp_path, monkeypatch):
     configure(monkeypatch, tmp_path)
     monkeypatch.setattr(recording, 'MAX_RECORDINGS', 1)
