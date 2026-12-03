@@ -72,7 +72,9 @@ Use Silero probability and sustained active-turn energy, plus the echo baseline
 during playback/tail. Count speech in a short window across word gaps; exclude
 the user's speech from the echo baseline. Clicks, room noise, and soft incidental
 speech must not repeatedly cut replies. Model failure falls back to energy
-without closing the socket. Onset acceptance and capture ownership are separate.
+without closing the socket. Restart Silero's recurrent state at each new
+listening phase (received audio resuming after a gap, a capture ending, a reply
+draining, an approval question played), never during a capture. Onset acceptance and capture ownership are separate.
 
 Once capture owns input, old completion/cancel/state/tail callbacks cannot clear
 its audio, pre-roll, or pending transcript, or force standby over it. Fence

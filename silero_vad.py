@@ -103,14 +103,21 @@ class SileroStream:
         self._session = session
         self._np = np
         self._input_rate = int(input_rate)
-        self._state = np.zeros((2, 1, 128), dtype=np.float32)
-        self._context = np.zeros(_CONTEXT, dtype=np.float32)
-        self._carry = np.zeros(0, dtype=np.float32)
         self._resampler = None
         if self._input_rate != SAMPLE_RATE:
             import av
             self._resampler = av.AudioResampler(format="fltp", layout="mono", rate=SAMPLE_RATE)
         self._sr = np.array(SAMPLE_RATE, dtype=np.int64)
+        self.reset()
+
+    def reset(self) -> None:
+        """Start the next audio from the model's initial state. Many seconds of reply playback and
+        music leave a state that scores the next speech near 0, and standby sends nothing to
+        wash it out (Kitchen, 2026-12-03: a 7 s request scored ≤0.18; from a fresh state, 1.0)."""
+        np = self._np
+        self._state = np.zeros((2, 1, 128), dtype=np.float32)
+        self._context = np.zeros(_CONTEXT, dtype=np.float32)
+        self._carry = np.zeros(0, dtype=np.float32)
         self.probability = 0.0
 
     def feed(self, block: Any) -> float:

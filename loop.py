@@ -547,6 +547,7 @@ class ConverseSession:
         self.transcripts = AsyncQueue()
         self._block = int(self._input_rate * vad.BLOCK_MS / 1000)
         self._detector = SpeechDetector(np, model=vad_model, input_rate=self._input_rate, mult=barge_multiplier)
+        self._answering = False
         self._level = InputLevel(np)  # specs/audio.md: one gain for this device, held through turns
         self._pre_roll: deque = deque(maxlen=max(1, vad.PRE_ROLL_MS // vad.BLOCK_MS))
         self._endpoint_blocks = max(1, math.ceil(endpoint_silence_ms / vad.BLOCK_MS))
@@ -847,9 +848,10 @@ class ConverseSession:
                 return None  # samples received before the last drain/reset
             if self.stream.resumed:
                 # A new listening phase: silence before the client stopped sending is not
-                # part of this phase's quiet_interval.
+                # part of this phase's quiet_interval, and the speech model starts fresh.
                 self.stream.resumed = False
                 self._reset_quiet()
+                self._detector.reset()
             busy = self._turn_active.is_set() or self._pending_turn.is_set() or self._tail_active
             learn = not busy and not self.playing()
             # A pending approval whose question has played out listens for its answer as
@@ -857,6 +859,9 @@ class ConverseSession:
             answering = (self.answer_hook is not None
                          and time.monotonic() >= self.playback_until + APPROVAL_LISTEN_GRACE_SECONDS)
             playing = (self.playing() or self._tail_active) and not answering
+            if answering and not self._answering:
+                self._detector.reset()  # the question has played: listening for the answer starts fresh
+            self._answering = answering
             if not busy:
                 self._mic = None  # the turn it was for is over
             held, woken, self._wake_heard = self._mic, self._wake_heard and busy, False
@@ -1090,6 +1095,7 @@ class ConverseSession:
         self._mic = None
         if not self.capture_pending():
             self.stream.discard()
+            self.stream.mark_resumed()  # listening after the reply is a new listening phase
             self._pre_roll.clear()
         self._tail_ended.set()
         self._active_turn_id = None
