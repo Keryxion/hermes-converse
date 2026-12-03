@@ -721,8 +721,6 @@ ready omits the wake word and no switch is sent. The cancel detector stays local
 A wake recommendation covers the detected phrase and ensuing follow-up exchange
 until standby. Do not elect per utterance or completion; a new detection after
 the exchange starts a new activation. Other devices can open independent activations.
-The server holds a claim's audio until it decides and never captures or
-transcribes denied audio. Audio without a claim is processed as usual.
 Denial does not close or cancel.
 
 ### Wake request and decision frames
@@ -736,13 +734,12 @@ After ready, send immediately on local detection, then stream (see below):
 | Field | Meaning |
 |---|---|
 | `claim_id` | Required nonempty string, unique per detection on this socket, including after timeout. |
-| `wake_word` | Required exact nonempty detected phrase. Spelling/case must match to compete; Arya and Hey Arya elect separately. |
-| `confidence` | Optional numeric 0–1 detector confidence; higher wins. |
-| `volume` | Optional numeric 0–1 wake RMS (PCM16 RMS / 32768), not dB; higher wins. |
-| `heard_at` | Optional numeric Unix ms at detection; earlier wins. Requires comparable clocks. |
+| `wake_word` | Required exact nonempty detected phrase, spelled as the active phrase. |
+| `confidence` | Optional numeric 0–1 detector confidence. |
+| `volume` | Optional numeric 0–1 wake RMS (PCM16 RMS / 32768), not dB. |
+| `heard_at` | Optional numeric Unix ms at detection. |
 
-Missing/invalid required fields get `bad_wake` without closure. Non-numeric,
-non-finite, negative, or out-of-range optional signals count as missing.
+Missing/invalid required fields get `bad_wake` without closure.
 
 ```jsonl
 {"type":"wake_grant","claim_id":"activation-42","wake_word":"Hey Arya"}
@@ -756,22 +753,12 @@ truncation but no rewriting, translation, parsing, or action. No-text clients ig
 [Animations](animations.md#wake-decision-text) defines display lifetime and the
 `Elsewhere` fallback. Claim IDs identify detections, not turns.
 
-### Election and configuration
-
-Claims for the exact phrase within the server collection window compete; later
-claims start another election. Ranking: highest confidence, highest volume,
-earliest detection time, then server arrival. Missing signals rank behind present
-ones at that tier; no signals means arrival order. Audio/STT is not used to rank,
-but the server may deny a claim whose audio fails its own check of the phrase.
-Server settings/defaults are in [server.md](server.md#wake-selection).
-Disabled arbitration grants immediately, still echoing ID and phrase.
-
 ### Cooperating client flows
 
 Start a monotonic 1000 ms deadline when sending wake. Immediately after the
 claim, send the detector pre-roll oldest-first, then live audio, without waiting
 for the decision. The pre-roll is at least the 1.5 s before detection and holds
-the whole detected phrase, so the server can check it.
+the whole detected phrase.
 
 | Outcome | Action |
 |---|---|
