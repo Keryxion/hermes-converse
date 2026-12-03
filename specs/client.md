@@ -11,12 +11,69 @@ See [server responsibilities](server.md), [audio levels](audio.md),
 
 ## 1. Connect and authenticate
 
-The first frame must be `start`. Authenticate with the existing `API_SERVER_KEY`:
+The first frame must be `start`. Authenticate with a voice credential or the existing `API_SERVER_KEY`:
 
 | Client | Authentication |
 |---|---|
-| Browser (recommended) | Offer `hermes-voice-v1` and `hermes-key.<API_SERVER_KEY>` in `Sec-WebSocket-Protocol`. The key is checked before acceptance and never echoed. `start.key` is then optional. |
-| Non-browser | Connect without a subprotocol and include `key` in `start`. A missing or bad key closes with `4401 unauthorized`. |
+| Browser (recommended) | Offer `hermes-voice-v1` and `hermes-key.<KEY>` in `Sec-WebSocket-Protocol`. The credential is checked before acceptance and never echoed. `start.key` is then optional. |
+| Non-browser | Connect without a subprotocol and include `key` in `start`. A missing or bad credential closes with `4401 unauthorized`. |
+
+### Obtain a voice credential (OAuth device flow)
+
+Use HTTPS and OAuth 2.0 Device Authorization Grant (RFC 8628). The public
+client ID is `arya`; no client secret is required. Start onboarding on user
+action:
+
+```http
+POST /v1/audio/oauth/device_authorization
+Content-Type: application/x-www-form-urlencoded
+
+client_id=arya
+```
+
+The response includes `device_code`, `user_code`, `verification_uri`,
+`expires_in`, and `interval`. Show or speak the verification URL and user code;
+keep `device_code` private. A typical response is:
+
+```json
+{"device_code":"<private-code>","user_code":"WDJB-MJHT","verification_uri":"https://voice.example/dashboard/link","expires_in":900,"interval":5}
+```
+
+Show the returned URL exactly. The person opens the page, signs in to the
+Hermes dashboard, enters or pastes the code, then approves or denies access. A
+server without a dashboard address returns HTTP 503. Poll the token endpoint at
+least every `interval` seconds. On `slow_down`, add five seconds; on timeout,
+double the interval. Pending returns HTTP 400 with
+`{"error":"authorization_pending"}`. Stop on other errors. Codes expire after
+15 minutes and can be redeemed once. A gateway restart before redemption
+requires a new code. The dashboard asks for a credential label.
+
+Successful approval returns `{"access_token":"<JWT>","token_type":"Bearer"}`.
+Store the token securely. It has no fixed expiration or refresh token and is
+revoked after one year without authenticated use or from the signed-in Hermes
+dashboard. It permits voice connections and wake-model downloads, but no other
+Hermes API access. Use `Authorization: Bearer <JWT>` for wake-model downloads.
+
+### Connect to Hermes from Arya Web or Android
+
+Use public client ID `arya-web` or `arya-android`. Register each exact HTTPS callback (Web can register multiple, separated by spaces) in the gateway's plugin settings (`web_redirect_uri`, `android_redirect_uri`). For the hosted Web client use `https://arya.keryxion.dev/`. An Android App Link on that domain can use a dedicated path such as `https://arya.keryxion.dev/android/callback`. Android opens the system browser and returns through a verified Android App Link. The app owns its callback domain and Digital Asset Links association. Web opens a top-level browser navigation.
+
+Generate a random state and a fresh PKCE verifier (32 random bytes encoded as unpadded base64url works for each). Save them with the chosen Hermes URL and redirect URI for this attempt. Hash the ASCII verifier with SHA-256 and encode the digest as unpadded base64url. Navigate to the gateway (query values URL-encoded):
+
+```http
+GET /v1/audio/oauth/authorize?response_type=code&client_id=arya-web&redirect_uri=https%3A%2F%2Farya.keryxion.dev%2F&state=<random-state>&code_challenge=<digest>&code_challenge_method=S256
+```
+
+Sign in to the Hermes dashboard and approve or deny voice access. The callback receives `?code=<one-time-code>&state=<original-state>` or `?error=access_denied&state=<original-state>`. Both responses include `iss` (the HTTPS gateway origin). Verify it matches the gateway selected at the start of the attempt and reject mismatched or missing state before exchanging a code. Remove callback parameters from browser history before loading other resources. For an unknown client or mismatched callback, Hermes returns HTTP 400 locally with `error: "invalid_request"` and an `error_description` identifying the registration problem. Codes expire after five minutes and bind to the public client, callback and challenge.
+
+```http
+POST /v1/audio/oauth/token
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=authorization_code&client_id=arya-web&redirect_uri=https%3A%2F%2Farya.keryxion.dev%2F&code=<one-time-code>&code_verifier=<original-verifier>
+```
+
+Use a credential-free fetch (`credentials: "omit"`). Register the Web origin or the Capacitor WebView origin (`https://localhost`) in the API server's CORS settings for token exchange and WebSocket access. The Android exchange may also run natively. Success returns `{"access_token":"<voice-JWT>","token_type":"Bearer"}`. Use it as the voice key below. Each approval creates a separately revocable credential. There is no fixed expiration or refresh token. After revocation or a year of inactivity, sign in again. Authorization errors after callback validation return `error`, `iss` and the supplied state to that callback. Failed or repeated redemption returns an OAuth JSON error. Restart authorization with a new verifier and state.
 
 ## 2. The start frame (send first)
 

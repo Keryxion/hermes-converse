@@ -1,10 +1,10 @@
-"""Authentication for the converse socket: the client's own ``API_SERVER_KEY``, verified by asking
-the API server itself.
+"""Verification of profile ``API_SERVER_KEY`` candidates by asking the API server itself.
 
-The plugin never reads the key (catalog rule 11) and never compares it: it presents the client's
+The plugin never reads the configured key and never compares it: it presents the client's
 candidate to ``GET /v1/capabilities`` over loopback with ``Authorization: Bearer`` and admits the
 socket only on 200. An existing client keeps the one secret it already has, a rotated key fails on the next connect, and the
-server's own per-profile key semantics apply unchanged.
+server's own per-profile key semantics apply unchanged. Issued voice JWTs are validated
+separately by ``device_oauth`` and cannot substitute for a profile key on administrative routes.
 """
 
 from __future__ import annotations

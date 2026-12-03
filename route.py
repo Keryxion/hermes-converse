@@ -3,7 +3,7 @@
 Wired through ``ctx.register_platform_handler("api_server", ...)``: the factory receives the
 aiohttp application and the adapter and adds the route. The client's FIRST frame is a single
 ``{"type":"start", ...}`` frame carrying auth + all session config; the key is presented one of
-two ways (both verified against the API server itself, see :mod:`auth`):
+two ways (profile keys verified by the API server, voice JWTs by the plugin):
 
 (A) ``Sec-WebSocket-Protocol`` (browser clients): the client offers ``hermes-voice-v1`` plus
     ``hermes-key.<API_KEY>``. The key is verified BEFORE ``prepare`` and the socket is accepted
@@ -128,7 +128,7 @@ class ConverseRoute:
                  hub: Optional[ConversationHub] = None,
                  device_store: Optional[DeviceStore] = None,
                  settings_setter: Optional[Callable[[str, Any], None]] = None,
-                 wake_words: Optional[WakeWords] = None) -> None:
+                 wake_words: Optional[WakeWords] = None, oauth=None) -> None:
         self._settings_getter = settings_getter
         self._settings_setter = settings_setter
         self._wake_words = wake_words or WakeWords()
@@ -141,6 +141,8 @@ class ConverseRoute:
         self._named_locks: dict[tuple[str, str], asyncio.Lock] = {}  # per device: one device's setup never waits on another's
         self._named_connections: dict[str, _NamedConnection] = {}
         self.admin = Admin(self._devices, self.hub, base_url_resolver)
+        from .device_oauth import DeviceOAuth
+        self._oauth = oauth or DeviceOAuth()
 
     async def _arbitrator_for_settings(self, settings: Settings) -> Optional[Arbitrator]:
         """Lazily create the shared arbitrator when arbitration is enabled."""
@@ -174,6 +176,7 @@ class ConverseRoute:
         app.cleanup_ctx.append(diagnostic.maintenance)
         app.on_startup.append(self.admin.run_purge)
         app.on_cleanup.append(self.admin.close)
+        self._oauth.wire(app)
         app.on_cleanup.append(_flush_tracing)
         async def close_devices(app):
             await asyncio.to_thread(self._devices.close)
@@ -195,7 +198,9 @@ class ConverseRoute:
         """``GET /v1/audio/wake/<slug>/<file>``: a cached wake-word model file, for the voice API key."""
         scheme, _, key = request.headers.get("Authorization", "").partition(" ")
         async with ClientSession(timeout=HTTP_TIMEOUT) as http:
-            if scheme.lower() != "bearer" or not await verify_api_key(self._base_url(), key.strip(), http=http):
+            if scheme.lower() != "bearer" or not (
+                    await self._oauth.validate(key.strip()) or
+                    await verify_api_key(self._base_url(), key.strip(), http=http)):
                 raise web.HTTPUnauthorized()
         path = await asyncio.to_thread(self._wake_words.file, request.match_info["slug"],
                                        request.match_info["file"])
@@ -228,10 +233,17 @@ class ConverseRoute:
     async def _handle(self, request: web.Request, conn: ConnectionTrace) -> web.StreamResponse:
         base_url = self._base_url()
         async with ClientSession(timeout=HTTP_TIMEOUT) as http:
+            voice_token = False
+
+            async def _verify(candidate: str) -> bool:
+                nonlocal voice_token
+                voice_token = bool(await self._oauth.validate(candidate))
+                return voice_token or await verify_api_key(base_url, candidate, http=http)
+
             # (A) Subprotocol key: verified pre-prepare so a bad key rejects the upgrade.
             offered = offered_key_protocol(request.headers.get("Sec-WebSocket-Protocol", ""))
             if offered is not None:
-                if not await verify_api_key(base_url, offered, http=http):
+                if not await _verify(offered):
                     raise web.HTTPUnauthorized()
                 ws = web.WebSocketResponse(heartbeat=30.0, protocols=(VOICE_WS_PROTOCOL,))
                 await ws.prepare(request)
@@ -243,9 +255,6 @@ class ConverseRoute:
                 await ws.prepare(request)
                 _attach_trace(ws, conn)
                 api_key = None
-
-            async def _verify(candidate: str) -> bool:
-                return await verify_api_key(base_url, candidate, http=http)
 
             frame = await _await_start_frame(ws, verify=None if api_key else _verify)
             if frame is None:
@@ -264,8 +273,27 @@ class ConverseRoute:
                 await _fail(ws, "bad_start", 4400)
                 return ws
             conn.set(device_name=names[1])
-            return await self._named_handle(ws, frame, names, api_key, http, base_url,
-                                            settings, server_recv_unix_ms, client_address(request))
+            identity = None
+            if voice_token:
+                # Recheck and register atomically with revocation before opening a conversation.
+                identity = await self._oauth.attach(ws, api_key)
+                if identity is None:
+                    await _fail(ws, "unauthorized", 4401)
+                    return ws
+                ws._voice_credential_id = identity
+            try:
+                return await self._named_handle(ws, frame, names, api_key, http, base_url,
+                                                settings, server_recv_unix_ms, client_address(request))
+            finally:
+                if identity is not None:
+                    self._oauth.detach(ws, identity)
+                    try:
+                        if ws._voice_revoked:
+                            with contextlib.suppress(TimeoutError):
+                                async with asyncio.timeout(1):
+                                    await _fail(ws, "unauthorized", 4401)
+                    finally:
+                        ws._voice_closed.set()
 
     async def _named_handle(self, ws, frame, names, api_key, http, base_url, settings, recv_ms, address=None):
         connection = _NamedConnection()
@@ -375,7 +403,8 @@ class ConverseRoute:
         catalog = {}
         if models:
             try:
-                catalog = public_model_catalog(await _model_options(base_url, api_key, http))
+                catalog = public_model_catalog(await _model_options(
+                    base_url, api_key, http, local=bool(getattr(ws, "_voice_credential_id", None))))
             except Exception:
                 logger.warning("converse model catalog unavailable", exc_info=True)
             ready["model_catalog"] = catalog or {"providers": []}
@@ -431,13 +460,19 @@ class ConverseRoute:
                      default_route=default_route, ready_frame=ready)
 
 
-async def _model_options(base_url: str, api_key: str, http: ClientSession) -> dict[str, Any]:
+async def _model_options(base_url: str, api_key: str, http: ClientSession, *, local=False) -> dict[str, Any]:
     """The API server's authenticated model inventory, for the opt-in catalog in ``ready``."""
     params = {"include_unconfigured": "false", "refresh": "false"}
     async with asyncio.timeout(8):
-        async with http.get(f"{base_url}/api/model/options", params=params, allow_redirects=False,
-                            headers={"Authorization": f"Bearer {api_key}"}) as response:
-            result = await response.json() if response.status == 200 else None
+        if local:
+            def inventory():
+                from hermes_cli.inventory import build_model_options_payload, load_picker_context
+                return build_model_options_payload(load_picker_context(), include_unconfigured=False, refresh=False)
+            result = await asyncio.to_thread(inventory)
+        else:
+            async with http.get(f"{base_url}/api/model/options", params=params, allow_redirects=False,
+                                headers={"Authorization": f"Bearer {api_key}"}) as response:
+                result = await response.json() if response.status == 200 else None
     if not isinstance(result, dict) or not isinstance(result.get("providers"), list):
         raise ValueError("model_catalog_unavailable")
     return result
@@ -734,7 +769,7 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
         nonlocal explicit_stop
         try:
             async for msg in ws:
-                if named_connection.replaced.is_set():
+                if named_connection.replaced.is_set() or getattr(ws, "_voice_revoked", False):
                     break
                 if msg.type == web.WSMsgType.BINARY:
                     try:
@@ -1097,7 +1132,9 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
             with contextlib.suppress(Exception):
                 await client.stop()  # `stop` and a turn nobody can finish end the run
         with contextlib.suppress(Exception):
-            if named_connection.replaced.is_set():
+            if getattr(ws, "_voice_revoked", False):
+                pass  # The connection owner sends unauthorized/4401 after this cleanup.
+            elif named_connection.replaced.is_set():
                 _mark_closed(ws, "server", 4409)
                 # Send the close frame, but a peer that is not reading cannot hold up admission.
                 await asyncio.wait_for(ws.close(code=4409, message=b'attachment_replaced'), timeout=1.0)
@@ -1113,12 +1150,20 @@ async def _flush_tracing(app: web.Application) -> None:
 def make_platform_factory(ctx: Any, *, hub: Optional[ConversationHub] = None) -> Callable[[Any, Any], None]:
     """The ``register_platform_handler("api_server", ...)`` factory: ``factory(app, adapter)``."""
 
+    from .device_oauth import DeviceOAuth
+    if hasattr(ctx, "register_rpc"):
+        oauth = DeviceOAuth(settings=ctx.get_config)
+        ctx.register_rpc("devices.manage", oauth.management_rpc)
+    else:
+        oauth = DeviceOAuth(public_url=lambda: "")
+        logger.warning("converse: dashboard linking requires Hermes plugin RPC support")
+
     def factory(app: web.Application, adapter: Any) -> None:
         def _base_url() -> str:
             return loopback_base_url(adapter, str(ctx.get_config("api_base_url", "") or ""))
 
         route = ConverseRoute(settings_getter=ctx.get_config, base_url_resolver=_base_url, hub=hub,
-                              settings_setter=ctx.set_config)
+                              settings_setter=ctx.set_config, oauth=oauth)
         if route.wire(app):
             logger.info("converse: %s registered on the API server", ROUTE_PATH)
 

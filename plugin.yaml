@@ -18,6 +18,8 @@ tags: [voice, api_server, realtime, websocket, esp32]
 requires_hermes: ">=0.21.6"
 # ONNX Runtime supports default Silero VAD and optional Smart Turn endpointing.
 python_dependencies:
+  - "Authlib>=1.9.10,<2"
+  - "PyJWT>=2.10,<3"
   - "numpy>=2,<3"
   - "av>=14,<20"
   # ONNX Runtime has no current Intel macOS or Android wheels. Those hosts keep the
@@ -32,6 +34,14 @@ provides_tools: [speak_this, play_tone, standby, controls, no_barge_in, command,
                  client_diagnostics, set_wake_word, announce]
 provides_hooks: [on_stream_start, on_stream_delta, pre_tool_call, post_tool_call, post_api_request, transform_llm_output, on_session_end]
 config_schema:
+  web_redirect_uri:
+    type: str
+    default: ""
+    description: "Exact HTTPS callback URLs for arya-web, separated by spaces."
+  android_redirect_uri:
+    type: str
+    default: ""
+    description: "Exact verified HTTPS App Link registered for the public arya-android OAuth client."
   vad_model:
     type: str
     choices: [silero, energy]

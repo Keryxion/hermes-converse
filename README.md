@@ -34,17 +34,34 @@ on Debian/Ubuntu, `brew install opus` on macOS). PCM sessions do not load it.
 
 ## Talk to it
 
-Dial `ws://<host>:<port>/v1/audio/converse` and send one `start` frame first:
+For a new client, use the [OAuth device flow](specs/client.md#obtain-a-voice-credential-oauth-device-flow):
+request codes with public `client_id=arya`, show or speak the verification URL and code,
+then poll for a voice access token. The person signs in to the Hermes dashboard and approves on
+its **Voice devices** tab, which also lists and revokes issued credentials. Set
+an HTTPS `dashboard.public_url` so the server can tell clients where that tab is. Linking requires Hermes plugin RPC support and a profile `API_SERVER_KEY`, which the dashboard backend supplies automatically.
+For Arya Web or Capacitor Android, set the plugin's `web_redirect_uri` or `android_redirect_uri`
+to the application's exact HTTPS callback. For Web previews, append each exact callback to
+`web_redirect_uri`, separated by spaces. Android uses its verified App Link. Add each Web
+origin or Capacitor's `https://localhost` to the API server's `cors_origins` allowlist.
+The [browser authorization contract](specs/client.md#connect-to-hermes-from-arya-web-or-android)
+uses the same dashboard sign-in and individually revocable voice credentials.
+
+Tokens survive restarts, need no refresh, and expire after one year without use.
+The OAuth endpoints require HTTPS. A TLS proxy on loopback must preserve `Host` and overwrite
+`X-Forwarded-Proto: https`; forwarding headers from remote peers are not trusted.
+
+Dial `wss://<host>/v1/audio/converse` and send one `start` frame first.
+`<KEY>` is the issued voice token or the existing `API_SERVER_KEY`:
 
 ```json
-{"type": "start", "key": "<API_SERVER_KEY>", "input_rate": 16000, "output_rate": 24000,
+{"type": "start", "key": "<KEY>", "input_rate": 16000, "output_rate": 24000,
  "quiet_interval": 0, "assistant_name": "Arya", "device_name": "Den Echo"}
 ```
 
 A browser client can put the key in the WebSocket subprotocols instead (`hermes-voice-v1` plus
-`hermes-key.<API_SERVER_KEY>`); the server accepts only `hermes-voice-v1` and never echoes the key.
-Either way the key is verified against the API server itself, so your existing key is the only
-secret.
+`hermes-key.<KEY>`); the server accepts only `hermes-voice-v1` and never echoes the key.
+Profile keys are verified by the API server; voice tokens are validated against their
+signature and active credential record. Revocation disconnects that credential's sockets.
 
 `assistant_name` is what you call the assistant. `device_name` is the microphone/speaker label,
 unique within this server/profile. The server opens the Hermes conversation titled
@@ -123,7 +140,7 @@ Keep streaming through playback drain, then follow `next_action`. An open socket
 require sending idle ambient audio. See [the client spec](specs/client.md#handling-turn_donenext_action)
 for the full action contract.
 
-Named clients send names and the API key, without a conversation override or another credential.
+Named clients send names and their voice token or profile API key, without a conversation override.
 `ready.session_id` identifies this socket; `ready.recipient_id` identifies the
 device for routing. A replacement closes the old socket with `4409 attachment_replaced` and
 settles its run before accepting new work. Uncertain admission or unfinished cancellation returns
