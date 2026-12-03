@@ -43,8 +43,7 @@ file or the recording directory is deleted or replaced, the next recording event
 set, recreating the directory when needed. Deleted audio is not copied into the new set.
 
 To flag a false wake, tell the assistant it was not being called: its `report_false_wake` tool
-writes a `false_wake` event naming the capture. Retention below applies to these sets too, so
-copy samples you want to keep. Find them with `grep -l '"false_wake"' *.jsonl`.
+writes a `false_wake` event naming the capture. Find them with `grep -l '"false_wake"' *.jsonl`.
 
 Recording is off by default. Enable it with the consent of people whose audio and text may
 be captured. Server mute closes and permanently disarms recording for the process; a restart
