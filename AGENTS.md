@@ -70,5 +70,5 @@ These files have copies or dependents in other Keryxion repositories; a change h
 - `specs/admin.md`: arya-homeassistant implements it; a change to a frame there is a change to the Home Assistant integration.
 - `specs/tones.md`, `specs/animations.md` and `specs/client_tracing.md` are implemented by the Arya clients: a change here is client work too.
 - `.github/workflows/alpha.yml` and `.crow/alpha.yaml` are the same deploy pipeline as Keryxion/cadence's: a deploy fix here is needed there.
-- `.github/workflows/code-owner-approval.yml`, `code-owner-review.yml` and `.github/CODEOWNERS` are the setup in DTTerastar/code-owner-approval's README: the gate changes there and this copy follows it. Only public repos run it, because GitHub cannot enforce a required check on a private one.
+- `.github/CODEOWNERS` supplies ownership rules to [TerastarLabs OwnerGate](https://github.com/TerastarLabs/ownergate). The required `Code owner approval` status comes from that GitHub App; no approval or review relay workflow is needed.
 - `.github/workflows/auto-assign.yml` is copied in arya-echo, arya-esp32, arya-ios, arya-macos, hermes-converse, keryxion.dev and Keryxion/.github: every repo assigns pull requests the same way, so a fix here goes to all of them.
