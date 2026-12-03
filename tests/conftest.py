@@ -16,9 +16,11 @@ ROOT = Path(__file__).resolve().parents[1]
 os.environ["HERMES_HOME"] = tempfile.mkdtemp(prefix="hermes-converse-tests-")
 
 # The Hermes checkout: HERMES_AGENT_ROOT when Hermes is not already importable.
+# It goes first even when already listed: ``python -m pytest`` puts this repository ahead of it, and
+# our ``speech.py`` would then stand in for Hermes's ``speech`` package.
 _agent_root = os.environ.get("HERMES_AGENT_ROOT")
-if _agent_root and _agent_root not in sys.path:
-    sys.path.insert(0, _agent_root)
+if _agent_root:
+    sys.path[:] = [_agent_root, *(p for p in sys.path if p != _agent_root)]
 
 
 def _load_plugin_package() -> None:
