@@ -371,6 +371,32 @@ async def test_command_frame_runs_the_command_and_new_closes_the_socket(monkeypa
         assert ws.close_code == 4410
     assert [turn["text"] for turn in fake.turns] == ["/compress keep it short", "/reset"]  # the fake gateway has no commands of its own
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["new", "reset"])
+async def test_reconnect_close_survives_pending_client_input(monkeypatch, name):
+    from aiohttp._websocket.writer import WebSocketWriter
+    original = WebSocketWriter.close
+
+    async def delayed_close(self, code=1000, message=b""):
+        if code == 4410:
+            await asyncio.sleep(0.05)
+        return await original(self, code, message)
+
+    monkeypatch.setattr(WebSocketWriter, "close", delayed_close)
+    fake = FakeHermes(API_KEY)
+    async with Harness(fake, {}) as client:
+        ws = await client.ws_connect("/v1/audio/converse",
+                                     protocols=(VOICE_PROTOCOL, _key_protocol()))
+        await ws.send_str(_start_msg())
+        assert (await ws.receive_json())["type"] == "ready"
+        await ws.send_json({"type": "command", "name": name})
+        assert "reply" in await ws.receive_json()
+        # A real device can still send controls/audio while the close writer yields.
+        await ws.send_json({"type": "controls", "muted": False})
+        await asyncio.wait_for(ws.receive(), 2)
+        assert ws.close_code == 4410
+
+
 
 @pytest.mark.asyncio
 async def test_refused_new_command_does_not_close_the_socket():
