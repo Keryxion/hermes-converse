@@ -576,12 +576,6 @@ Interrupted/failed replies have no closing frame; silent turns have no assistant
 frame. Ordinary and server-started conversation replies follow this rule.
 `say`, announcements, and spoken approval questions have no transcripts or replay.
 
-Assistant text is the reply as written — links, markdown, and all — because it is
-shown, not spoken. The server cleans links and markdown only for the synthesizer,
-so a reply carrying a URL puts that URL in the transcript. One frame per sentence,
-sent ahead of the audio that speaks it; a sentence with nothing sayable (a bare
-link) still gets its frame.
-
 User transcripts always carry an opaque conversation-unique `message_id` and
 arrive after first thinking but before interruption/error/completion, once stored:
 
