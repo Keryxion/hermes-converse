@@ -34,7 +34,7 @@ on Debian/Ubuntu, `brew install opus` on macOS). PCM sessions do not load it.
 
 ## Talk to it
 
-For a new client, use the [OAuth device flow](specs/client.md#obtain-a-voice-credential-oauth-device-flow):
+For a new client, use the [OAuth device flow](specs/client.md#sign-in-with-oauth):
 request codes with public `client_id=arya`, show or speak the verification URL and code,
 then poll for a voice access token. The person signs in to the Hermes dashboard and approves on
 its **Voice devices** tab, which also lists and revokes issued credentials. Set
@@ -43,7 +43,7 @@ For Arya Web or Capacitor Android, set the plugin's `web_redirect_uri` or `andro
 to the application's exact HTTPS callback. For Web previews, append each exact callback to
 `web_redirect_uri`, separated by spaces. Android uses its verified App Link. Add each Web
 origin or Capacitor's `https://localhost` to the API server's `cors_origins` allowlist.
-The [browser authorization contract](specs/client.md#connect-to-hermes-from-arya-web-or-android)
+The [browser authorization contract](specs/client.md#sign-in-with-oauth)
 uses the same dashboard sign-in and individually revocable voice credentials.
 
 Tokens survive restarts, need no refresh, and expire after one year without use.
