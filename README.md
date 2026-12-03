@@ -34,7 +34,7 @@ on Debian/Ubuntu, `brew install opus` on macOS). PCM sessions do not load it.
 
 ## Talk to it
 
-For a new client, use the [OAuth device flow](specs/client.md#obtain-a-voice-credential-oauth-device-flow):
+For a new client, use the [OAuth device flow](specs/client.md#sign-in-with-oauth):
 request codes with public `client_id=arya`, show or speak the verification URL and code,
 then poll for a voice access token. The person signs in to the Hermes dashboard and approves on
 its **Voice devices** tab, which also lists and revokes issued credentials. Set
