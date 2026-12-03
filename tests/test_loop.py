@@ -1387,6 +1387,47 @@ def test_voice_transcripts_are_opt_in(monkeypatch, enabled):
     assert texts(ConversationOutput("Help text.", "say-1", transient=True)) == []
 
 
+def test_the_transcript_carries_a_link_the_synthesizer_is_never_handed(monkeypatch):
+    """A URL is noise to say aloud, so the cleaner drops it — but the transcript is the reply as
+    written, so the client must get the link."""
+    from hermes_converse import speech
+
+    monkeypatch.setattr(speech, "strip_markdown", lambda text: "That is in the pull request.")
+    class Chunker:
+        buf = ""
+        def feed(self, text):
+            return [text]
+        def flush(self):
+            return []
+    monkeypatch.setattr(speech, "sentence_chunker", Chunker)
+    monkeypatch.setattr("hermes_converse.loop.split_text_for_tts_stream", lambda text, cap: [text])
+    reply = "It is https://github.com/Keryxion/arya-macos/pull/181 for that."
+    sent = _run_driver(_FakeConverseSession(["Which PR?"]), [], [reply], transcripts=True,
+                       message_ids=_Ids(), synth=_EchoSynth())
+    assert [f["text"] for f in sent if isinstance(f, dict) and f.get("type") == "transcript"
+            and f.get("role") == "assistant"] == [reply, ""]
+    spoken = b"".join(item[1] for item in sent if isinstance(item, tuple) and item[0] == "bytes")
+    assert spoken == b"That is in the pull request."
+
+
+def test_a_reply_that_is_only_a_link_is_shown_though_nothing_is_spoken(monkeypatch):
+    from hermes_converse import speech
+
+    monkeypatch.setattr(speech, "strip_markdown", lambda text: "")
+    class Chunker:
+        buf = ""
+        def feed(self, text):
+            return [text]
+        def flush(self):
+            return []
+    monkeypatch.setattr(speech, "sentence_chunker", Chunker)
+    reply = "https://sakura.z13.org/voice-debugger/"
+    sent = _run_driver(_FakeConverseSession(["Where?"]), [], [reply], transcripts=True,
+                       message_ids=_Ids(), synth=_EchoSynth())
+    assert reply in [f["text"] for f in sent if isinstance(f, dict)
+                     and f.get("type") == "transcript" and f.get("role") == "assistant"]
+
+
 def test_user_transcript_is_never_sent_without_a_stored_message():
     sent = _run_driver(_FakeConverseSession(["Hello"]), [], ["Hi."], transcripts=True,
                        message_ids=_Ids(stored=False))

@@ -1561,7 +1561,9 @@ async def drive_converse_turns(
         turn = d.turn
         if turn is None:
             return
-        text = "" if turn.transient else speech.strip_markdown("".join(turn.reply_parts)).strip()
+        text = "" if turn.transient else "".join(turn.reply_parts).strip()
+        if text.upper() == "[SILENT]":
+            text = ""
         # Text so far is in the snapshot: none of it is spoken after this (contract, section 4).
         turn.shown = [text] if text else []
         turn.replayed_deltas, turn.speech_epoch, turn.skipping = len(turn.reply_parts), turn.speech_epoch + 1, True
@@ -1851,7 +1853,7 @@ async def _run_turn(d: _Driver, turn: _Turn, tt: Any) -> str:
     if d.message_ids is not None and turn.shown and completed:
         # A server-started reply is a message too: find it by what it said.
         turn.assistant_id = await (d.message_ids.assistant_id(turn.turn_id) if turn.agent_started
-                                   else d.message_ids.output_id(" ".join(turn.spoken_parts)))
+                                   else d.message_ids.output_id(" ".join(turn.shown)))
     if d.transcripts and turn.shown and turn.assistant_id is not None:
         # The reply went out a piece at a time before its audio; this completes it.
         await d.send_json({"type": "transcript", "message_id": turn.assistant_id, "role": "assistant",
@@ -2019,22 +2021,30 @@ async def _produce_speech(d: _Driver, turn: _Turn) -> None:
             if isinstance(sentence, Tone):
                 tone += tone_pcm(sentence.name, d.synth.sample_rate)
                 continue
-            cleaned = speech.strip_markdown(sentence)
-            if not cleaned or cleaned.strip().upper() == "[SILENT]":  # Hermes's say-nothing reply
+            text = str(sentence).strip()
+            if not text or text.upper() == "[SILENT]":  # Hermes's say-nothing reply
                 continue
-            shown = not (turn.transient or isinstance(sentence, Aside))
+            # The transcript carries the reply as written, links and all; only what goes to the
+            # synthesizer is cleaned, because a URL read aloud is noise.
+            frame = None
+            if not (turn.transient or isinstance(sentence, Aside)):
+                frame = {"type": "transcript", "role": "assistant", "turn_id": turn.turn_id,
+                         "text": text if not turn.shown else " " + text}
+                turn.shown.append(frame["text"])
             turn.ns.setdefault("first_sentence", time.time_ns())
+            cleaned = speech.strip_markdown(sentence)
+            if not cleaned:  # nothing sayable (a bare link, say) though the text still goes out
+                if frame is not None:
+                    turn.pcm_q.put_nowait(_Piece(epoch, frame))
+                continue
             for piece in split_text_for_tts_stream(cleaned, d.cap):
                 if turn.tts_stop.is_set():
                     return
                 if d.gone() or epoch != turn.speech_epoch:
                     break
-                frame = None
-                if shown:
-                    text = piece if not turn.shown else " " + piece
-                    turn.shown.append(text)
-                    frame = {"type": "transcript", "role": "assistant", "turn_id": turn.turn_id, "text": text}
+                # A sentence's text goes out once, with its first piece, not once per piece.
                 turn.pcm_q.put_nowait(_Piece(epoch, frame))
+                frame = None
                 turn.spoken_parts.append(piece)
                 chunks = await asyncio.to_thread(lambda text=piece: iter(d.synth.synth(text)))
                 while (chunk := await asyncio.to_thread(next, chunks, None)) is not None:
