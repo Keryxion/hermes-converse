@@ -151,11 +151,16 @@ class _Files:
     def open(self):
         try:
             with _locked_directory(create=True) as directory:
-                if _prune(directory, reserve=True) >= MAX_RECORDINGS or not _enabled():
-                    return False
                 space = os.fstatvfs(directory)
-                if space.f_bavail * space.f_frsize < MIN_FREE_BYTES:
+                # Low on disk: still expire old sets, but do not evict one for a set that will not be written.
+                low = space.f_bavail * space.f_frsize < MIN_FREE_BYTES
+                retained = _prune(directory, reserve=not low)
+                if not _enabled():
+                    return False
+                if low:
                     log.warning('diagnostic recording skipped: under %d bytes free', MIN_FREE_BYTES)
+                    return False
+                if retained >= MAX_RECORDINGS:
                     return False
                 stem = 'input-' + uuid.uuid4().hex
                 try:

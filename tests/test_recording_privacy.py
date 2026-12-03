@@ -125,6 +125,22 @@ def test_low_disk_space_skips_new_recordings(tmp_path, monkeypatch):
     assert list(recording.ROOT.iterdir()) == []
 
 
+def test_low_disk_space_at_the_cap_keeps_existing_recordings(tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    monkeypatch.setattr(recording, 'MAX_RECORDINGS', 2)
+    monkeypatch.setattr(recording, 'MIN_FREE_BYTES', 1 << 62)
+    recording.ROOT.mkdir(mode=0o700, parents=True)
+    kept = {recording.ROOT / f'input-{index}.jsonl' for index in range(2)}
+    for path in kept:
+        path.write_text('{}\n')
+    files = recording._Files(session())
+    try:
+        assert not files.open()
+    finally:
+        files.close()
+    assert set(recording.ROOT.iterdir()) == kept
+
+
 def test_storage_is_bounded_across_processes(tmp_path, monkeypatch):
     configure(monkeypatch, tmp_path)
     monkeypatch.setattr(recording, 'MAX_RECORDINGS', 1)

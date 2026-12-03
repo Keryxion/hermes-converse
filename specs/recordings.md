@@ -18,7 +18,7 @@ A direction with no audio has no WAV. A failed wake can have only JSONL.
 
 The server keeps up to 1,000 sets as wake-word training material: a new set replaces the
 oldest inactive one, and inactive sets older than 7 days are removed. No set starts with
-under 1 GiB of disk free.
+under 1 GiB of disk free, and then none is evicted.
 
 A wake claim, accepted capture, or turn starts a recording, including up to 1.2 seconds
 of buffered microphone audio and events. It ends after standby and playback completion,
