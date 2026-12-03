@@ -35,8 +35,9 @@ Exchange either grant's code at `POST /v1/audio/oauth/token`:
 {"access_token":"<voice-JWT>","token_type":"Bearer"}
 ```
 
-- Show or speak the device grant's `verification_uri` exactly as returned, with `user_code`.
-  Codes last 15 minutes. HTTP 503 means the server has no dashboard address.
+- For the device grant, show or speak `user_code`, the short code the person enters, and show
+  `verification_uri` as returned. Never reveal `device_code`. Codes last 15 minutes; HTTP 503
+  means the server has no dashboard address.
 - Web and Android callbacks must be registered on the gateway
   ([server settings](server.md#oauth-voice-credentials)). Hosted Web uses
   `https://arya.keryxion.dev/`; Android uses a verified App Link and the system browser.
