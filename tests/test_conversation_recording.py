@@ -155,7 +155,7 @@ async def test_wake_timeout_and_max_age_are_per_recording(tmp_path, monkeypatch)
         while not list(recording.ROOT.glob('*.jsonl')) or 'wake_timeout' not in next(recording.ROOT.glob('*.jsonl')).read_text():
             await asyncio.sleep(.01)
     assert r._queue is not None  # the socket remains able to record a new conversation
-    monkeypatch.setattr(recording, 'MAX_AGE_SECONDS', .02)
+    monkeypatch.setattr(recording, 'MAX_DURATION_SECONDS', .02)
     r.diagnostic({'type': 'turn_started', 'turn_id': 't2', 'source': 'server'})
     async with asyncio.timeout(3):
         while len(list(recording.ROOT.glob('*.jsonl'))) < 2 or not any('max_age' in p.read_text() for p in recording.ROOT.glob('*.jsonl')):

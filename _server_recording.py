@@ -17,8 +17,10 @@ import wave
 
 log = logging.getLogger(__name__)
 ROOT = Path.home() / '.hermes/logs/converse-recordings'
-MAX_RECORDINGS = 20
-MAX_AGE_SECONDS = 24 * 60 * 60
+MAX_RECORDINGS = 1000
+MAX_AGE_SECONDS = 7 * 24 * 60 * 60
+MAX_DURATION_SECONDS = 24 * 60 * 60
+MIN_FREE_BYTES = 1024 ** 3
 MAX_PCM_BYTES = 48000 * 2 * 60
 QUEUE_SIZE = 2048
 PRE_ROLL_SECONDS = 1.2
@@ -149,7 +151,16 @@ class _Files:
     def open(self):
         try:
             with _locked_directory(create=True) as directory:
-                if _prune(directory, reserve=True) >= MAX_RECORDINGS or not _enabled():
+                space = os.fstatvfs(directory)
+                # Low on disk: still expire old sets, but do not evict one for a set that will not be written.
+                low = space.f_bavail * space.f_frsize < MIN_FREE_BYTES
+                retained = _prune(directory, reserve=not low)
+                if not _enabled():
+                    return False
+                if low:
+                    log.warning('diagnostic recording skipped: under %d bytes free', MIN_FREE_BYTES)
+                    return False
+                if retained >= MAX_RECORDINGS:
                     return False
                 stem = 'input-' + uuid.uuid4().hex
                 try:
@@ -402,7 +413,7 @@ class _ConversationFiles(_Files):
             except FileNotFoundError:
                 self.close()  # a deletion raced opening; _Files.write retries below
             self.active = True
-            self.deadline = time.monotonic() + MAX_AGE_SECONDS
+            self.deadline = time.monotonic() + MAX_DURATION_SECONDS
             for _, buffered in self.pre_roll:
                 if not super().write(buffered):
                     return False
