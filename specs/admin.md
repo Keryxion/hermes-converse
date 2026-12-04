@@ -10,7 +10,7 @@ GET /v1/audio/admin
 It is for software that looks after the devices, such as the Arya Devices
 integration for Home Assistant, and not for a voice device; those use
 [the client spec](client.md). An admin connection sees every device, is told
-when one changes, and can announce on devices and change their settings.
+when one changes, and can announce on devices and change their settings, model and reasoning level.
 
 ## 1. Connect
 
@@ -32,8 +32,8 @@ not been attached for 30 days.
 
 ```json
 {"type": "devices", "devices": [
-  {"device_name": "Kitchen", "attached": true, "muted": false, "volume": 0.4, "address": "192.168.1.52"},
-  {"device_name": "Den Echo", "attached": false, "muted": null, "volume": null, "address": "192.168.1.60"}]}
+  {"device_name": "Kitchen", "attached": true, "muted": false, "volume": 0.4, "address": "192.168.1.52", "current_model": null},
+  {"device_name": "Den Echo", "attached": false, "muted": null, "volume": null, "address": "192.168.1.60", "current_model": null}]}
 ```
 
 | field | what it is |
@@ -43,12 +43,13 @@ not been attached for 30 days.
 | `muted` | Whether its microphone is muted. `null` while it is not attached, or when it has not said. |
 | `volume` | Its playback volume, a number from 0 to 1. `null` while it is not attached, or for a device with no volume to set. |
 | `address` | The IP address it last connected from, kept while it is away so the device can be found on the network. `null` when none is known. |
+| `current_model` | Its model and reasoning level, as in [client spec §11](client.md#11-changing-the-chat-model-on-an-attached-voice-connection). `null` while it is not attached. |
 
 Whenever anything about a device changes, or a new device connects for the first
 time, the server sends that device whole:
 
 ```json
-{"type": "device", "device_name": "Kitchen", "attached": true, "muted": true, "volume": 0.4, "address": "192.168.1.52"}
+{"type": "device", "device_name": "Kitchen", "attached": true, "muted": true, "volume": 0.4, "address": "192.168.1.52", "current_model": {"model": "beta", "provider": "openrouter", "reasoning_level": "high", "reasoning_override": "high", "reasoning_support": "supported", "reasoning_levels": ["low", "high"], "pending": false}}
 ```
 
 When the server forgets a device, it says so:
@@ -77,6 +78,8 @@ A request that fails is answered with an `error`:
 | `bad_request` | A field is missing or has the wrong type or range, or the `type` is not a request. |
 | `unknown_device` | No device has that name. |
 | `not_attached` | The device is not attached. Nothing is kept for later. |
+| `change_pending` | Another model or reasoning change is still waiting. |
+| `failed` | The server could not run the model command or list the models. |
 
 A frame that is not a JSON object, or has no string `request_id`, is ignored.
 
@@ -115,10 +118,35 @@ The result holds the device as it then is:
 
 ```json
 {"type": "result", "request_id": "8",
- "device": {"device_name": "Kitchen", "attached": true, "muted": true, "volume": 0.4, "address": "192.168.1.52"}}
+ "device": {"device_name": "Kitchen", "attached": true, "muted": true, "volume": 0.4, "address": "192.168.1.52", "current_model": null}}
 ```
 
 The device decides. One that cannot apply a change, such as unmuting past a
 hardware switch, is shown unchanged, and so is one that did not answer within
 2 s. A change the device does make also arrives as a `device` frame, on this and
 every other admin connection.
+
+### Model and reasoning
+
+`set` also changes the model and reasoning level of an attached device's conversation:
+
+```json
+{"type": "set", "request_id": "9", "device_name": "Kitchen", "model": "beta", "provider": "openrouter", "reasoning": "high"}
+```
+
+Send `model`, `reasoning`, or both; `provider` goes only with `model`. `"model": "reset"`, sent
+without the other two, returns to the default, and `"reasoning": "reset"` does the same for the level.
+
+The change waits for the turn that is running. The result adds `reply`, the command's own text,
+which is where a refusal appears, so read `current_model` to see what applied. A change still
+waiting after 5 s is answered with `"pending": true`; a `device` frame follows when it ends, changed
+or not. A `failed` result still carries `device`, as mute or volume sent with it may have applied.
+
+### Models
+
+`{"type": "models", "request_id": "10"}` lists what `model` and `provider` can be:
+
+```json
+{"type": "result", "request_id": "10", "model": "agent", "provider": "litellm",
+ "providers": [{"slug": "litellm", "name": "LiteLLM", "models": ["agent", "beta"]}]}
+```

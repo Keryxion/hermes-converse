@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from unittest.mock import ANY
 
 import pytest
 from aiohttp import WSServerHandshakeError, web
@@ -35,7 +36,7 @@ async def _json(ws):
 
 
 def _entry(name, attached=True, muted=None, volume=None, address="127.0.0.1"):
-    return {"device_name": name, "attached": attached, "muted": muted, "volume": volume, "address": address}
+    return {"device_name": name, "attached": attached, "muted": muted, "volume": volume, "address": address, "current_model": ANY}
 
 
 @pytest.mark.asyncio
@@ -248,4 +249,51 @@ async def test_a_device_unattached_for_30_days_is_removed_with_its_conversations
         assert (await _json(ws))["error"] == "not_attached"
         _, devices = await _admin(client)
         assert [d["device_name"] for d in devices] == ["Ancient", "Attic", "Kitchen"]
+        await _end(kitchen)
+
+
+@pytest.mark.asyncio
+async def test_set_changes_the_model_and_reasoning_and_every_admin_sees_it(monkeypatch):
+    _patch_speech(monkeypatch, _FakeStreamer([b"\x01\x02"]))
+    fake = FakeHermes(API_KEY)
+
+    async def inventory(request):
+        return web.json_response({"providers": [{"slug": "litellm", "models": ["agent", "beta"]}]})
+
+    fake.model_options = inventory
+    async with Harness(fake) as client:
+        kitchen = await _device(client, "Kitchen")
+        admin, devices = await _admin(client)
+        assert devices[0]["current_model"] is not None
+
+        await admin.send_json({"type": "models", "request_id": "1"})
+        assert (await _json(admin))["providers"][0]["models"] == ["agent", "beta"]
+
+        for bad in ({"model": "a b"}, {"model": "--global"}, {"provider": "litellm"},
+                    {"reasoning": "high --global"}, {"model": "reset", "reasoning": "low"}):
+            await admin.send_json({"type": "set", "request_id": "2", "device_name": "Kitchen", **bad})
+            assert (await _json(admin))["error"] == "bad_request", bad
+
+        await admin.send_json({"type": "set", "request_id": "3", "device_name": "Kitchen",
+                               "model": "beta", "provider": "litellm"})
+        changed, result = await _json(admin), await _json(admin)
+        assert changed["type"] == "device" and changed["current_model"]["model"] == "beta"
+        assert result["device"]["current_model"]["model"] == "beta" and "reply" in result
+        await _end(kitchen)
+
+
+@pytest.mark.asyncio
+async def test_a_pending_change_that_changes_nothing_still_sends_the_device(monkeypatch):
+    _patch_speech(monkeypatch, _FakeStreamer([b"\x01\x02"]))
+    monkeypatch.setattr(admin_module, "MODEL_TIMEOUT", 0)
+    async with Harness(FakeHermes(API_KEY)) as client:
+        kitchen = await _device(client, "Kitchen")
+        admin, _ = await _admin(client)
+        for request_id in ("1", "2"):  # the second asks for what the device already has
+            await admin.send_json({"type": "set", "request_id": request_id, "device_name": "Kitchen",
+                                   "model": "beta", "provider": "litellm"})
+            frames = [await _json(admin)]
+            while not (any(f["type"] == "result" for f in frames) and frames[-1]["type"] == "device"):
+                frames.append(await _json(admin))
+            assert next(f for f in frames if f["type"] == "result")["pending"] is True
         await _end(kitchen)

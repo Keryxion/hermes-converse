@@ -140,7 +140,7 @@ class ConverseRoute:
         self._devices = device_store or DeviceStore()
         self._named_locks: dict[tuple[str, str], asyncio.Lock] = {}  # per device: one device's setup never waits on another's
         self._named_connections: dict[str, _NamedConnection] = {}
-        self.admin = Admin(self._devices, self.hub, base_url_resolver)
+        self.admin = Admin(self._devices, self.hub, base_url_resolver, _model_options)
         from .device_oauth import DeviceOAuth
         self._oauth = oauth or DeviceOAuth()
 
@@ -447,12 +447,13 @@ class ConverseRoute:
         # carry the session id, so this is what attributes them to a device.
         logger.info("converse session: session=%s device_id=%s name=%r arbitrated=%s",
                     getattr(session, "session_id", None), device_id, name, arbitrator is not None)
-        self.admin.attach(device_name, attachment, ws, address)
+        self.admin.attach(device_name, attachment, ws, address, ready["current_model"])
         socket_loop = asyncio.get_running_loop()
         attachment.controls = lambda wanted: asyncio.run_coroutine_threadsafe(
             self.admin.controls(device_name, attachment, wanted), socket_loop)
         await _serve(ws, session=session, synth=synth, cap=cap, client=client, settings=settings,
                      report=lambda frame: self.admin.reported(device_name, attachment, frame),
+                     report_model=lambda model: self.admin.model_reported(device_name, attachment, model),
                      name=name, guidance=guidance, quiet_interval=quiet_interval, arbitrator=arbitrator,
                      device_id=device_id, hub=self.hub, attachment=attachment,
                      named_device=device, named_connection=connection, transcripts=transcripts,
@@ -669,7 +670,8 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
                  transcripts: bool = False, relay: Optional[Relay] = None,
                  adopted: Optional[Detached] = None, audio=None,
                  wake_word: Optional[WakeWordLink] = None, default_route=(None, None),
-                 report: Callable[[dict], None] = lambda frame: None, ready_frame=None) -> None:
+                 report: Callable[[dict], None] = lambda frame: None, ready_frame=None,
+                 report_model: Callable[[dict], None] = lambda model: None) -> None:
     """Run socket input and its single driver; preserve an unfinished turn on disconnect."""
     loop = asyncio.get_running_loop()
     async def _send_json(frame):
@@ -714,11 +716,12 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
                 await asyncio.shield(done)
             await client.wait_for_voice_turn()
             if not ws.closed and not named_connection.replaced.is_set():
-                await _command(frame, approved=approved)
+                return await _command(frame, approved=approved)
         except Exception:
             logger.warning("converse: model command failed", exc_info=True)
             if not ws.closed:
                 await _send_json({"type": "command", "name": frame["name"], "args": frame["args"], "error": "failed"})
+            return {"error": "failed"}
         finally:
             dispatched = False
             pending_state = None
@@ -731,6 +734,13 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
         wake_tasks.add(model_change)
         model_change.add_done_callback(wake_tasks.discard)
         return True
+
+    def change_model(frame):
+        """An admin connection's change: the task answering it, or None while another is pending."""
+        return model_change if queue_model_change(frame) else None
+
+    if attachment is not None:
+        attachment.change_model = change_model
 
     control = adopted.control if adopted is not None else {}
     wake_tasks: set[asyncio.Task] = set()
@@ -904,7 +914,7 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
             try:
                 if asyncio.current_task() is model_change:
                     if ws.closed or named_connection.replaced.is_set():
-                        return
+                        return None
                     dispatched = True
                 result = await client.run_command(text, stop=command == "new", approved=approved)
             except Exception:
@@ -919,6 +929,8 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
                 await client.apply_voice_default(settings.model, settings.provider)
             reply["current_model"] = (await asyncio.to_thread(client.current_model, default_route)
                                       if asyncio.current_task() is model_change else await snapshot())
+            if not reply["current_model"].get("pending"):
+                report_model(reply["current_model"])
         if not ws.closed:
             await _send_json(reply)
             if ("reply" in reply and command == "new"
@@ -926,6 +938,7 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
                 # The client reconnects and finds the fresh conversation with a normal start.
                 _mark_closed(ws, "server", 4410)
                 await ws.close(code=4410, message=b"conversation_changed")
+        return reply
 
     async def _command_tool(name: str, args: list[str], timeout: float) -> str:
         gateway = getattr(hub, "gateway", None)
