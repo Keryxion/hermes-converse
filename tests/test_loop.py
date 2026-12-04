@@ -1821,6 +1821,18 @@ def test_the_session_remembers_whether_it_left_the_device_listening():
     assert not session.exchange_listening()
 
 
+def test_the_device_state_report_says_whether_it_is_listening():
+    session = ConverseSession(np)
+    session.record_next_action("listen")
+    for state in ("thinking", "speaking", None, ["standby"]):  # says nothing about the microphone
+        session.device_state(state)
+        assert session.exchange_listening()
+    session.device_state("standby")
+    assert not session.exchange_listening()
+    session.device_state("listening")
+    assert session.exchange_listening()
+
+
 def test_a_silent_server_started_turn_still_sends_its_standby():
     """A server-started turn kept silent by `speak_this("")` still ends: its `turn_done` carries
     the standby it asked for, and nothing is spoken."""

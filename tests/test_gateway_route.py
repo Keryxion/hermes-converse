@@ -137,6 +137,24 @@ async def test_scheduled_reply_is_spoken_on_the_attached_device(tmp_path, monkey
         assert not gone.success
 
 
+async def test_a_device_that_returned_to_standby_is_not_treated_as_listening(tmp_path, monkeypatch):
+    fake = _patch(monkeypatch)
+    harness = Harness(fake, device_store=DeviceStore(tmp_path / "devices.db"))
+    async with harness as client:
+        ws, _ = await _connect(client)
+        chat_id = next(iter(fake.store.ids)).rsplit(":", 1)[-1]
+        await _say(ws)  # an ordinary turn: the device reports `listening` after it
+        # The quiet threshold: the device goes to standby by itself, outside any turn.
+        await ws.send_json({"type": "state", "state": "standby"})
+        await ws.send_json({"type": "commands"})  # answered once the reports before it were read
+        while (await ws.receive_json(timeout=3))["type"] != "commands":
+            pass
+        assert (await harness.adapter.send(chat_id, "Your timer is done.", metadata=NOTIFY)).success
+        frames, _ = await _collect_turn(ws)
+        assert frames[-1]["next_action"] == "standby"
+        await ws.close()
+
+
 async def test_closing_the_socket_keeps_the_turn_in_the_gateway(tmp_path, monkeypatch):
     fake = _patch(monkeypatch)
     fake.hang = True

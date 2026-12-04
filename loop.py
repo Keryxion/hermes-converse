@@ -648,6 +648,13 @@ class ConverseSession:
         self._exchange_listening = False
 
     @_session_state
+    def device_state(self, state: Any) -> None:
+        """The device's own `state` report: it may have gone to standby by itself (the quiet
+        threshold, Stop) or opened its microphone (Talk). Other states do not say which."""
+        if state in ("listening", "standby", "idle"):
+            self._exchange_listening = state == "listening"
+
+    @_session_state
     def output_next_action(self, requested: Optional[str]) -> str:
         """An unsolicited reply must not end an exchange already listening for follow-ups."""
         return requested or ("listen" if self._exchange_listening else "standby")
