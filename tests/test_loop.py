@@ -1830,3 +1830,12 @@ def test_a_silent_server_started_turn_still_sends_its_standby():
     sent = _run_driver(session, [], [])
     assert _spoken_bytes(sent) == b"" and "speaking" not in _types(sent)
     assert _turn_done_frame(sent)["next_action"] == "standby"
+
+
+def test_the_transcript_keeps_the_replys_line_breaks():
+    """Pieces appended unchanged rebuild the reply: lists and paragraphs are not flattened."""
+    reply = "Here is what I found today:\n\n- the first item on the list.\n- the second one"
+    sent = _run_driver(_FakeConverseSession(["go"]), [], [reply], transcripts=True)
+    pieces = [f["text"] for f in sent if isinstance(f, dict) and f.get("type") == "transcript"
+              and f.get("role") == "assistant"]
+    assert len(pieces) > 1 and "".join(pieces) == reply

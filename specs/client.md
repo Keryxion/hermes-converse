@@ -561,7 +561,7 @@ Countdown tones restore the prior state after drain (section 10).
 
 `start.transcripts: true` opts in; `ready.transcripts` confirms it. Lifecycle and
 audio work with transcripts off. A user frame is whole; assistant pieces precede
-their speech and append by turn ID:
+their speech and append unchanged by turn ID, carrying their own spaces and line breaks:
 
 ```jsonl
 {"type":"transcript","role":"user","turn_id":"turn-42","message_id":"m-123","text":"What's tomorrow?"}
