@@ -455,10 +455,25 @@ with the same ID. Screenless clients need no box but follow the same limits.
 ```
 
 `next_action` is optional: `listen`, `standby`, or `mute`; unknown values act
-as absent. The microphone has three states, separate from voice/playback: standby
-(local wake detection, the initial state), listening (an activation is open), and
-muted (no capture or wake detection). A wake (section 8) or manual Talk opens an
-activation; the quiet threshold (section 5) ends one.
+as absent. The microphone has three states, separate from voice/playback:
+
+```mermaid
+stateDiagram-v2
+    state "Standby (local wake detection)" as standby
+    state "Listening (activation open)" as listening
+    state "Muted (no capture or wake detection)" as muted
+    state "Buffering wake claim" as buffering
+    [*] --> standby
+    standby --> buffering: local wake / send claim
+    buffering --> listening: matching grant before 1000 ms or timeout / flush once
+    buffering --> standby: timely denial or abandon / discard buffer
+    standby --> listening: manual Talk or next_action listen
+    listening --> standby: quiet threshold, Stop listening, next_action standby
+    listening --> muted: local mute, controls muted true, next_action mute
+    standby --> muted: mute
+    buffering --> muted: mute / abandon claim
+    muted --> standby: local unmute or controls muted false
+```
 
 Muted Talk does nothing; unmuting always enters standby. Standby has no upstream
 audio except optional temporary barge-in transport during outbound replies

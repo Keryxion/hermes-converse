@@ -67,7 +67,7 @@ retain color meanings.
 ## Transitions
 
 Use the client's [voice/playback diagram](client.md#the-turns-state) and
-[microphone states](client.md#handling-turn_donenext_action). Connection/setup
+[microphone diagram](client.md#handling-turn_donenext_action). Connection/setup
 presentation follows its own lifecycle:
 
 ```mermaid
