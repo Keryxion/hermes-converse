@@ -65,33 +65,13 @@ Exchange either grant's code at `POST /v1/audio/oauth/token`:
 | `input_rate` | Microphone Hz; PCM16 integer 8000–48000, default 16000. |
 | `output_rate` | Reply Hz; PCM16 integer 8000–48000, default 24000. |
 | `quiet_interval` | Seconds between `quiet` frames, at most 3600; default 0 disables them. Wake clients send 1. |
-| `models` | Only Boolean `true` requests the model catalog (section 11); default false. |
+| `models` | `true` requests the model catalog (section 11). |
 | `wake_word_format` | `micro_wake_word` or `open_wake_word`; requests wake models (section 8). |
-| `transcripts` | Only Boolean `true` requests transcripts; default false. |
-| `after` | Last displayed transcript's `message_id`, with `transcripts: true`, for catch-up (section 4). |
+| `transcripts`, `after` | Transcripts and catch-up (section 4). |
 
-### What `start` accepts
-
-Names are strings of at most 98 characters as sent, without control characters.
-The server trims them, collapses internal whitespace, and applies Unicode NFC.
-Normalized spellings identify the same device; `ready` returns the names in use.
-The listener determines the Hermes profile.
-
-| Input | Result |
-|---|---|
-| No first frame within 5 s; binary; invalid/non-object JSON; `type` other than `start` | `4400 bad_start`. |
-| Missing, non-string, blank, overlong, or control-containing name; combined title over 100 characters | `4400 bad_start`. |
-| Any `profile`, `name`, `conversation`, or `conversation_id` field | `4400 bad_start`. No profile-prefixed route exists. |
-| PCM16 rate outside 8000–48000 | Clamp to nearest limit. |
-| PCM16 rate that is not an integer | Use default. |
-| Non-numeric or non-positive `quiet_interval` | Disable `quiet`. |
-| `quiet_interval` above 3600 | Use 3600. |
-| `transcripts` or `models` other than `true` | Use false. |
-| Non-string `after` | Treat as absent. |
-| `after` outside this conversation | `new_session: true`; see “Catching up”. |
-| Other fields | Ignore. |
-
-Every close before `ready` is preceded by an error naming it:
+A `start` the server cannot use closes `4400 bad_start`; the server spec lists
+[what it rejects and adjusts](server.md#what-start-accepts). Every close before
+`ready` is preceded by an error naming it:
 
 ```json
 {"type":"error","error":"bad_start"}
@@ -107,8 +87,8 @@ The server replies with `ready`:
  "server_recv_unix_ms":1794142800100,"server_send_unix_ms":1794142800140}
 ```
 
-Use the returned rates and format. PCM16 is mono, little-endian; 30 ms blocks
-are ideal (480 samples at 16 kHz). The timestamps support clock-skew estimation.
+Use the returned names, rates, and format. PCM16 is mono, little-endian; 30 ms
+blocks are ideal (480 samples at 16 kHz). The timestamps support clock-skew estimation.
 `session_id` identifies the socket; `recipient_id` identifies the device. Both
 are opaque. Wake clients follow section 8 before streaming; other clients may
 stream after `ready`.
@@ -123,8 +103,7 @@ Set `"audio_format":"opus"` in `start`. The corresponding audio fields are:
 ```
 
 Opus accepts 8000, 12000, 16000, 24000, or 48000 Hz in either direction, with
-the PCM16 defaults. Unknown format or invalid Opus rate closes `4400 bad_start`;
-unavailable codec closes `4503 audio_unavailable`, without silent fallback.
+the PCM16 defaults. Any other format or Opus rate closes `4400 bad_start`.
 
 Each binary WebSocket message is one raw 20 ms mono Opus packet, without Ogg,
 RTP, or an extra header. Use `OPUS_APPLICATION_VOIP`, target 24000 bit/s, DTX
@@ -166,46 +145,22 @@ Controls are JSON text objects with a `type`:
 | `{"type":"commands"}` | Request the command catalog. |
 | `{"type":"command","name":"new"}` | Run a gateway command. |
 | `{"type":"typed","text":"What is on my calendar?"}` | Submit a typed user message (below). |
-| `{"type":"say","text":"Help is available."}` | Speak fixed text: `thinking`, `speaking` + audio, `turn_done` with `standby`; no agent, history, or transcript. |
+| `{"type":"say","text":"Help is available."}` | Speak fixed text, at most 400 characters: `thinking`, `speaking` + audio, `turn_done` with `standby`; no agent, history, transcript, or replay. |
 | `{"type":"controls","muted":false,"volume":0.4}` | Report microphone mute and playback volume (section 12). |
 | `{"type":"approval_response","approval_id":"...","choice":"once"}` | Answer a screen approval (section 4). |
 
 Close the socket to end the connection. A running turn finishes in the
-conversation; send `cancel` first to stop it too. Neither detected wake phrase
-nor detected `cancel` sends a `cancel` frame; use `heard` during a turn.
-
-### What a control frame accepts
-
-Unusable controls never close the socket; invalid Opus audio does.
-
-| Input | Result |
-|---|---|
-| Invalid JSON, non-object JSON, unknown `type` | Ignore. |
-| Stale targeted `cancel` | Ignore. Missing or null `turn_id` is untargeted. |
-| Non-Boolean `endpointing.on` | Ignore `on`; a true `commit` still applies. |
-| `endpointing.commit` other than `true` | No commit; a Boolean `on` still applies. |
-| Missing/non-string/unknown `countdown_id`, or neither `ringing: true` nor `ended: true` | Ignore. |
-| Non-string or trimmed-empty `say.text` | Ignore; otherwise trim and speak at most 400 characters. |
-| Missing, non-string, or trimmed-empty `typed.text` | Ignore. |
-| Stale, duplicate, or unoffered `approval_response` | Ignore. |
-| `heard`, whatever its contents | Record; no answering frame. See the interruption exception below. |
-| Unsolicited or late `client_diagnostics` | Ignore. |
-| `wake` without nonempty string `claim_id` and `wake_word` | `{"type":"error","error":"bad_wake"}`. |
-| Invalid command name or arguments | A `command` error, below. |
-| Malformed, non-mono, or non-20-ms Opus | Close `4400 bad_audio`. |
+conversation; send `cancel` first to stop it too. A control the server
+[cannot use](server.md#what-a-control-frame-accepts) is ignored without closing
+the socket, except a bad `wake` (section 8) or `command` (below), which get an error.
 
 ### Typed messages
 
-After `ready`, send `{"type":"typed","text":"What is on my calendar?"}`.
-The server trims surrounding whitespace and ignores missing, non-string, or
-empty text. A typed message queues behind any active turn and its playback tail,
-then takes the ordinary agent-turn path:
-a user `transcript` when enabled, followed by the usual `thinking`, reply, and
-`turn_done` frames. It enters the same device conversation as speech.
-
-Sending a typed message does not open the microphone or switch the client to
-listening; reply audio plays as normal. The client controls its listening state
-independently of this exchange.
+A typed message with empty or missing text is ignored. Otherwise it queues behind
+any active turn and its playback tail, then runs as an ordinary turn in the same
+device conversation as speech: a user `transcript` when enabled, then the usual
+`thinking`, reply, and `turn_done` frames. It does not open the microphone or
+switch the client to listening; reply audio plays as normal.
 
 ### Push to talk
 
@@ -273,7 +228,7 @@ and arguments when run, returning refusals as `reply`.
 
 ## 4. Server frames
 
-Ignore unknown frame types.
+Ignore unknown frame types. Turn frames carry their `turn_id`; match frames by it.
 
 | Frame | Meaning |
 |---|---|
@@ -327,8 +282,8 @@ Microphone transport is independent of the displayed voice state. During an
 activation, send captured mono audio including silence; wake buffering is defined
 in section 8. Sending during thinking, playback, and drain for barge-in is
 optional, per turn or client. Half-duplex is recommended without beamforming;
-when transport is paused, no silence packets are required. Keep local wake detection
-running and report detections with `heard`.
+when transport is paused, no silence packets are required and local wake
+detection keeps running.
 
 When microphone audio is sent during a reply, the server rejects echo and accepts
 user interruptions as continuations in the same conversation, retaining the original
@@ -346,9 +301,10 @@ If the prior reply finished but none had played, it arrives before the continuat
 answer as a server-started turn with `event_id` and no `next_action`.
 
 Explicit `cancel` stops the matching turn; stale targeted cancels do nothing.
-An untargeted cancel also drops any capture in progress, with no answering frame
-when no turn exists. Socket and conversation remain usable. Whether a cancelled
-request appears in history depends on its storage, under “User and assistant transcripts”.
+An untargeted cancel, without `turn_id`, also drops any capture in progress, with
+no answering frame when no turn exists. Socket and conversation remain usable.
+Whether a cancelled request appears in history depends on its storage, under
+“User and assistant transcripts”.
 
 ### Frame order when a turn is cut
 
@@ -387,8 +343,9 @@ Keep detecting both the assistant phrase and `cancel` during a turn or open acti
 {"type":"heard","wake_word":"Hey Arya"}
 ```
 
-Report the exact detected phrase (`"cancel"` for the second detector). This neither
-claims a wake nor cancels a turn. Normally the server only records it; in a turn
+Report the exact detected phrase (`"cancel"` for the second detector); outside a
+turn or activation ignore `cancel`. This neither claims a wake nor cancels a turn,
+and sends no `cancel` frame. Normally the server only records it; in a turn
 protected against microphone interruption by `no_barge_in`, it interrupts the reply
 and lets subsequent speech become the continuation. This also supports half-duplex clients.
 
@@ -451,9 +408,6 @@ Ignore stale IDs; unfamiliar IDs may establish server-started turns (section 9).
 Arm inactivity at the first transcript/thinking and allow more than 5 s plus
 network/scheduling delay (for example 15 s). Trace updates when enabled.
 
-Server no-progress timeout is `turn_timeout_seconds` (default 120 s). Tool-call
-start/finish, model calls, reply text/audio, and pending approvals count as
-progress; liveness frames do not. Pacing waits are excluded from timeout accounting.
 An unchanged counter proves liveness, not advancement. Client absolute limits
 remain independent, except while approvals wait. Updates stop before terminal
 frames and on disconnect; late arrivals must not refresh a completed turn.
@@ -501,25 +455,10 @@ with the same ID. Screenless clients need no box but follow the same limits.
 ```
 
 `next_action` is optional: `listen`, `standby`, or `mute`; unknown values act
-as absent. The microphone has three states, separate from voice/playback:
-
-```mermaid
-stateDiagram-v2
-    state "Standby (local wake detection)" as standby
-    state "Listening (activation open)" as listening
-    state "Muted (no capture or wake detection)" as muted
-    state "Buffering wake claim" as buffering
-    [*] --> standby
-    standby --> buffering: local wake / send claim
-    buffering --> listening: matching grant before 1000 ms or timeout / flush once
-    buffering --> standby: timely denial or abandon / discard buffer
-    standby --> listening: manual Talk or next_action listen
-    listening --> standby: quiet threshold, Stop listening, next_action standby
-    listening --> muted: local mute, controls muted true, next_action mute
-    standby --> muted: mute
-    buffering --> muted: mute / abandon claim
-    muted --> standby: local unmute or controls muted false
-```
+as absent. The microphone has three states, separate from voice/playback: standby
+(local wake detection, the initial state), listening (an activation is open), and
+muted (no capture or wake detection). A wake (section 8) or manual Talk opens an
+activation; the quiet threshold (section 5) ends one.
 
 Muted Talk does nothing; unmuting always enters standby. Standby has no upstream
 audio except optional temporary barge-in transport during outbound replies
@@ -574,7 +513,7 @@ Pieces have no `message_id`. Completion adds empty text with the reply's ID,
 which becomes the catch-up cursor; a one-sentence reply still has a closing frame.
 Interrupted/failed replies have no closing frame; silent turns have no assistant
 frame. Ordinary and server-started conversation replies follow this rule.
-`say`, announcements, and spoken approval questions have no transcripts or replay.
+Announcements and spoken approval questions have no transcripts or replay.
 
 User transcripts always carry an opaque conversation-unique `message_id` and
 arrive after first thinking but before interruption/error/completion, once stored:
@@ -612,8 +551,7 @@ and cursor before showing replay. A brand-new conversation replays nothing.
 Replayed replies contain their whole text, even if interrupted or never
 played because the device was away. Replace existing pieces for that turn.
 Silent replies are absent. Replay never starts a turn, timer, audio, request,
-or microphone activation. A turn outlives disconnect; completed-away replies
-are display-only and never spoken later. Cancel still stops a turn.
+or microphone activation. Replies completed while away are never spoken later.
 
 ### Reconnecting during a turn
 
@@ -629,8 +567,7 @@ After `ready`, receive in order:
 5. Further live text pieces, speech, closing transcript, and `turn_done`.
 
 Audio resumes only for text prepared after reconnect, behind a new `speaking`
-and with fresh codecs. Do not replay audio or synthesize text prepared while
-away. A turn already finished has only completed-message replay.
+and with fresh codecs. Cancel still stops the turn.
 
 ## 5. Session mode (`quiet_interval > 0`)
 
@@ -651,23 +588,6 @@ cannot shorten a later listening phase.
 Manual Talk/action-button listening waits four times the threshold (default
 20 s) for the first request. After that, use the ordinary threshold. Wakes get
 no extra time; explicit standby endings still apply.
-
-## 6. Typical flow
-
-1. Connect, authenticate, send `start`, receive `ready`.
-2. Detect wake locally; follow section 8's buffer/decision gate.
-3. Stream the activation. The server endpoints and sends state/thinking, then
-   the user transcript if enabled. Wake/mid-request pauses may last up to
-   `endpoint_max_silence_ms` (default 3 s) without splitting the request.
-4. Play replies while reading controls; optionally stream for barge-in.
-5. Apply the ending after drain, report state, and keep streaming only if an
-   activation remains open. Keep the socket for outbound output.
-
-## 7. turn_id
-
-Each turn has a `turn_id` on its state, transcript, thinking, speaking,
-interrupted, error, and completion frames. Match frames by this ID.
-Client cancel/state frames accept an optional ID to target a turn.
 
 ## 8. Cooperative wake selection
 
@@ -748,21 +668,13 @@ non-finite, negative, or out-of-range optional signals count as missing.
 {"type":"wake_deny","claim_id":"activation-42","wake_word":"Hey Arya","winner_device_id":"device_a1b2c3d4","message":"Family"}
 ```
 
-Each valid request gets one decision echoing ID and phrase. Optional denial
+Each valid request gets one decision echoing ID and phrase; with arbitration
+disabled it is an immediate grant. Optional denial
 `winner_device_id` is opaque diagnostics. Optional `message` is at most 32
 characters, never empty/null. Text clients display it as sent, allowing fit/wrap/
 truncation but no rewriting, translation, parsing, or action. No-text clients ignore it.
 [Animations](animations.md#wake-decision-text) defines display lifetime and the
 `Elsewhere` fallback. Claim IDs identify detections, not turns.
-
-### Election and configuration
-
-Claims for the exact phrase within the server collection window compete; later
-claims start another election. Ranking: highest confidence, highest volume,
-earliest detection time, then server arrival. Missing signals rank behind present
-ones at that tier; no signals means arrival order. Audio/STT is not used to rank.
-Server settings/defaults are in [server.md](server.md#wake-selection).
-Disabled arbitration grants immediately, still echoing ID and phrase.
 
 ### Cooperating client flows
 
@@ -874,17 +786,12 @@ when it ends. Screens list each label and elapsed ringing time. Local dismissal
 ends every ringing countdown; cancellation, snooze, and timeout affect only that
 ID. Report each ended ID; sound continues while another rings.
 
-### The `cancel` wake word
-
-Wake-capable devices detect `cancel` alongside the assistant phrase. During a
-turn/open activation send heard with `wake_word: "cancel"`; otherwise ignore it.
-It never dismisses a countdown. Dismiss by button/tap or ask the assistant.
-
 ### Talking during an alarm
 
 Duck the alarm under a reply or wake-started exchange so speech remains clear;
 restore full level after the exchange. Neither speech nor wake restarts its ring
-time or dismisses it. “Hey Arya, snooze five minutes” and “Hey Arya, stop” are
+time or dismisses it, and neither does a detected `cancel`: dismiss by button or
+tap, or ask the assistant. “Hey Arya, snooze five minutes” and “Hey Arya, stop” are
 ordinary requests answered by countdown updates/cancellation. Ending an alarm
 restores the prior state.
 
@@ -951,5 +858,5 @@ The server sends the same frame with only requested fields:
 
 Apply and report actual values even if unchanged, including when hardware blocks
 unmuting. Ignore invalid fields independently: mute must be Boolean; volume a
-number in range. Volume applies immediately to playing audio. Mute follows
-section 4, and unmute enters standby. Neither request plays a tone or changes a turn.
+number in range. Volume applies immediately to playing audio; mute follows
+section 4. Neither request plays a tone or changes a turn.
