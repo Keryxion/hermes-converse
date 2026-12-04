@@ -1,0 +1,92 @@
+# Releasing
+
+The current version is the top entry in [CHANGELOG.md](../CHANGELOG.md): **0.1.0**, commit
+`08c8d1fa79b43e1fdb567a4739893018ad6dfe8a`.
+
+## How `hermes plugins install` picks a revision
+
+This decides everything below, so it is written down rather than assumed. Read in
+`NousResearch/hermes-agent` at commit `e2e06d0864289a75ac50aa615334c4a21319f5dd`:
+
+- `hermes_cli/subcommands/plugins.py` declares the only pinning flag, and it is a commit SHA:
+
+  ```
+  plugins_install.add_argument(
+      "--ref", metavar="COMMIT_SHA",
+      help="Install exactly one immutable 40-character Git commit SHA")
+  ```
+
+- `hermes_cli/plugins_cmd_git.py` enforces that:
+
+  ```python
+  _EXACT_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+
+  def _normalize_exact_revision(ref: str) -> str:
+      """Lowercase a full 40-hex commit SHA; anything else is a PluginOperationError."""
+      if not isinstance(ref, str) or not _EXACT_COMMIT_RE.fullmatch(ref):
+          raise _pc().PluginOperationError("--ref must be a full 40-character commit SHA.")
+  ```
+
+  so `--ref v0.1.0` is refused.
+
+- With no `--ref`, `_clone_plugin_repo` in the same file clones the default branch and takes its tip:
+
+  ```python
+  clone_args = ["clone", "--depth", "1", *partial, *no_checkout, git_url, str(tmp_clone)]
+  ```
+
+  No tag, no release, no ref argument — `git clone --depth 1` of `main`.
+
+- `hermes_cli/plugins_cmd.py::_resolve_git_url` turns `owner/repo` into
+  `https://github.com/owner/repo.git` by splitting on `/` only. There is no `@` handling, so
+  `Keryxion/hermes-converse@v0.1.0` becomes the repository name `hermes-converse@v0.1.0` and the
+  clone fails with "Repository not found".
+
+- Nothing on the plugin install path calls the GitHub Releases API. The only `releases/latest` reader
+  in `hermes_cli` is `source_releases.py`, which updates Hermes Agent itself.
+
+So: **a commit SHA is the only version a customer can name.** A tag is still worth cutting — it is
+what makes the SHA findable, reviewable and quotable — but the published install command has to
+carry the SHA.
+
+A pin holds. `hermes_cli/plugins_auto_update.py` skips a pinned record, and
+`hermes_cli/plugins_cmd_update.py` raises `Plugin '<name>' is pinned to <revision>` rather than
+pulling, so a pinned customer does not silently drift onto a later `main`. Moving a pin is a
+deliberate reinstall — `plugins_cmd_install.py` refuses an existing directory without `--force`, and
+refuses a pinned one without an explicit `--ref`:
+
+```bash
+hermes plugins install Keryxion/hermes-converse --force --ref <newer SHA>
+```
+
+which replaces the plugin's code and carries the user's own files across
+(`"install --force --ref is the documented way to move a pin, so a reinstall of the same source is
+an update: it replaces the plugin's code, never the user's state."`).
+
+## Cutting a version
+
+1. Pick a commit on `main` whose **Test** run is green. The tag must never point at a red commit:
+   the published install command sends every new customer to exactly this one.
+
+   `Test` is the unit suite, and green there is not the whole story. The live client-contract suite
+   (`.crow/arya-test.yaml`, `Keryxion/arya-test` against penny) runs only on a deployment, so a plain
+   `main` commit has usually never seen it — check
+   `gh api "repos/Keryxion/hermes-converse/deployments?environment=penny"` for the commit before you
+   claim a version is validated. Prefer a commit the live suite has actually run green against. When
+   there is none, cut the tag anyway rather than leave `/start/` tracking `main`, but say in the
+   changelog entry which suites did and did not run — that is what v0.1.0 does.
+2. Bump `version` in `plugin.yaml` if the previous version has already shipped, and add the entry to
+   `CHANGELOG.md` — `tests/test_manifest.py` holds the two equal.
+3. Tag and release:
+
+   ```bash
+   git tag -a v<version> <sha> -m "hermes-converse <version>"
+   git push origin v<version>
+   gh release create v<version> --verify-tag --title "hermes-converse <version>" --notes-file <notes>
+   ```
+
+4. Update the pinned SHA in the three places a customer reads it: this file, `README.md`, and the
+   install command on <https://keryxion.dev/start/> (in `Keryxion/keryxion.dev`,
+   `site/start/index.html`). On that site the merge is the publication.
+5. Check that the `requires_hermes` floor quoted on `/start/` still matches `plugin.yaml` at the new
+   tag.
