@@ -14,7 +14,7 @@ Files live under `~/.hermes/logs/converse-recordings`:
 
 Each WAV is mono, signed 16-bit little-endian PCM. Its rate is in the WAV header
 and recording metadata. Opus transport audio is decoded before recording.
-A direction with no audio has no WAV. A failed wake can have only JSONL.
+A direction with no audio has no WAV. A wake that sent no audio has only JSONL.
 
 The server keeps up to 1,000 sets as wake-word training material: a new set replaces the
 oldest inactive one, and inactive sets older than 7 days are removed. No set starts with
@@ -27,8 +27,9 @@ The server's playback timeout supplies completion when a client does not report 
 A new turn supersedes an early standby report; an older turn's state report cannot end
 a newer turn's conversation.
 
-Denied wakes and empty, abandoned, or failed captures are retained. A wake without a
-capture ends after 10 seconds. Failed attempts inside an active conversation remain
+Denied wakes and empty, abandoned, or failed captures are retained. A denied wake
+keeps the pre-roll and audio its device sent, and ends 1 second after the denial
+so audio still in flight is kept. A granted wake without a capture ends after 10 seconds. Failed attempts inside an active conversation remain
 in that conversation. Disconnect, shutdown, mute, overflow, and the 24-hour recording
 limit also end recording. Reconnection starts a separate set on activity; `session_id`
 and `turn_id` join resumed work. Replacing or deleting active files starts a fresh set
@@ -125,11 +126,12 @@ Conversation with barge-in (audio payloads omitted):
 {"event":"recording_ended","unix_ms":1800000001951,"reason":"standby"}
 ```
 
-Denied wake with no audio (neither WAV exists):
+Denied wake (the input WAV holds its pre-roll and the audio sent until it stopped):
 
 ```jsonl
 {"event":"recording_started","unix_ms":1800000010000,"reason":"wake","session_id":"s2","device_name":"Kitchen","vad":"silero","rate":16000,"output_rate":24000}
 {"event":"client","unix_ms":1800000010000,"frame":{"type":"wake","claim_id":"w1","wake_word":"Hey Arya"}}
+{"event":"audio","unix_ms":1800000010020,"direction":"input","received_unix_ms":1800000010020,"offset_samples":0,"samples":24000}
 {"event":"server","unix_ms":1800000010100,"frame":{"type":"wake_deny","claim_id":"w1","wake_word":"Hey Arya"}}
-{"event":"recording_ended","unix_ms":1800000010101,"reason":"wake_denied"}
+{"event":"recording_ended","unix_ms":1800000011100,"reason":"wake_denied"}
 ```

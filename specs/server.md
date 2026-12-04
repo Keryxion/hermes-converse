@@ -85,7 +85,7 @@ sockets use fresh codecs in their selected format, including for a running turn.
 
 ## Voice lifecycle
 
-The server receives microphone PCM continuously throughout a granted activation,
+The server receives microphone PCM continuously from a wake claim through its activation,
 including capture, transcription, thinking, speech output, and speaker drain,
 when the client chooses to send it for barge-in (client spec, section 4).
 An open socket alone is not an activation. Keep incoming audio processing
@@ -397,14 +397,30 @@ independent of the wake phrase.
 | Setting | Default | Meaning |
 |---|---|---|
 | `arbitrate_enabled` | false | Disabled selection grants each valid claim immediately. |
-| `arbitrate_policy` | `wake_signal` | Rank confidence, volume, detection time, then arrival order. |
+| `arbitrate_policy` | `wake_signal` | Rank claims with audio by server wake score, speech-to-noise, then arrival; then claims without audio by confidence, volume, detection time, then arrival. |
 | `arbitrate_wake_window_seconds` | 0.75 | Collect same-phrase claims by server arrival time. |
 | `arbitrate_device_id` | none | Optional label prefix; append a unique socket ID for distinct candidates. |
 
-These are server settings, not start fields. Selection does not use start.device_id,
-area, person, transcripts, or streamed audio. Keep the client deadline at 1000 ms;
-a larger server window leaves less transit/scheduling time. Existing saved window
-values are retained until changed.
+Claims for the exact phrase (Arya and Hey Arya elect separately) within the
+window compete; later claims start another election. Claims with audio rank first:
+by the server's wake score, then speech-to-noise ratio of that audio, then arrival.
+Claims whose audio did not arrive in the window follow, by highest confidence,
+highest volume, earliest `heard_at`, then arrival. Missing, non-numeric, non-finite,
+negative, or out-of-range signals rank behind present ones at that tier.
+
+These are server settings, not start fields. Ranking does not use start.device_id,
+area, person, or transcripts. Keep the client deadline at 1000 ms;
+a larger server window or a slow check leaves less transit/scheduling time.
+Existing saved window values are retained until changed.
+
+Audio a device sends after its claim, starting with the wake pre-roll, belongs
+to that claim. Hold it, unprocessed, until the decision. A grant passes it on as
+the activation's first audio, pre-roll included. A denial keeps it only in the
+[diagnostic recording](recordings.md). Before deciding, the server may run its own
+detector, such as openWakeWord, over the claim's audio; that score ranks it.
+Without a detector for the phrase, claims with audio rank by speech-to-noise.
+A claim the detector does not confirm is denied and leaves the election, whether
+or not arbitration is enabled.
 
 ### Wake decision message
 
@@ -418,16 +434,18 @@ when there is nothing to say: never send `null` or an empty string.
 | Normal | The winning device's `device_name`, such as `Family`; omitted when the winner has no name. | No `message`. |
 | `HERMES_VOICE_DEBUG=1` | The winner's name, then the input that decided between the winner and this device, the winner's value first: `Family c.97 v.12 > c.93 v.10`. | This device's inputs and the number of claims ranked: `c.93 v.10 1of2`. |
 
-In the debug form `c` is `confidence` and `v` is `volume`, to two decimals
-without the leading zero, or `-` when the device did not report it. Both are
-shown when either decided. When detection time decided, the numbers are
+In the debug form `w` is the server's wake score and `n` the speech-to-noise ratio
+in whole dB; both are shown when either decided. `c` is `confidence` and `v` is
+`volume`, to two decimals without the leading zero, or `-` when the device did not
+report it; both are shown when either decided. When detection time decided, the numbers are
 `t-35ms`, how much earlier the winner's `heard_at` was, or `t > t-` when this
 device sent no `heard_at`. When arrival order decided, they are `first`. The
 numbers are plain ASCII and are kept whole; the name is shortened to make room
 for them. A device name is sent as the device gave it on `start`.
 
 A decision made without an election has no `message` in either mode: with
-arbitration disabled, or for a device that is not registered.
+arbitration disabled, or for a device that is not registered. A claim denied by
+the server's own check has no winner; its `message` is `Not heard` in both modes.
 
 A message only says things about the election its own claim was in. The name
 and numbers of a winner reach only the devices that competed with it, which are
