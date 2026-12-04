@@ -509,7 +509,8 @@ background process completion, runs as an ordinary turn. Its final reply reaches
 |---|---|
 | Device attached and idle | Spoken once. |
 | Device capturing or replying | Spoken after the current exchange. |
-| No device attached, or the reply expired after 60 s | `send` reports failure; nothing is queued for a later connection. |
+| No device attached | `send` succeeds; this is not delivery, and nothing is queued for a later connection. |
+| Reply expired after 60 s | `send` reports failure; nothing is queued for a later connection. |
 | `speak_this` with `""`, or an empty or `[SILENT]` reply | No speech. |
 | Voice turn interrupted | Its late reply is discarded. |
 | Stream delta arriving after the final | Discarded, so nothing is spoken twice. |
