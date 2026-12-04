@@ -658,6 +658,7 @@ class GatewayTurns:
         return live.get(self._session_key) or self._adapter._session_store.get_model_override(self._session_key) or {}
 
     async def apply_voice_default(self, model, provider):
+        self._voice_default = (model, provider)
         if model and not await asyncio.to_thread(self.model_override):
             args = f"{model} --provider {provider}" if provider else model
             await self.run_command(f"/model {args} --session", stop=False)
@@ -666,6 +667,11 @@ class GatewayTurns:
         from .reasoning import capability, gateway_levels, level
 
         override = self.model_override()
+        # The configured voice model is applied as a session override, but is still the default.
+        # ponytail: compared by name, so a `voice_model` alias Hermes renames reads as an override.
+        voice_model, voice_provider = getattr(self, "_voice_default", (None, None))
+        is_default = override.get("model") == voice_model and voice_provider in (None, override.get("provider"))
+        chosen = None if is_default else override.get("model")
         if override.get("model"):
             model, provider = override["model"], override.get("provider")
         else:
@@ -685,7 +691,7 @@ class GatewayTurns:
         state = peek(self._session_key) if peek else None
         preference = level(state.conversation.reasoning_override) if state else None
         effective = level(resolve(source=self._source, session_key=self._session_key, model=model or "")) if resolve else None
-        return {"model": model, "provider": provider, "reasoning_support": support, "reasoning_levels": levels,
+        return {"model": model, "provider": provider, "model_override": chosen, "reasoning_support": support, "reasoning_levels": levels,
                 "reasoning_override": preference, "reasoning_level": effective,
                 "pending": False}
 

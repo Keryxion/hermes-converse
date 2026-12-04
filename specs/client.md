@@ -826,7 +826,7 @@ Every ready includes current selection. Request it again with
 `{"type":"current_model"}`:
 
 ```json
-{"type":"current_model","current_model":{"model":"beta","provider":"openrouter","reasoning_level":"high","reasoning_override":"high","reasoning_support":"supported","reasoning_levels":["low","high"],"pending":false}}
+{"type":"current_model","current_model":{"model":"beta","provider":"openrouter","model_override":"beta","reasoning_level":"high","reasoning_override":"high","reasoning_support":"supported","reasoning_levels":["low","high"],"pending":false}}
 ```
 
 ```jsonl
@@ -845,7 +845,7 @@ finish. Reads while waiting show confirmed values with `pending:true`; competing
 writes return `change_pending`. Replacement drops undispatched writes; dispatched
 writes settle before the replacement snapshot.
 
-Null `reasoning_override` follows default; null effective level/model/provider
+Null `model_override`/`reasoning_override` follows default; null effective level/model/provider
 means unknown. Offer nonempty advertised levels unless support is `unsupported`.
 With `unknown` support, mark offered levels “Not confirmed for this model” and
 allow reset. Unknown with an empty list offers none.

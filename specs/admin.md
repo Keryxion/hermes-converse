@@ -49,7 +49,7 @@ Whenever anything about a device changes, or a new device connects for the first
 time, the server sends that device whole:
 
 ```json
-{"type": "device", "device_name": "Kitchen", "attached": true, "muted": true, "volume": 0.4, "address": "192.168.1.52", "current_model": {"model": "beta", "provider": "openrouter", "reasoning_level": "high", "reasoning_override": "high", "reasoning_support": "supported", "reasoning_levels": ["low", "high"], "pending": false}}
+{"type": "device", "device_name": "Kitchen", "attached": true, "muted": true, "volume": 0.4, "address": "192.168.1.52", "current_model": {"model": "beta", "provider": "openrouter", "model_override": "beta", "reasoning_level": "high", "reasoning_override": "high", "reasoning_support": "supported", "reasoning_levels": ["low", "high"], "pending": false}}
 ```
 
 When the server forgets a device, it says so:
