@@ -454,8 +454,8 @@ with the same ID. Screenless clients need no box but follow the same limits.
 {"type":"turn_done","turn_id":"turn-42","next_action":"standby"}
 ```
 
-`next_action` is optional: `listen`, `standby`, or `mute`; unknown values act
-as absent. The microphone has three states, separate from voice/playback:
+`next_action` is optional: `listen` or `standby`; unknown values act as
+absent. The microphone has three states, separate from voice/playback:
 
 ```mermaid
 stateDiagram-v2
@@ -469,7 +469,7 @@ stateDiagram-v2
     buffering --> standby: timely denial or abandon / discard buffer
     standby --> listening: manual Talk or next_action listen
     listening --> standby: quiet threshold, Stop listening, next_action standby
-    listening --> muted: local mute, controls muted true, next_action mute
+    listening --> muted: local mute, controls muted true
     standby --> muted: mute
     buffering --> muted: mute / abandon claim
     muted --> standby: local unmute or controls muted false
@@ -487,11 +487,10 @@ Apply endings against the microphone state **when applied**:
 | No action, or error | Stay listening | Stay standby | Stay muted |
 | `listen` | Stay listening | Open activation | Stay muted |
 | `standby` | Standby | Stay standby | Stay muted |
-| `mute` | Mute | Mute | Stay muted |
 | Interruption after this device's cancel/new-session command | Stay listening | Stay standby | Stay muted |
 | Interruption without either local action (speech) | Continue listening | Open activation | Stay muted |
 
-Apply mute immediately; reply playback continues. Apply other endings after
+Muting applies immediately; reply playback continues. Apply endings after
 drain/discard, then report state. Mute ends the exchange; no turn ending unmutes.
 A Stop control sends cancel and then enters standby. Stop listening instead
 commits captured speech, enters standby, and allows the reply to finish; label
@@ -503,12 +502,11 @@ standby/during a reply and backgrounding do not commit. Never replay muted audio
 
 Failed/interrupted endings omit `next_action`. Before an ending is applied, a
 second `turn_done` after interruption/error replaces the first and drops pending
-listen/standby; an applied mute stays. After application, ignore later frames.
+listen/standby. After application, ignore later frames.
 Ignore endings for unseen turns or abandoned turns affecting a newer activation.
 
-The server requests standby for a sign-off, mute to stop listening, and listen
-when it wants an answer from a device otherwise not listening. Clients never
-infer this from reply text. Listen-opened activations use ordinary quiet handling.
+The server requests standby for a sign-off and listen when it wants an answer
+from a device otherwise not listening. Clients never infer this from reply text. Listen-opened activations use ordinary quiet handling.
 Countdown tones restore the prior state after drain (section 10).
 
 ### User and assistant transcripts

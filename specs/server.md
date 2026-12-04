@@ -709,8 +709,7 @@ Use `muted: true` when asked to mute or stop listening, and send it at once.
 The device mutes immediately while the reply continues. A muted device cannot
 hear a voice request to unmute; `muted: false` can be requested from a running
 turn. A missing report, a false `reported`, or a different reported value does
-not confirm the request. The client still accepts `next_action: "mute"` for
-protocol compatibility.
+not confirm the request.
 
 ### `no_barge_in`
 

@@ -453,7 +453,7 @@ class _ConversationFiles(_Files):
             if frame.get('playback_pending'):
                 self.draining.add(tid)
             if tid == self.last_turn:
-                self.standby = frame.get('next_action') in ('standby', 'mute')
+                self.standby = frame.get('next_action') == 'standby'
         elif direction == 'diagnostic' and kind == 'playback_ended':
             self.draining.discard(tid)
         elif direction == 'client' and kind == 'state' and frame.get('state') == 'standby':
