@@ -748,21 +748,13 @@ non-finite, negative, or out-of-range optional signals count as missing.
 {"type":"wake_deny","claim_id":"activation-42","wake_word":"Hey Arya","winner_device_id":"device_a1b2c3d4","message":"Family"}
 ```
 
-Each valid request gets one decision echoing ID and phrase. Optional denial
+Each valid request gets one decision echoing ID and phrase; with arbitration
+disabled it is an immediate grant. Optional denial
 `winner_device_id` is opaque diagnostics. Optional `message` is at most 32
 characters, never empty/null. Text clients display it as sent, allowing fit/wrap/
 truncation but no rewriting, translation, parsing, or action. No-text clients ignore it.
 [Animations](animations.md#wake-decision-text) defines display lifetime and the
 `Elsewhere` fallback. Claim IDs identify detections, not turns.
-
-### Election and configuration
-
-Claims for the exact phrase within the server collection window compete; later
-claims start another election. Ranking: highest confidence, highest volume,
-earliest detection time, then server arrival. Missing signals rank behind present
-ones at that tier; no signals means arrival order. Audio/STT is not used to rank.
-Server settings/defaults are in [server.md](server.md#wake-selection).
-Disabled arbitration grants immediately, still echoing ID and phrase.
 
 ### Cooperating client flows
 

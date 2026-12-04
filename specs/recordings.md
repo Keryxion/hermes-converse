@@ -124,12 +124,3 @@ Conversation with barge-in (audio payloads omitted):
 {"event":"diagnostic","unix_ms":1800000001950,"frame":{"type":"playback_ended","turn_id":"t2","reason":"reported"}}
 {"event":"recording_ended","unix_ms":1800000001951,"reason":"standby"}
 ```
-
-Denied wake with no audio (neither WAV exists):
-
-```jsonl
-{"event":"recording_started","unix_ms":1800000010000,"reason":"wake","session_id":"s2","device_name":"Kitchen","vad":"silero","rate":16000,"output_rate":24000}
-{"event":"client","unix_ms":1800000010000,"frame":{"type":"wake","claim_id":"w1","wake_word":"Hey Arya"}}
-{"event":"server","unix_ms":1800000010100,"frame":{"type":"wake_deny","claim_id":"w1","wake_word":"Hey Arya"}}
-{"event":"recording_ended","unix_ms":1800000010101,"reason":"wake_denied"}
-```
