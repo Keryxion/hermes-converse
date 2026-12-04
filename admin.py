@@ -341,10 +341,13 @@ class Admin:
             await asyncio.wait([task], timeout=MODEL_TIMEOUT)
             if not task.done():
                 outcome["pending"] = True
+                # Sent even when nothing changed: it is how the admin learns the wait is over.
+                task.add_done_callback(lambda _: self._changed(name))
             elif task.cancelled() or task.result() is None:
                 return {"error": "not_attached"}
             elif "error" in task.result():
-                return {"error": task.result()["error"]}
+                # Any mute or volume in the same request has already gone to the device.
+                return {"error": task.result()["error"], "device": self._device(name)}
             else:
                 outcome["reply"] = task.result()["reply"]
         return {"device": self._device(name), **outcome}

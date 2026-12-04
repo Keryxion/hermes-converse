@@ -139,7 +139,8 @@ without the other two, returns to the default, and `"reasoning": "reset"` does t
 
 The change waits for the turn that is running. The result adds `reply`, the command's own text,
 which is where a refusal appears, so read `current_model` to see what applied. A change still
-waiting after 5 s is answered with `"pending": true` instead, and arrives as a `device` frame.
+waiting after 5 s is answered with `"pending": true`; a `device` frame follows when it ends, changed
+or not. A `failed` result still carries `device`, as mute or volume sent with it may have applied.
 
 ### Models
 

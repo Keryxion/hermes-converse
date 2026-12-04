@@ -280,3 +280,20 @@ async def test_set_changes_the_model_and_reasoning_and_every_admin_sees_it(monke
         assert changed["type"] == "device" and changed["current_model"]["model"] == "beta"
         assert result["device"]["current_model"]["model"] == "beta" and "reply" in result
         await _end(kitchen)
+
+
+@pytest.mark.asyncio
+async def test_a_pending_change_that_changes_nothing_still_sends_the_device(monkeypatch):
+    _patch_speech(monkeypatch, _FakeStreamer([b"\x01\x02"]))
+    monkeypatch.setattr(admin_module, "MODEL_TIMEOUT", 0)
+    async with Harness(FakeHermes(API_KEY)) as client:
+        kitchen = await _device(client, "Kitchen")
+        admin, _ = await _admin(client)
+        for request_id in ("1", "2"):  # the second asks for what the device already has
+            await admin.send_json({"type": "set", "request_id": request_id, "device_name": "Kitchen",
+                                   "model": "beta", "provider": "litellm"})
+            frames = [await _json(admin)]
+            while not (any(f["type"] == "result" for f in frames) and frames[-1]["type"] == "device"):
+                frames.append(await _json(admin))
+            assert next(f for f in frames if f["type"] == "result")["pending"] is True
+        await _end(kitchen)
