@@ -753,7 +753,7 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
         try:
             reply = await _wake_response(frame, arbitrator=arbitrator, device_id=device_id, track_sent=True)
             if reply["type"] == "wake_grant":
-                session.note_wake(reply["claim_id"])
+                session.note_wake(reply["claim_id"], reply["wake_word"])
             await _send_json(reply)
             sent = True
         except Exception:

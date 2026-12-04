@@ -485,6 +485,8 @@ class ConverseSession:
         self._state_lock = threading.RLock()
         self._diagnostic_disarmed = False
         self._diagnostic_recordings = set()
+        self._wake_word: Optional[str] = None  # of the latest granted claim
+        self._wake_capture: Optional[dict] = None  # the latest capture a wake opened
         self.session_id = uuid.uuid4().hex  # echoed in `ready`, joinable across client/server traces
         self.device_name: Optional[str] = None  # trace only; set by the route
         # Trace bookkeeping: the wake claim the current exchange belongs to, the live turn trace,
@@ -758,12 +760,12 @@ class ConverseSession:
             self._mic, self._wake_heard = None, True
 
     @_session_state
-    def note_wake(self, claim_id: Optional[str] = None) -> None:
+    def note_wake(self, claim_id: Optional[str] = None, wake_word: Optional[str] = None) -> None:
         """A wake was granted: the next capture waits through a pause after the wake word."""
         self._mic = None  # a new activation is the person's, whatever the last turn asked for
         self._wake_pending = True
         if claim_id is not None and claim_id == self._claim_id:
-            self._claim_granted = True
+            self._claim_granted, self._wake_word = True, wake_word
 
     # ── input task ──
     def start(self) -> None:
@@ -923,6 +925,9 @@ class ConverseSession:
                                          **{"session.id": self.session_id, "input.continuation": busy,
                                             "input.gain_db": round(self._level.gain_db, 1)})
                 self._start_capture_diagnostic(recorder, wake)
+                if wake:
+                    self._wake_capture = {"capture_id": recorder.capture_id, "claim_id": self._claim_id,
+                                          "wake_word": self._wake_word}
                 # Latch capture ownership BEFORE cancellation can finalize the old turn.
                 if self._tail_active:
                     self._interrupt_tail()
@@ -936,6 +941,21 @@ class ConverseSession:
         recorder.capture_id = uuid.uuid4().hex
         self._diagnostic_capture_id = recorder.capture_id
         self._record_diagnostic({'type': 'capture_started', 'wake': wake})
+
+    def report_false_wake(self, conversation_id: str, reason: str) -> str:
+        """Agent tool hook: record that the wake behind the current exchange was false.
+        Returns ``ok``, ``recording_off`` or ``no_wake``; only ``ok`` wrote anything."""
+        with self._state_lock:
+            if not any(r._queue is not None and not r._disarmed for r in self._diagnostic_recordings):
+                return "recording_off"
+            wake = self._wake_capture
+            # The claim id outlives follow-ups and is replaced or cleared when the exchange ends.
+            if wake is None or wake["claim_id"] is None or wake["claim_id"] != self._claim_id:
+                return "no_wake"
+            frame = {"type": "false_wake", **wake, "turn_id": self._active_turn_id,
+                     "device_name": self.device_name, "conversation_id": conversation_id, "reason": reason}
+        self._record_diagnostic(frame)
+        return "ok"
 
     def _record_diagnostic(self, frame):
         if frame['type'].startswith(('capture_', 'stt_')) or frame['type'] == 'endpoint':

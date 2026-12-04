@@ -1,0 +1,118 @@
+"""`report_false_wake`: the diagnostic recording names the capture a wake opened as a negative sample."""
+import asyncio
+import json
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from hermes_converse import _server_recording as recording
+from hermes_converse.conversation import ConversationHub
+from hermes_converse.loop import ConverseSession
+from hermes_converse.voice_tools import make_handlers, register_tools
+from tests.test_mic_hold import SPEECH, pcm_block
+from tests.test_recording_privacy import configure
+
+
+@pytest.fixture
+def den(monkeypatch):
+    env = {"HERMES_SESSION_PLATFORM": "converse", "HERMES_SESSION_CHAT_ID": "den"}
+    monkeypatch.setattr("gateway.session_context.get_session_env", lambda key, default="": env.get(key, default))
+    session = ConverseSession(np, vad_model='energy', transcribe=lambda path: 'and now the weather')
+    session.device_name = 'Den'
+    for _ in range(30):
+        session._detector.feed(pcm_block(60), False)
+    hub = ConversationHub()
+    hub.attach("den", session)
+    turn = SimpleNamespace(started=True, outcome=None, stopped=False, exclusive=False, standby=False, mute=False)
+    hub.gateway = SimpleNamespace(_turns={"den": turn}, _server_turns={})
+
+    async def report(**args):
+        # Hermes runs a plain tool handler on a worker thread.
+        return json.loads(await asyncio.to_thread(make_handlers(hub)["report_false_wake"], args))["result"]
+
+    return SimpleNamespace(session=session, turn=turn, report=report, env=env)
+
+
+async def heard(session, record=lambda pcm: None):
+    """One utterance through the real capture path, then its turn begins."""
+    # The silence runs past a wake capture's longest pause.
+    session.feed_audio(np.concatenate([pcm_block(level) for level in SPEECH + [60] * 200]).tobytes(), record)
+    async with asyncio.timeout(5):
+        while session.transcripts.empty():
+            await asyncio.sleep(0.01)
+    session.transcripts.get_nowait()
+
+
+def wake(session, claim='w1'):
+    session.note_claim(claim)
+    session.note_wake(claim, 'Hey Arya')
+
+
+async def test_the_report_names_the_wake_capture_even_from_a_follow_up(den, tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    recorder = recording.ServerRecording(den.session)
+    den.session.start()
+    try:
+        wake(den.session)
+        await heard(den.session, recorder.audio)
+        await heard(den.session, recorder.audio)  # "I wasn't talking to you"
+        den.session.begin_turn('t2', tts_stop=SimpleNamespace(is_set=lambda: False), on_interrupt=lambda run: None)
+        assert await den.report(reason='television') == "ok"
+    finally:
+        den.session.stop()
+        recorder.close()
+        await recorder.wait_closed()
+    assert den.turn.standby and den.turn.exclusive
+    path = next(recording.ROOT.glob('*.jsonl'))
+    timeline = [json.loads(line) for line in path.read_text().splitlines()]
+    frames = [e['frame'] for e in timeline if e['event'] == 'diagnostic']
+    first, follow_up = [f for f in frames if f['type'] == 'capture_started']
+    assert first['wake'] and not follow_up['wake']
+    assert [f for f in frames if f['type'] == 'false_wake'] == [{
+        'type': 'false_wake', 'capture_id': first['capture_id'], 'claim_id': 'w1', 'wake_word': 'Hey Arya',
+        'turn_id': 't2', 'device_name': 'Den', 'conversation_id': 'den', 'reason': 'television'}]
+    assert path.with_suffix('.wav').exists()  # the sample's audio is in the same set
+
+
+async def test_without_a_recording_nothing_happens(den):
+    wake(den.session)
+    assert await den.report() == "recording_off"
+    assert not den.turn.standby and not den.turn.exclusive
+
+
+@pytest.mark.parametrize("woke,then", [
+    (False, lambda s: None), (True, lambda s: s.end_exchange()), (True, lambda s: s.note_claim("w2"))])
+async def test_only_a_wake_of_the_current_exchange_is_reported(den, tmp_path, monkeypatch, woke, then):
+    configure(monkeypatch, tmp_path)
+    recorder = recording.ServerRecording(den.session)
+    den.session.start()
+    try:
+        if woke:  # its exchange then ends or is replaced
+            wake(den.session)
+        await heard(den.session)
+        then(den.session)
+        assert await den.report() == "no_wake"
+        assert not den.turn.standby
+    finally:
+        den.session.stop()
+        recorder.close()
+        await recorder.wait_closed()
+
+
+async def test_other_platforms_cannot_report(den):
+    den.env["HERMES_SESSION_PLATFORM"] = "telegram"
+    assert await den.report() == "not_a_device"
+
+
+@pytest.mark.parametrize('enabled', ['0', '1'])
+def test_offered_only_while_recording_is_configured_and_silences_the_turn(monkeypatch, enabled):
+    monkeypatch.setenv('HERMES_VOICE_DEBUG', '1')
+    monkeypatch.setenv('HERMES_CONVERSE_SERVER_RECORDING', enabled)
+    tools, hooks = {}, {}
+    register_tools(SimpleNamespace(register_tool=lambda *, name, **kw: tools.update({name: kw}),
+                                   register_hook=hooks.__setitem__), None)
+    assert tools["report_false_wake"]["check_fn"]() is (enabled == '1')
+    ids = dict(session_id="s", turn_id="t")
+    hooks["post_tool_call"](tool_name="report_false_wake", args={}, result='{"result": "ok"}', **ids)
+    assert hooks["transform_llm_output"](response_text="(empty)", platform="converse", **ids) == "[SILENT]"

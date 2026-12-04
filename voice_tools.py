@@ -10,6 +10,8 @@ import time
 import uuid
 from typing import Any, Callable
 
+from . import _server_recording
+
 TOOLSET = "converse_voice"
 PLATFORMS = ("converse",)  # converse_voice defaults on for voice conversations only
 GLOBAL_TOOLSET = "converse_global"  # on everywhere: tools that work from any conversation
@@ -88,6 +90,15 @@ SCHEMAS = {
                         "only when the person says they are done (\"that's all\", \"good night\"), "
                         "never just because a request is finished: they may add to it."),
         "parameters": {"type": "object", "properties": {}},
+    },
+    "report_false_wake": {
+        "name": "report_false_wake",
+        "description": (
+            "Voice devices only. Debugging: record that this device woke by mistake. Call it when the person "
+            "says they did not call you, or what the wake captured was plainly not meant for you. It also does "
+            "what standby does. When the result is ok, say nothing."),
+        "parameters": {"type": "object", "properties": {
+            "reason": {"type": "string", "description": "Why the wake was false, in a few words."}}},
     },
     "no_barge_in": {
         "name": "no_barge_in",
@@ -187,6 +198,18 @@ def make_handlers(hub: Any) -> dict[str, Callable[..., Any]]:
             attachment.session.unmute()
         return _result("ok")
 
+    def report_false_wake(args: dict, **kw: Any) -> str:
+        error, attachment = device()
+        if attachment is None:
+            return _result(error)
+        reason = args.get("reason")
+        result = attachment.session.report_false_wake(
+            attachment.conversation_id, reason if isinstance(reason, str) else "")
+        if result != "ok":
+            return _result(result)
+        speak_this({"text": ""})  # nothing is spoken over the sample
+        return standby({})
+
     def no_barge_in(args: dict, **kw: Any) -> str:
         error, attachment = device()
         if attachment is None:
@@ -251,7 +274,7 @@ def make_handlers(hub: Any) -> dict[str, Callable[..., Any]]:
 
     return {"announce": announce, "speak_this": speak_this, "play_tone": play_tone, "standby": standby,
             "no_barge_in": no_barge_in, "command": command, "client_diagnostics": client_diagnostics,
-            "set_wake_word": set_wake_word, "controls": controls}
+            "set_wake_word": set_wake_word, "controls": controls, "report_false_wake": report_false_wake}
 
 
 def register_converse_tool(ctx: Any, **kw: Any) -> None:
@@ -274,6 +297,8 @@ def register_tools(ctx: Any, hub: Any) -> None:
         if name == "announce":
             ctx.register_tool(toolset=GLOBAL_TOOLSET, **kw)
         else:
+            if name == "report_false_wake":
+                kw["check_fn"] = _server_recording._enabled  # offered only while recording is configured
             register_converse_tool(ctx, **kw)
 
     # Hermes turns an empty model response into a warning before the adapter sees it. Keep the
@@ -283,7 +308,11 @@ def register_tools(ctx: Any, hub: Any) -> None:
     lock = threading.Lock()
 
     def post_tool_call(*, tool_name=None, args=None, result=None, session_id=None, turn_id=None, **kw):
-        if tool_name != "speak_this" or not session_id or not turn_id or not isinstance(args, dict):
+        if tool_name == "report_false_wake":
+            args = {"text": ""}  # an accepted report silences the turn, as speak_this("") does
+        elif tool_name != "speak_this":
+            return
+        if not session_id or not turn_id or not isinstance(args, dict):
             return
         try:
             value = json.loads(result) if isinstance(result, str) else result
