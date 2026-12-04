@@ -564,13 +564,13 @@ before live frames, that whole turn and every later one arrive display-only:
 
 Replace what is displayed for a replayed turn, so the cursor's turn gains a reply
 it lacked and repeating a replay duplicates nothing; append later turns. Without
-a cursor, receive the most recent 20 turns.
+a cursor, receive the most recent 100 turns.
 
 | `ready.new_session` | Meaning | Action |
 |---|---|---|
 | `false` | `after` is a turn of this conversation. | Apply the replay. |
-| `true`, answering `start` | `after` is not a turn of this conversation; the latest 20 turns follow. | Clear the view and cursor first. |
-| `true`, on an open socket | The conversation changed, by `new` or elsewhere; its latest 20 turns follow. | Clear the view and cursor first. |
+| `true`, answering `start` | `after` is not a turn of this conversation; the latest 100 turns follow. | Clear the view and cursor first. |
+| `true`, on an open socket | The conversation changed, by `new` or elsewhere; its latest 100 turns follow. | Clear the view and cursor first. |
 
 Replayed replies contain their whole text, even if interrupted or never
 played because the device was away. Silent replies are absent. Replay never
