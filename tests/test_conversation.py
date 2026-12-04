@@ -79,6 +79,7 @@ async def test_server_output_preserves_listening_exchange_unless_explicit_standb
         assert (await publish(client, cid, event_id='explicit', next_action='standby')).status == 202
         end, _ = await _collect_turn(ws)
         assert end[-1]['next_action'] == 'standby'
+        await ws.send_json({'type': 'state', 'turn_id': end[-1]['turn_id'], 'state': 'standby'})  # as a device does
         assert (await publish(client, cid, event_id='idle-again')).status == 202
         idle, _ = await _collect_turn(ws)
         assert idle[-1]['next_action'] == 'standby'

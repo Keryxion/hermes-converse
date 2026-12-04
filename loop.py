@@ -493,6 +493,7 @@ class ConverseSession:
         # the barge-in counters of the reply being played, and how its playback tail ended.
         self._claim_id: Optional[str] = None
         self._exchange_listening = False
+        self._reported_standby = False  # the device's latest report during this turn
         self._claim_granted = False
         self._claim_used = False
         self._turn_trace: Optional[tuple[str, Any]] = None
@@ -650,6 +651,14 @@ class ConverseSession:
         self._exchange_listening = False
 
     @_session_state
+    def device_state(self, state: Any) -> None:
+        """The device's own `state` report: it may have gone to standby by itself (the quiet
+        threshold, Stop) or opened its microphone (Talk). Other states do not say which."""
+        if state in ("listening", "standby", "idle"):
+            self._exchange_listening = state == "listening"
+            self._reported_standby = state != "listening"
+
+    @_session_state
     def output_next_action(self, requested: Optional[str]) -> str:
         """An unsolicited reply must not end an exchange already listening for follow-ups."""
         return requested or ("listen" if self._exchange_listening else "standby")
@@ -661,7 +670,8 @@ class ConverseSession:
 
     @_session_state
     def record_next_action(self, action: str) -> None:
-        self._exchange_listening = action == "listen"
+        # An ordinary ending's `listen` is not sent, so it cannot reopen a mic the device closed.
+        self._exchange_listening = action == "listen" and not self._reported_standby
 
     @_session_state
     def take_barge_summary(self, turn_id: str) -> dict[str, Any]:
@@ -1066,6 +1076,7 @@ class ConverseSession:
         if self._active_turn_id != turn_id or not self._turn_active.is_set():
             self._generation += 1
         self._active_turn_id = turn_id
+        self._reported_standby = False
         self._tts_stop = tts_stop
         self._interrupt_callback = on_interrupt
         self._turn_active.set()
