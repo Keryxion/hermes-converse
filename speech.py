@@ -118,6 +118,13 @@ def sentence_chunker() -> Any:
     return SentenceChunker()
 
 
+def flush_sentences(chunker: Any) -> list[str]:
+    """``chunker.flush()`` keeping the tail's surrounding whitespace, which it strips: the
+    transcript shows the reply's own line breaks."""
+    lead, trail = re.match(r"\s*", chunker.buf).group(), re.search(r"\s*\Z", chunker.buf).group()
+    return [lead + sentence + trail for sentence in chunker.flush()]
+
+
 def sentence_boundary_re() -> Any:
     from tools.tts_streaming import SENTENCE_BOUNDARY_RE
 

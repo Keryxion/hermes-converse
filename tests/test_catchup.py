@@ -205,3 +205,10 @@ async def test_relay_drops_encoding_finished_for_replaced_socket(monkeypatch, ki
     assert old_frames == new_frames == []
     await relay.send_bytes(b'pcm')
     assert new_frames == [b'new-format']
+
+
+def test_replay_keeps_line_breaks_within_and_between_messages():
+    rows = [{"id": 1, "role": "user", "content": "List them"},
+            {"id": 2, "role": "assistant", "content": "Checking."},
+            {"id": 3, "role": "assistant", "content": "Found:\n\n- one\n- two"}]
+    assert replay_frames(rows, None)[1]["text"] == "Checking.\n\nFound:\n\n- one\n- two"

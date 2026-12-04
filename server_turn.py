@@ -23,4 +23,4 @@ class ServerTurn:
 
     def reply(self, final: str) -> str:
         """What the device says: the reply, or only what speak_this gave once it was called."""
-        return "\n".join(self.spoken) if self.exclusive else final
+        return "\n\n".join(self.spoken) if self.exclusive else final

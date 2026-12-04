@@ -77,6 +77,7 @@ class _VoiceTurn:
     streamed: str = ""  # the current model response's text already handed to TTS
     earlier: str = ""  # the last model response that carried text, once another has started
     exclusive: bool = False  # speak_this was called: only its text is spoken
+    paragraph: bool = False  # a new model response: break the line before its first delta
     standby: bool = False  # the agent called standby
     mute: bool = False  # the agent called mute
     tool_calls: int = 0
@@ -446,6 +447,7 @@ class ConverseAdapter(BasePlatformAdapter):
             turn.progress_at = time.monotonic()
             if turn.streamed.strip():
                 turn.earlier = turn.streamed
+                turn.paragraph = not turn.skip_stream  # nothing to part from if that one was skipped
             turn.streamed = ""
             turn.skip_stream = False
 
@@ -460,6 +462,9 @@ class ConverseAdapter(BasePlatformAdapter):
             return
         turn.streamed += delta
         if not turn.skip_stream:
+            if turn.paragraph:
+                turn.paragraph = False
+                turn.on_delta("\n\n")
             turn.on_delta(delta)
 
     def on_tool_call(self, *, session_id=None, **_: Any) -> None:
@@ -572,7 +577,7 @@ class GatewayTurns:
                 # if Hermes admits it as one.
                 earlier.barged = False
                 earlier.on_delta = on_delta
-                earlier.skip_stream = True
+                earlier.skip_stream, earlier.paragraph = True, False
                 earlier.after = turn
                 self._following = earlier
             else:

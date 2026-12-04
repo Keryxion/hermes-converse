@@ -1561,8 +1561,9 @@ async def drive_converse_turns(
         turn = d.turn
         if turn is None:
             return
-        text = "" if turn.transient else "".join(turn.reply_parts).strip()
-        if text.upper() == "[SILENT]":
+        # Trailing whitespace stays: the pieces that follow are appended to this.
+        text = "" if turn.transient else "".join(turn.reply_parts).lstrip()
+        if text.strip().upper() in ("", "[SILENT]"):
             text = ""
         # Text so far is in the snapshot: none of it is spoken after this (contract, section 4).
         turn.shown = [text] if text else []
@@ -1853,7 +1854,7 @@ async def _run_turn(d: _Driver, turn: _Turn, tt: Any) -> str:
     if d.message_ids is not None and turn.shown and completed:
         # A server-started reply is a message too: find it by what it said.
         turn.assistant_id = await (d.message_ids.assistant_id(turn.turn_id) if turn.agent_started
-                                   else d.message_ids.output_id(" ".join(turn.shown)))
+                                   else d.message_ids.output_id("".join(turn.shown)))
     if d.transcripts and turn.shown and turn.assistant_id is not None:
         # The reply went out a piece at a time before its audio; this completes it.
         await d.send_json({"type": "transcript", "message_id": turn.assistant_id, "role": "assistant",
@@ -1980,7 +1981,7 @@ async def _reply_sentences(d: _Driver, turn: _Turn) -> AsyncIterator[str]:
             if not buffered or ("<think" in chunker.buf and "</think>" not in chunker.buf):
                 continue
             if buffered.endswith((".", "!", "?", "…", ":")) or idle_polls >= IDLE_POLLS_TO_FLUSH:
-                for sentence in chunker.flush():
+                for sentence in speech.flush_sentences(chunker):
                     yield sentence
             continue
         idle_polls = 0
@@ -1996,12 +1997,12 @@ async def _reply_sentences(d: _Driver, turn: _Turn) -> AsyncIterator[str]:
                 return
             continue
         if isinstance(delta, Aside):
-            for sentence in chunker.flush():
+            for sentence in speech.flush_sentences(chunker):
                 yield sentence
             yield delta
             continue
         if delta is None:
-            for sentence in chunker.flush():
+            for sentence in speech.flush_sentences(chunker):
                 yield sentence
             return
         for sentence in chunker.feed(delta):
@@ -2021,15 +2022,15 @@ async def _produce_speech(d: _Driver, turn: _Turn) -> None:
             if isinstance(sentence, Tone):
                 tone += tone_pcm(sentence.name, d.synth.sample_rate)
                 continue
-            text = str(sentence).strip()
-            if not text or text.upper() == "[SILENT]":  # Hermes's say-nothing reply
+            text = str(sentence)
+            if text.strip().upper() in ("", "[SILENT]"):  # Hermes's say-nothing reply
                 continue
-            # The transcript carries the reply as written, links and all; only what goes to the
-            # synthesizer is cleaned, because a URL read aloud is noise.
+            # The transcript carries the reply as written, links, line breaks and all (a client
+            # appends the pieces unchanged); only what goes to the synthesizer is cleaned, because a URL read aloud is noise.
             frame = None
             if not (turn.transient or isinstance(sentence, Aside)):
                 frame = {"type": "transcript", "role": "assistant", "turn_id": turn.turn_id,
-                         "text": text if not turn.shown else " " + text}
+                         "text": text if turn.shown else text.lstrip()}
                 turn.shown.append(frame["text"])
             turn.ns.setdefault("first_sentence", time.time_ns())
             cleaned = speech.strip_markdown(sentence)
