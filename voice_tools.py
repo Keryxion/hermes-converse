@@ -337,6 +337,8 @@ def register_tools(ctx: Any, hub: Any) -> None:
         with lock:
             silent_turns.pop((session_id, turn_id), None)
 
-    ctx.register_hook("post_tool_call", post_tool_call)
-    ctx.register_hook("transform_llm_output", transform_llm_output)
-    ctx.register_hook("on_session_end", on_session_end)
+    register_hook = getattr(ctx, "register_hook", None)
+    if register_hook is not None:
+        register_hook("post_tool_call", post_tool_call)
+        register_hook("transform_llm_output", transform_llm_output)
+        register_hook("on_session_end", on_session_end)
