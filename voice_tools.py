@@ -182,7 +182,7 @@ def make_handlers(hub: Any) -> dict[str, Callable[..., Any]]:
         server_turn = server_turn_of(attachment)
         turn = server_turn or turn_of(attachment)
         if turn is not None:
-            turn.standby, turn.mute = True, False
+            turn.standby = True
         if server_turn is None:
             attachment.session.unmute()
         return _result("ok")

@@ -217,7 +217,7 @@ def tools(monkeypatch):
 
 
 def test_tools_hold_the_microphone_from_the_call(tools):
-    tools.hub.gateway._turns["den"] = SimpleNamespace(standby=False, mute=False)
+    tools.hub.gateway._turns["den"] = SimpleNamespace(standby=False)
     assert tools.call("no_barge_in") == {"result": "ok"}
     assert tools.call("standby") == {"result": "ok"}
     assert tools.calls == [('ignore', False), ('unmute',)]

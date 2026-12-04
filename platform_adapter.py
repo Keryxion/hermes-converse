@@ -79,7 +79,6 @@ class _VoiceTurn:
     exclusive: bool = False  # speak_this was called: only its text is spoken
     paragraph: bool = False  # a new model response: break the line before its first delta
     standby: bool = False  # the agent called standby
-    mute: bool = False  # the agent called mute
     tool_calls: int = 0
     reasoning_tokens: Optional[int] = None
     progress_at: float = 0.0  # monotonic time the agent last did anything
@@ -354,15 +353,14 @@ class ConverseAdapter(BasePlatformAdapter):
             return SendResult(success=True, message_id=uuid.uuid4().hex)  # status text, not speech
         server_turn = self._server_turns.get(chat_id)
         text = (server_turn.reply(content or "") if server_turn is not None else content or "").strip()
-        next_action = (None if server_turn is None else "mute" if server_turn.mute
-                       else "standby" if server_turn.standby else None)
+        next_action = "standby" if server_turn is not None and server_turn.standby else None
         no_barge_in = server_turn is not None and server_turn.no_barge_in
         after_playback = server_turn.after_playback if server_turn is not None else None
         if not text or text.upper() == SILENT:
             if next_action is None and not no_barge_in and after_playback is None:
                 return SendResult(success=True, message_id=uuid.uuid4().hex)
             # A silent server-started turn still ends: its `turn_done` carries what the turn
-            # asked for, and `mute`/`no_barge_in` hold for it as for a spoken one.
+            # asked for, and `no_barge_in` holds for it as for a spoken one.
             text = ""
         event_id = f"send:{uuid.uuid4().hex}"
         status = self._hub.publish(chat_id, text, event_id, expires_at=time.time() + OUTPUT_TTL,
@@ -537,10 +535,6 @@ class GatewayTurns:
     @property
     def standby(self) -> bool:
         return any(t is not None and t.standby for t in (self._following, self._turn))
-
-    @property
-    def mute(self) -> bool:
-        return any(t is not None and t.mute for t in (self._following, self._turn))
 
     @property
     def reasoning_tokens(self) -> Optional[int]:

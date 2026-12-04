@@ -64,7 +64,7 @@ Local diagnostic frames describe boundaries explicitly:
 | `transcript` | `turn_id`, `role`, `text`: user text or assistant pieces. User frames include `activation.kind` and `activation.claim_id`. |
 
 `turn_finished.outcome` is `completed`, `barged`, `cancelled`, `timed_out`, or `error`.
-`next_action` is `listen`, `standby`, or `mute`. `server` frames include `speaking`,
+`next_action` is `listen` or `standby`. `server` frames include `speaking`,
 `interrupted`, and `turn_done` with their `turn_id`. Prefer diagnostic transcripts
 instead of also appending the wire transcript copies. Capture and turn intervals can overlap.
 `vad` and `arbitration` diagnostics preserve detector and election details.
