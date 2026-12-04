@@ -590,10 +590,10 @@ request runs again, the new reply has a new turn ID and no intervening user
 transcript: replace its interrupted reply. With a new user transcript, keep
 the old reply marked interrupted instead.
 
-Text is the spoken reply with Markdown removed, or `speak_this` text. Interrupted
-live pieces stop where speech preparation stopped; retain interruption/error
-status. Text describes prepared speech, not measured hearing. Never send reasoning,
-tool payloads, credentials, or internal errors.
+Text is the reply, or `speak_this` text, with its Markdown and links kept; only
+speech drops them. Interrupted live pieces stop where speech preparation stopped;
+retain interruption/error status. Text describes prepared speech, not measured
+hearing. Never send reasoning, tool payloads, credentials, or internal errors.
 
 ### Catching up
 
@@ -609,7 +609,7 @@ every connection. When `start` includes `after`, `ready.new_session` tells wheth
 it belongs to this conversation: false means append; true means clear the view
 and cursor before showing replay. A brand-new conversation replays nothing.
 
-Replayed replies contain their whole spoken text, even if interrupted or never
+Replayed replies contain their whole text, even if interrupted or never
 played because the device was away. Replace existing pieces for that turn.
 Silent replies are absent. Replay never starts a turn, timer, audio, request,
 or microphone activation. A turn outlives disconnect; completed-away replies

@@ -573,11 +573,11 @@ origin ID and strip metadata/wrappers from live and replayed text. With
 privacy.redact_pii, hashed origin IDs prevent this lookup and yield no transcript.
 
 Replay only user/assistant messages, including compacted messages still retained.
-Derive spoken assistant text from stored reply/speak_this content, not synthesized
-audio; silent replies are absent. Replay after ready and before live output:
-the most recent 100 messages after a valid cursor, otherwise the latest 20, in
-chronological order. Report cursor validity in ready.new_session when after was
-supplied.
+Take assistant text, Markdown and links included, from stored reply/speak_this
+content, not synthesized audio; silent replies are absent. Replay after ready and
+before live output: the most recent 100 messages after a valid cursor, otherwise
+the latest 20, in chronological order. Report cursor validity in
+ready.new_session when after was supplied.
 
 ### A turn running at reconnect
 
