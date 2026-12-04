@@ -272,11 +272,10 @@ labels are unique within that profile. Authenticate with the API-server key
 before conversation access; names are routing labels, not credentials, and
 key-sharing clients share the access boundary.
 
-Use the client spec's name normalization, title, and start validation. A same-name
-replacement closes the old socket `4409 attachment_replaced` and takes over the
-running turn. Fence old attachment callbacks; closing a socket alone does not
-prove its speaker is silent. Supply trusted source-device context to tools;
-transcript text cannot choose that identity.
+A same-name replacement closes the old socket `4409 attachment_replaced` and
+takes over the running turn. Fence old attachment callbacks; closing a socket
+alone does not prove its speaker is silent. Supply trusted source-device context
+to tools; transcript text cannot choose that identity.
 
 Hermes owns conversation history, deletion recovery, compression, and retention.
 Use its existing APIs rather than a second conversation store or compactor.
@@ -288,6 +287,48 @@ bookkeeping when needed.
 Prompt both names, routing identity, proactive output, and the requirement for
 successful tool receipts before confirming countdowns/reminders. Prompt guidance
 cannot override a scheduling tool's refusal.
+
+### What `start` accepts
+
+Names are strings of at most 98 characters as sent, without control characters.
+Trim them, collapse internal whitespace, and apply Unicode NFC. Normalized
+spellings identify the same device; `ready` returns the names in use.
+The listener determines the Hermes profile.
+
+| Input | Result |
+|---|---|
+| No first frame within 5 s; binary; invalid/non-object JSON; `type` other than `start` | `4400 bad_start`. |
+| Missing, non-string, blank, overlong, or control-containing name; combined title over 100 characters | `4400 bad_start`. |
+| Any `profile`, `name`, `conversation`, or `conversation_id` field | `4400 bad_start`. No profile-prefixed route exists. |
+| Unknown `audio_format`, or an Opus rate the client spec does not list | `4400 bad_start`. |
+| PCM16 rate outside 8000–48000 | Clamp to nearest limit. |
+| PCM16 rate that is not an integer | Use default. |
+| Non-numeric or non-positive `quiet_interval` | Disable `quiet`. |
+| `quiet_interval` above 3600 | Use 3600. |
+| `transcripts` or `models` other than `true` | Use false. |
+| Non-string `after` | Treat as absent. |
+| `after` outside this conversation | `new_session: true`. |
+| Other fields | Ignore. |
+
+### What a control frame accepts
+
+Unusable controls never close the socket; invalid Opus audio does.
+
+| Input | Result |
+|---|---|
+| Invalid JSON, non-object JSON, unknown `type` | Ignore. |
+| Stale targeted `cancel` | Ignore. Missing or null `turn_id` is untargeted. |
+| Non-Boolean `endpointing.on` | Ignore `on`; a true `commit` still applies. |
+| `endpointing.commit` other than `true` | No commit; a Boolean `on` still applies. |
+| Missing/non-string/unknown `countdown_id`, or neither `ringing: true` nor `ended: true` | Ignore. |
+| Non-string or trimmed-empty `say.text` | Ignore; otherwise trim and speak at most 400 characters. |
+| Missing, non-string, or trimmed-empty `typed.text` | Ignore; otherwise trim. |
+| Stale, duplicate, or unoffered `approval_response` | Ignore. |
+| `heard`, whatever its contents | Record; no answering frame, except under `no_barge_in`. |
+| Unsolicited or late `client_diagnostics` | Ignore. |
+| `wake` without nonempty string `claim_id` and `wake_word` | `{"type":"error","error":"bad_wake"}`. |
+| Invalid command name or arguments | A `command` error. |
+| Malformed, non-mono, or non-20-ms Opus | Close `4400 bad_audio`. |
 
 ## Wake words
 
@@ -397,7 +438,7 @@ independent of the wake phrase.
 | Setting | Default | Meaning |
 |---|---|---|
 | `arbitrate_enabled` | false | Disabled selection grants each valid claim immediately. |
-| `arbitrate_policy` | `wake_signal` | Rank confidence, volume, detection time, then arrival order. |
+| `arbitrate_policy` | `wake_signal` | Rank confidence, volume, detection time, then arrival order; a missing signal ranks behind a present one. |
 | `arbitrate_wake_window_seconds` | 0.75 | Collect same-phrase claims by server arrival time. |
 | `arbitrate_device_id` | none | Optional label prefix; append a unique socket ID for distinct candidates. |
 
