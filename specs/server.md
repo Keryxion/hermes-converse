@@ -242,8 +242,6 @@ Tail interruption replaces pending completion as specified in the client contrac
 
 Count tool starts and provider-reported reasoning tokens, not estimates or
 reasoning previews. Emit thinking every 5 s until terminal output/disconnect.
-End a turn after `turn_timeout_seconds` (default 120) without progress: a tool-call
-start or finish, a model call, reply text or audio, or a pending approval.
 Send transcript pieces on speech submission without delaying PCM. Generated
 text, transmitted PCM, and client drain are distinct; never describe them to the
 agent as proof the person heard the reply.
