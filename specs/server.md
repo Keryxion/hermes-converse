@@ -628,7 +628,7 @@ Replay only user/assistant messages, including compacted messages still retained
 Take assistant text, Markdown and links included, from stored reply/speak_this
 content, not synthesized audio; silent replies are absent. Replay after ready and
 before live output, oldest first and never splitting a turn: the turn named by a
-valid `after` and every later turn, otherwise the latest 20 turns. When after
+valid `after` and every later turn, otherwise the latest 100 turns. When after
 was supplied, set ready.new_session false if it names a turn of this
 conversation and true otherwise.
 
