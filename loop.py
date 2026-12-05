@@ -487,6 +487,7 @@ class ConverseSession:
         self._diagnostic_recordings = set()
         self._wake_word: Optional[str] = None  # of the latest granted claim
         self._wake_capture: Optional[dict] = None  # the latest capture a wake opened
+        self._wake_report_deadline: Optional[float] = None
         self.session_id = uuid.uuid4().hex  # echoed in `ready`, joinable across client/server traces
         self.device_name: Optional[str] = None  # trace only; set by the route
         # Trace bookkeeping: the wake claim the current exchange belongs to, the live turn trace,
@@ -646,6 +647,8 @@ class ConverseSession:
 
     @_session_state
     def end_exchange(self) -> None:
+        if self._wake_capture is not None and self._wake_report_deadline is None:
+            self._wake_report_deadline = time.monotonic() + 30
         self._claim_id, self._claim_granted, self._claim_used = None, False, False
         self._exchange_listening = False
 
@@ -765,6 +768,8 @@ class ConverseSession:
         self._mic = None  # a new activation is the person's, whatever the last turn asked for
         self._wake_pending = True
         if claim_id is not None and claim_id == self._claim_id:
+            self._wake_capture = None
+            self._wake_report_deadline = None
             self._claim_granted, self._wake_word = True, wake_word
 
     # ── input task ──
@@ -928,6 +933,7 @@ class ConverseSession:
                 if wake:
                     self._wake_capture = {"capture_id": recorder.capture_id, "claim_id": self._claim_id,
                                           "wake_word": self._wake_word}
+                    self._wake_report_deadline = None
                 # Latch capture ownership BEFORE cancellation can finalize the old turn.
                 if self._tail_active:
                     self._interrupt_tail()
@@ -949,8 +955,8 @@ class ConverseSession:
             if not any(r._queue is not None and not r._disarmed for r in self._diagnostic_recordings):
                 return "recording_off"
             wake = self._wake_capture
-            # The claim id outlives follow-ups and is replaced or cleared when the exchange ends.
-            if wake is None or wake["claim_id"] is None or wake["claim_id"] != self._claim_id:
+            if (wake is None or wake["claim_id"] is None or
+                    (self._wake_report_deadline is not None and time.monotonic() >= self._wake_report_deadline)):
                 return "no_wake"
             frame = {"type": "false_wake", **wake, "turn_id": self._active_turn_id,
                      "device_name": self.device_name, "conversation_id": conversation_id, "reason": reason}
