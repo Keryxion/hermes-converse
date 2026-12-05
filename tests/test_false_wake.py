@@ -82,13 +82,13 @@ async def test_without_a_recording_nothing_happens(den):
 
 
 @pytest.mark.parametrize("woke,then", [
-    (False, lambda s: None), (True, lambda s: s.end_exchange()), (True, lambda s: s.note_claim("w2"))])
+    (False, lambda s: None), (True, lambda s: wake(s, "w2"))])
 async def test_only_a_wake_of_the_current_exchange_is_reported(den, tmp_path, monkeypatch, woke, then):
     configure(monkeypatch, tmp_path)
     recorder = recording.ServerRecording(den.session)
     den.session.start()
     try:
-        if woke:  # its exchange then ends or is replaced
+        if woke:
             wake(den.session)
         await heard(den.session)
         then(den.session)
@@ -106,13 +106,60 @@ async def test_other_platforms_cannot_report(den):
 
 
 @pytest.mark.parametrize('enabled', ['0', '1'])
-def test_offered_only_while_recording_is_configured_and_silences_the_turn(monkeypatch, enabled):
+def test_offered_regardless_of_recording_and_silences_the_turn(monkeypatch, enabled):
     monkeypatch.setenv('HERMES_VOICE_DEBUG', '1')
     monkeypatch.setenv('HERMES_CONVERSE_SERVER_RECORDING', enabled)
     tools, hooks = {}, {}
     register_tools(SimpleNamespace(register_tool=lambda *, name, **kw: tools.update({name: kw}),
                                    register_hook=hooks.__setitem__), None)
-    assert tools["report_false_wake"]["check_fn"]() is (enabled == '1')
+    assert "check_fn" not in tools["report_false_wake"]
     ids = dict(session_id="s", turn_id="t")
     hooks["post_tool_call"](tool_name="report_false_wake", args={}, result='{"result": "ok"}', **ids)
     assert hooks["transform_llm_output"](response_text="(empty)", platform="converse", **ids) == "[SILENT]"
+
+
+async def test_report_after_exchange_ends_and_recording_closes(den, tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    recorder = recording.ServerRecording(den.session)
+    den.session.start()
+    try:
+        wake(den.session)
+        await heard(den.session, recorder.audio)
+        recorder.diagnostic({'type': 'turn_started', 'turn_id': 'first',
+                             'capture_id': den.session._wake_capture['capture_id']})
+        recorder.diagnostic({'type': 'turn_finished', 'turn_id': 'first', 'next_action': 'standby'})
+        den.session.end_exchange()
+        async with asyncio.timeout(5):
+            while not any('recording_ended' in path.read_text() for path in recording.ROOT.glob('*.jsonl')):
+                await asyncio.sleep(0.01)
+        await heard(den.session, recorder.audio)
+        den.session.begin_turn('followup', tts_stop=SimpleNamespace(is_set=lambda: False),
+                               on_interrupt=lambda run: None)
+        assert await den.report(reason='television') == 'ok'
+    finally:
+        den.session.stop()
+        recorder.close()
+        await recorder.wait_closed()
+    timelines = [[json.loads(line) for line in path.read_text().splitlines()]
+                 for path in recording.ROOT.glob('*.jsonl')]
+    assert len(timelines) == 2
+    frames = [event['frame'] for timeline in timelines for event in timeline if event['event'] == 'diagnostic']
+    wake_capture = next(f for f in frames if f['type'] == 'capture_started' and f['wake'])
+    report = next(f for f in frames if f['type'] == 'false_wake')
+    assert report['capture_id'] == wake_capture['capture_id']
+
+
+async def test_recent_wake_expires(den, tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    recorder = recording.ServerRecording(den.session)
+    den.session.start()
+    try:
+        wake(den.session)
+        await heard(den.session)
+        den.session.end_exchange()
+        den.session._wake_report_deadline = 0
+        assert await den.report() == 'no_wake'
+    finally:
+        den.session.stop()
+        recorder.close()
+        await recorder.wait_closed()

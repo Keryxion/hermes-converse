@@ -10,8 +10,6 @@ import time
 import uuid
 from typing import Any, Callable
 
-from . import _server_recording
-
 TOOLSET = "converse_voice"
 PLATFORMS = ("converse",)  # converse_voice defaults on for voice conversations only
 GLOBAL_TOOLSET = "converse_global"  # on everywhere: tools that work from any conversation
@@ -297,8 +295,6 @@ def register_tools(ctx: Any, hub: Any) -> None:
         if name == "announce":
             ctx.register_tool(toolset=GLOBAL_TOOLSET, **kw)
         else:
-            if name == "report_false_wake":
-                kw["check_fn"] = _server_recording._enabled  # offered only while recording is configured
             register_converse_tool(ctx, **kw)
 
     # Hermes turns an empty model response into a warning before the adapter sees it. Keep the
