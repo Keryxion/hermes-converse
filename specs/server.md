@@ -707,11 +707,11 @@ and queue nothing.
 
 ### `report_false_wake`
 
-A debugging tool, offered only while [diagnostic recording](recordings.md) is
-configured. It records a `false_wake` event for the capture the current wake
-opened, also when called in a follow-up, then silences the turn as an empty
-`speak_this` does and acts as `standby`. Results are ok, recording_off (nothing
-is recording this device), no_wake (no wake opened this exchange),
+A debugging tool for [diagnostic recording](recordings.md). It records a
+`false_wake` event for the most recent granted wake's capture, including in a
+follow-up and for 30 seconds after the exchange ends, until another wake is
+granted. It silences the turn as an empty `speak_this` does and acts as `standby`.
+Results are ok, recording_off (nothing is recording this device), no_wake (no recent wake capture),
 not_a_device, or not_attached. Only ok has any effect.
 
 ### `controls`

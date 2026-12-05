@@ -391,7 +391,8 @@ class _ConversationFiles(_Files):
             frame = {}
         kind, tid, cid = frame.get('type'), frame.get('turn_id'), frame.get('capture_id')
         direction = item.get('event') if isinstance(item, dict) else None
-        if (tid and tid in self.closed_turns) or (cid and cid in self.closed_captures):
+        if ((tid and tid in self.closed_turns) or
+                (cid and cid in self.closed_captures and kind != 'false_wake')):
             return True  # a late report from an already-closed conversation
         wake = direction == 'client' and kind in ('wake', 'heard')
         capture = direction == 'diagnostic' and kind == 'capture_started'
