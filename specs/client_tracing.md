@@ -1,60 +1,55 @@
 # Arya client tracing
 
-Optional client tracing records decision arrival and device behavior alongside
-[server tracing](server_tracing.md). It is off unless enabled; protocol behavior
-is independent of tracing.
+All iOS, macOS, ESP32 and Echo clients record and export diagnostics as standard
+behavior without client-side collector configuration. Voice behavior is independent
+of tracing; see [server tracing](server_tracing.md).
 
-## What to record
+## Records
 
-One record for each wake claim the client sends, and one for each turn. A
-record is a span or an event; either is fine if it carries the attributes
-below.
+A record is a timestamped span or event. Include `device_name`, `session.id`
+(the `ready.session_id` once available), `turn_id` and `claim_id` when known.
+Set resource `client.kind` to `ios`, `macos`, `esp32` or `echo`. Match turns by
+`turn_id` and attach to frame `traceparent` when supplied. Preserve the claim
+through follow-ups and barge-in. A timeout does not prove server receipt.
 
 | Record | Attributes |
 |---|---|
-| Connection | `device_name`, `session.id`, how long connecting took, and why it ended: the close code, or that it was lost |
-| Wake claim | `device_name`, `session.id`, `claim_id`, `wake_word`, `wake.outcome` |
-| Turn | `device_name`, `session.id`, `turn_id`, and the `claim_id` of the wake that started the exchange, if one did. An exchange runs from a granted or timed-out wake until the device next returns to standby. |
-| Playback | `turn_id`, when the first reply audio played, when the last did, and when the state left `speaking` |
+| Connection | Connecting duration and close code or loss reason |
+| Wake claim | `wake_word`, `wake.outcome`, duration, and abandonment reason if any |
+| Turn | `turn_id` and initiating `claim_id` if any; an exchange runs from granted or timed-out wake to standby |
+| Playback | `turn_id`, first and last reply audio playback, and when state left `speaking` |
+| `quiet.received` | Received `quiet_seconds`, configured stop threshold (0 means off), listening phase, completed-turn eligibility, and stop or ignore decision with bounded reason |
+| `state.changed` | Previous and new client state, bounded cause, and listening/activation intent |
+| `reply.status_requested` | `turn_id`, `status` (`replying`, `complete`, `interrupted`, or `error`), bounded `reason`, `playback.active` and `playback.drained` |
+| `reply.status_displayed` | `turn_id`, `requested` and `displayed` status after the transcript model applies it (`none` if no row exists) |
 
-For a client that displays assistant reply status, record status changes so a
-false `Interrupted` label can be compared with playback for the same `turn_id`:
-
-| Event | Attributes |
-|---|---|
-| `reply.status_requested` | `turn_id`, `status` (`replying`, `complete`, `interrupted`, or `error`), `reason` (the frame or local action that requested it), `playback.active` (whether speaker audio was still queued or playing), and `playback.drained` (whether playback for this turn finished) |
-| `reply.status_displayed` | `turn_id`, `requested` status, and `displayed` status after the transcript model applies it (`none` if no reply row exists) |
-
+Record each quiet frame at its decision boundary, including ignored frames, and
+state changes where applied. A state record is not proof of a rendered frame.
 Record requested status at the frame/action boundary and displayed status after
-updating the conversation, including when a prior interrupted label persists.
-Use bounded status/reason values. Drain records queue completion, not hearing.
+the model update, including retained interrupted labels. Drain records queue
+completion, not hearing. Do not infer silence from wall time.
 
-Set client.kind to macos, ios, echo, or esp32 on the resource. session.id is
-ready.session_id; combine it with claim_id to correlate server election records.
-A timeout does not prove server receipt. Match turns by turn_id and attach to
-frame traceparent when supplied. Preserve the claim through follow-ups/barge-in.
+## Claim outcome
 
-## The outcome of a claim
-
-Record exactly one `wake.outcome` for every claim sent. The record runs from
-sending the claim to its outcome, so its duration is how long resolution took.
+Record exactly one outcome per claim sent, from send to resolution:
 
 | `wake.outcome` | Meaning |
 |---|---|
-| `granted` | A matching `wake_grant` arrived before the deadline. |
-| `denied` | A matching `wake_deny` arrived before the deadline. |
-| `timeout` | No matching decision within 1000 ms. The client proceeded with the buffered activation, then live audio. |
-| `abandoned` | The client gave up first. `wake.reason` says why: `disconnected`, `cancelled`, `buffer_overflow`, or `bad_wake`. |
+| `granted` | Matching grant before the deadline |
+| `denied` | Matching denial before the deadline |
+| `timeout` | No matching decision within 1000 ms; proceed with buffered activation and live audio |
+| `abandoned` | Gave up first: `disconnected`, `cancelled`, `buffer_overflow`, or `bad_wake` |
 
-A decision that arrives late, or for another claim, does not change the
-outcome.
+Late or mismatched decisions do not change the outcome.
 
-## Export
+## Export and privacy
 
-- Off unless enabled. Use each platform's existing OTLP setting and collector
-  destination.
-- Asynchronous and bounded. When a queue is full, drop telemetry.
-- Tracing never delays audio or extends the 1000 ms deadline, whether the
-  collector is up or down.
-- Never export audio, transcripts, reply text, credentials, or hardware
-  identifiers.
+The connected Converse server supplies its collector destination through the
+existing authenticated connection. Clients use authenticated TLS to that collector;
+credentials never appear in URLs, traces or diagnostic reports. If discovery or
+export fails, keep only bounded local diagnostics and retry without blocking voice;
+never fall back to an unauthenticated or unrelated collector. Export is asynchronous
+and bounded; drop telemetry when the queue is full. Tracing never delays audio or
+wake decisions. Never export audio, transcripts, reply text, credentials or hardware
+identifiers. Device labels, session and turn IDs, timing and state are sensitive
+metadata; limit collector access and retention to operational diagnostics.
