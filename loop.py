@@ -578,12 +578,26 @@ class ConverseSession:
         self.answer_hook: Optional[Callable[[str], bool]] = None
         # Set when captured speech was taken as the answer; the next question clears it.
         self.answer_taken = False
+        # The driver drops the rest of the question's audio when the person talks over it.
+        self.on_question_cut: Optional[Callable[[], None]] = None
 
     def awaiting_answer(self) -> bool:
         """The turn is waiting on the person: an approval's question has played out and no answer
         has been taken yet."""
         return (self.answer_hook is not None and not self.answer_taken
                 and time.monotonic() >= self.playback_until + APPROVAL_LISTEN_GRACE_SECONDS)
+
+    @_session_state
+    def listening_reported(self, turn_id: str) -> None:
+        """The device reports `listening`. Before the server has said so, with an approval
+        question still going out or playing, the person pressed Talk to answer it: the rest of the
+        question is dropped and the answer is listened for now. The turn carries on."""
+        current = self._tail_turn_id if self._tail_active else self._active_turn_id
+        if self.answer_hook is None or self.answer_taken or turn_id != current or self.awaiting_answer():
+            return
+        if self.on_question_cut is not None:
+            self.on_question_cut()
+        self.playback_until = time.monotonic() - APPROVAL_LISTEN_GRACE_SECONDS
 
     # ── playback / barge-in coordination ──
     def playing(self) -> bool:
@@ -1612,6 +1626,13 @@ async def drive_converse_turns(
             task.add_done_callback(tail_notices.discard)
         loop.call_soon_threadsafe(start)
     session.on_tail_barge = tail_barge
+
+    def cut_question() -> None:
+        turn = d.turn
+        if turn is not None:  # as after a reconnect: audio prepared before this is not sent
+            turn.speech_epoch, turn.skipping, turn.respeak = turn.speech_epoch + 1, True, True
+
+    session.on_question_cut = cut_question
     tail_notices: set[asyncio.Task] = set()
 
     async def old_turn_closed() -> None:
@@ -2157,12 +2178,15 @@ async def _stream_reply(d: _Driver, turn: _Turn, turn_task: asyncio.Future) -> N
         if rate:
             # The first chunks go out at once; pacing starts only once the lead is reached.
             paced = d.loop.time()
-            while play_end - d.loop.time() > MAX_AUDIO_LEAD_SECONDS and not turn.tts_stop.is_set():
+            while (play_end - d.loop.time() > MAX_AUDIO_LEAD_SECONDS and not turn.tts_stop.is_set()
+                   and not turn.skipping):
                 await asyncio.sleep(min(AUDIO_PACE_STEP_SECONDS, play_end - d.loop.time() - MAX_AUDIO_LEAD_SECONDS))
             if deadline is not None:
                 deadline += d.loop.time() - paced  # waiting on playback is not a stalled run
             if turn.tts_stop.is_set():
                 break
+            if turn.skipping:  # cut while this chunk waited its turn
+                continue
             play_end = max(play_end, d.loop.time()) + len(chunk) / 2 / rate
             d.session.playback_until = play_end - d.loop.time() + time.monotonic()
         else:

@@ -200,9 +200,10 @@ speak its summary again.
 While pending, speech answers the approval instead of starting a new request.
 Do not classify the summary's echo as an answer. After question drain, listen
 without the playback echo gate or interruption threshold, so a quiet one-word yes
-works; send state listening. On answer send state thinking. Repeated questions
-return through speaking/listening. Speak no secrets; refusals say the action did
-not run. Neither model call adds conversation history.
+works; send state listening. A device's `state: listening` before then means
+Talk cut the question: drop its unsent audio and listen. On answer send state
+thinking. Repeated questions return through speaking/listening. Speak no secrets;
+refusals say the action did not run. Neither model call adds conversation history.
 
 ### Endpointing, completion, and recovery
 

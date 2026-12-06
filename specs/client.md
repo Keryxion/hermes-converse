@@ -425,6 +425,16 @@ Voice answers use microphone audio. State is speaking during the question,
 listening after drain, and thinking after an answer. Liveness continues without
 changing state. A repeated question follows the same sequence.
 
+Talk during the question answers it. Send no `cancel`: discard the question's
+audio, send microphone audio, and report:
+
+```json
+{"type":"state","turn_id":"turn-42","state":"listening"}
+```
+
+The turn stays open. The server sends no more of the question, sends `state`
+listening, and takes what is said as the answer. Held Talk works as usual.
+
 Screen clients show `summary`, `command`, and only the offered choices:
 
 | Choice | Button |
