@@ -78,13 +78,13 @@ A frame that is not a JSON object, or has no string `request_id`, is ignored.
 
 ### Forget
 
-Delete a disconnected device and all its Hermes conversations and history:
+With admin authentication, delete any disconnected device and all its Hermes history:
 ```json
 {"type":"forget","request_id":"11","device_name":"arya-test-run-42"}
 {"type":"result","request_id":"11","device_name":"arya-test-run-42"}
 ```
-This explicitly permits deleting ordinary devices too; it requires admin authentication.
-An absent device succeeds, so teardown can retry. An attached device returns `attached`.
+An attached device returns `attached`. An absent device succeeds only after verifying that
+no owned Hermes history remains; otherwise delete it or return `failed`. Teardown can retry.
 Success broadcasts `device_removed`; reconnecting creates a fresh identity and history.
 
 ### Announce

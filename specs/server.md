@@ -513,14 +513,14 @@ hourly, delete unattached devices older than 30 days and their conversation-rout
 Hermes sessions. Seed missing last_attached with now. Reconnecting after removal creates a new
 device and conversation. Broadcast device_removed for each deletion.
 
-Persist `temporary` in device settings (missing means false); echo true in `ready`. Use the same
-startup/hourly sweep for temporary devices disconnected for one hour. Expiry and admin
-[forget](admin.md#forget) delete every conversation/session belonging to that device through
-Hermes's existing deletion APIs, then remove its routing and settings. Cancel its countdowns and
-pending work first. Keep failed cleanup retryable; return `failed` on explicit cleanup failure.
-Serialize removal against attachments: a reconnect before deletion starts preserves the device;
-never delete an attached device. Ordinary 30-day expiry retains Hermes sessions as above. Names
-alone never opt into expiry.
+Persist `temporary` in settings (missing false); echo true in `ready`. At startup/hourly, expire
+such devices disconnected for one hour. Expiry and admin [forget](admin.md#forget) cancel pending
+work/countdowns, delete all owned Hermes history/sessions through its APIs, then remove routing/settings.
+Keep session ownership discoverable after ordinary expiry removes routing. Missing routing does not
+prove cleanup: delete retained history before success; return `failed` if deletion cannot be verified.
+Keep failures retryable. Serialize removal against attachments: a reconnect before deletion preserves
+the device; never delete attached devices. Ordinary 30-day expiry retains Hermes sessions.
+Names alone never opt into temporary expiry.
 
 ## Announcements
 
