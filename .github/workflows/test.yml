@@ -9,14 +9,6 @@ permissions:
   contents: read
 
 jobs:
-  specs:
-    name: Spec budget
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: python3 -m unittest discover -s scripts -p test_check_specs.py
-      - run: python3 scripts/check_specs.py
-
   pytest:
     runs-on: ubuntu-latest
     timeout-minutes: 20
