@@ -396,7 +396,7 @@ async def test_hermes_dispatches_the_tool_to_the_calling_device(connected):
 async def test_a_switch_is_confirmed_only_after_the_device_reports_ok(connected):
     task, command = await _switch(connected, "Hey Sakura")
     micro = connected.words.models("Hey Sakura")["micro_wake_word"]
-    assert command == {"type": "set_wake_word", "phrase": "Hey Sakura", "models": {"micro_wake_word": micro}}
+    assert command == {"type": "set_wake_word", "allow_pending": True, "phrase": "Hey Sakura", "models": {"micro_wake_word": micro}}
     await asyncio.sleep(.05)
     assert not task.done()  # sent is only requested
     await connected.ws.send_json({"type": "wake_word_set", "phrase": "Hey Sakura", "status": "ok"})
@@ -493,7 +493,7 @@ async def test_a_phrase_without_verified_models_changes_nothing(connected, phras
 async def test_hey_arya_needs_no_download_because_devices_bundle_it(connected):
     connected.settings["wake_word_repositories"] = []
     task, command = await _switch(connected, "Hey Arya")
-    assert command == {"type": "set_wake_word", "phrase": "Hey Arya", "models": {}}
+    assert command == {"type": "set_wake_word", "allow_pending": True, "phrase": "Hey Arya", "models": {}}
     await connected.ws.send_json({"type": "wake_word_set", "phrase": "Hey Arya", "status": "ok"})
     assert await _result(task) == {"result": "ok", "phrase": "Hey Arya"}
 
@@ -506,7 +506,7 @@ async def test_a_changed_setting_reaches_a_connected_device_without_a_reconnect(
     connected.settings["device_wake_words"] = {"Den Echo": "Hey Sakura"}
     command = await asyncio.wait_for(den.receive_json(), 2)
     micro = connected.words.models("Hey Sakura")["micro_wake_word"]
-    assert command == {"type": "set_wake_word", "phrase": "Hey Sakura", "models": {"micro_wake_word": micro}}
+    assert command == {"type": "set_wake_word", "allow_pending": True, "phrase": "Hey Sakura", "models": {"micro_wake_word": micro}}
     await den.send_json({"type": "wake_word_set", "phrase": "Hey Sakura", "status": "ok"})
     with pytest.raises(asyncio.TimeoutError):
         await asyncio.wait_for(den.receive_json(), .3)  # sent once
@@ -537,3 +537,23 @@ async def test_the_tool_needs_an_attached_voice_device(device_env):
     assert json.loads(await call({})) == {"result": "not_attached"}
     device_env["HERMES_SESSION_PLATFORM"] = "telegram"
     assert json.loads(await call({"phrase": "Hey Sakura"})) == {"result": "not_a_device"}
+
+@pytest.mark.parametrize("final", ["ok", "error", "disconnect"])
+async def test_deferred_switch_outlives_initial_deadline(connected, monkeypatch, final):
+    monkeypatch.setattr(wake_words, "SWITCH_TIMEOUT", .15)
+    task, _ = await _switch(connected, "Hey Sakura")
+    frame = {"type": "wake_word_set", "phrase": "Hey Sakura"}
+    await connected.ws.send_json({**frame, "status": "pending"})
+    assert await _result(task) == {"result": "pending", "phrase": "Hey Sakura"}
+    await asyncio.sleep(.2)
+    assert json.loads(await connected.call({}))["pending_phrase"] == "Hey Sakura"
+    assert "device_wake_words" not in connected.settings
+    if final == "disconnect":
+        await connected.ws.close()
+    else:
+        await connected.ws.send_json({**frame, "status": final})
+        for _ in range(50):
+            if "pending_phrase" not in json.loads(await connected.call({})):
+                break
+            await asyncio.sleep(.01)
+    assert connected.settings.get("device_wake_words", {}) == ({DEVICE_NAME: "Hey Sakura"} if final == "ok" else {})

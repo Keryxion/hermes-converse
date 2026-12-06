@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import shutil
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable, Optional
 from urllib.parse import quote, urlsplit
@@ -350,6 +351,19 @@ class WakeWords:
         os.replace(staging, folder)
 
 
+@dataclass
+class _SwitchReply:
+    phrase: str
+    first: asyncio.Future
+    final: asyncio.Future
+
+    def report(self, status: str) -> None:
+        if not self.first.done():
+            self.first.set_result(status)
+        if status != "pending" and not self.final.done():
+            self.final.set_result(status)
+
+
 class WakeWordLink:
     """One connected device's wake word: what ``ready`` tells it, the ``set_wake_word`` commands
     sent to it one at a time, and the ``wake_word_set`` results that confirm them."""
@@ -364,7 +378,8 @@ class WakeWordLink:
         self._persist = persist
         self._lock = asyncio.Lock()  # one switch at a time
         self._handled: Optional[str] = None  # the configured phrase this connection has acted on
-        self._pending: Optional[tuple[str, asyncio.Future]] = None
+        self._pending: Optional[_SwitchReply] = None
+        self._deferred: Optional[asyncio.Task] = None
         self._closed = False
 
     async def _phrase(self) -> str:
@@ -391,7 +406,7 @@ class WakeWordLink:
         """Send the device its configured phrase whenever that changes while it is connected."""
         while True:
             try:
-                if await self._phrase() != self._handled:
+                if self._deferred is None and await self._phrase() != self._handled:
                     async with self._lock:
                         await self._follow_setting()
             except Exception:
@@ -400,7 +415,7 @@ class WakeWordLink:
 
     async def _follow_setting(self) -> None:
         phrase = await self._phrase()
-        if phrase == self._handled:
+        if self._deferred is not None or phrase == self._handled:
             return
         self._handled = phrase  # asked once; a failure is not retried until the setting changes
         try:
@@ -413,6 +428,8 @@ class WakeWordLink:
     async def listing(self) -> dict:
         phrases, failed = await self._words.listing(await self._repositories())
         result = {"wake_word": await self._phrase(), "phrases": phrases}
+        if self._deferred is not None:
+            result["pending_phrase"] = self._pending.phrase
         if failed:
             result["unavailable_dictionaries"] = failed
         return result
@@ -421,20 +438,27 @@ class WakeWordLink:
         """The tool's switch: verify the models, command the device, and save the device's
         setting and report ``ok`` only when the device says it changed."""
         async with self._lock:
+            if self._deferred is not None:
+                return {"result": "pending", "phrase": self._pending.phrase}
             try:
                 models = self._usable(phrase, await self._words.select(phrase, await self._repositories()))
             except WakeWordError as exc:
                 return {"result": "failed", "error": str(exc)}
-            result = await self._command(phrase, models)
+            result = await self._command(phrase, models, save=True)
+            if result == "pending":
+                return {"result": result, "phrase": phrase}
             if result != "ok":
                 return {"result": "failed", "error": result}
-            self._handled = phrase
-            try:
-                await self._persist(self._device_name, phrase)
-            except Exception:
-                logger.warning("converse wake word: could not save the setting", exc_info=True)
-                return {"result": "failed", "error": "setting_not_saved"}
-            return {"result": "ok", "phrase": phrase}
+            return await self._save(phrase)
+
+    async def _save(self, phrase: str) -> dict:
+        self._handled = phrase
+        try:
+            await self._persist(self._device_name, phrase)
+        except Exception:
+            logger.warning("converse wake word: could not save the setting", exc_info=True)
+            return {"result": "failed", "error": "setting_not_saved"}
+        return {"result": "ok", "phrase": phrase}
 
     def _usable(self, phrase: str, models: dict[str, dict]) -> dict[str, dict]:
         """What to send for *phrase*; ``model_unavailable`` when it has nothing in the device's
@@ -444,36 +468,52 @@ class WakeWordLink:
             raise WakeWordError("model_unavailable")
         return offered
 
-    async def _command(self, phrase: str, models: dict) -> str:
+    async def _command(self, phrase: str, models: dict, *, save: bool = False) -> str:
         """Send ``set_wake_word`` and wait for this phrase's ``wake_word_set``."""
         if self._closed or self.ws.closed:
             return "disconnected"
-        answer = asyncio.get_running_loop().create_future()
-        self._pending = phrase, answer
+        loop = asyncio.get_running_loop()
+        answer = _SwitchReply(phrase, loop.create_future(), loop.create_future())
+        self._pending = answer
         try:
             async with asyncio.timeout(SWITCH_TIMEOUT):
-                await self.ws.send_json({"type": "set_wake_word", "phrase": phrase, "models": models})
-                return await answer
+                await self.ws.send_json({"type": "set_wake_word", "phrase": phrase, "models": models, "allow_pending": True})
+                result = await answer.first
+                if result == "pending":
+                    self._deferred = asyncio.create_task(self._finish_pending(answer, save))
+                return result
         except TimeoutError:
             return "timeout"
         except (ConnectionError, ClientError, RuntimeError):
             return "disconnected"
         finally:
+            if self._deferred is None:
+                self._pending = None
+
+    async def _finish_pending(self, answer: _SwitchReply, save: bool) -> None:
+        try:
+            phrase = answer.phrase
+            result = await answer.final
+            if result == "ok" and save:
+                result = (await self._save(phrase))["result"]
+            logger.info("converse queued wake word: device=%r phrase=%r result=%s", self._device_name, phrase, result)
+        finally:
             self._pending = None
+            self._deferred = None
 
     def respond(self, frame: dict) -> None:
         """A ``wake_word_set`` frame from the device."""
         phrase, status, error = frame.get("phrase"), frame.get("status"), frame.get("error")
         logger.info("converse wake_word_set: device=%r phrase=%r status=%r error=%r", self._device_name,
                     str(phrase)[:80], str(status)[:20], str(error)[:40])
-        if self._pending is None or self._pending[0] != phrase or self._pending[1].done():
+        if self._pending is None or self._pending.phrase != phrase:
             return
-        if status == "ok":
-            self._pending[1].set_result("ok")
+        if status in ("ok", "pending"):
+            self._pending.report(status)
         else:
-            self._pending[1].set_result(error if error in SWITCH_ERRORS else "failed")
+            self._pending.report(error if error in SWITCH_ERRORS else "failed")
 
     def close(self) -> None:
         self._closed = True
-        if self._pending is not None and not self._pending[1].done():
-            self._pending[1].set_result("disconnected")
+        if self._pending is not None:
+            self._pending.report("disconnected")

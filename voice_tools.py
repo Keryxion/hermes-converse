@@ -45,7 +45,7 @@ SCHEMAS = {
         "description": (
             "Voice devices only. Change this device's wake word. With no phrase, list the available "
             "phrases and the current one. With a listed phrase, switch: it is done only when the result "
-            "is ok; otherwise the old wake word stays, so say it did not change."),
+            "is ok. For pending, say which phrase is queued for after the conversation. For failed, report the error."),
         "parameters": {"type": "object", "properties": {
             "phrase": {"type": "string", "description": "A listed phrase, such as Hey Arya."}}},
     },

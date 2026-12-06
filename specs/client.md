@@ -629,7 +629,7 @@ no download when none is offered.
 An open socket can receive the same phrase/models in a switch request:
 
 ```json
-{"type":"set_wake_word","phrase":"Hey Sakura","models":{
+{"type":"set_wake_word","phrase":"Hey Sakura","allow_pending":true,"models":{
  "micro_wake_word":{"url":"/v1/audio/wake/hey_sakura/manifest.json","sha256":"9f2c…"}}}
 ```
 
@@ -644,9 +644,10 @@ exactly in claims. Report on the same socket:
 
 Errors: `model_unavailable`, `download_failed`, `hash_mismatch`, `load_failed`.
 Failure retains the old phrase/model and shows unavailability. Answer switch
-requests within 30 s; later/missing answers do not confirm a switch. Persist
-successful switches across restarts. Ready without a wake word retains the
-active phrase; before any switch it is Hey Arya. Without `wake_word_format`,
+requests within 30 s. With `allow_pending:true`, a client waiting for a turn to end may answer
+`{"type":"wake_word_set","phrase":"Hey Sakura","status":"pending"}` and send the final result
+on the same socket after applying the switch at idle. A disconnect ends the pending request. Persist
+successful switches across restarts. Ready without a wake word retains the active phrase; before any switch it is Hey Arya. Without `wake_word_format`,
 ready omits the wake word and no switch is sent. The cancel detector stays local.
 
 ### Participation and lifetime

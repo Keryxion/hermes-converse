@@ -407,8 +407,7 @@ with `model_unavailable`, and `Hey Arya` needs no download, since devices
 bundle it. The tool acts on the device attached to the calling conversation; it
 has no device argument. Send `set_wake_word` with its models on the open socket
 (client spec, section 8), and save the phrase in `device_wake_words` when the
-device reports that it switched. A device override takes precedence over
-`wake_word`.
+device reports that it switched. A device override takes precedence over `wake_word`.
 
 When a connected device's configured phrase changes in the settings, select
 that phrase and send `set_wake_word` the same way, within a few seconds and
@@ -418,16 +417,16 @@ cached, and a configured phrase with none cached is selected and sent in
 `set_wake_word` once the device is connected.
 
 Allow one switch at a time per device. Confirm that the device changed only
-after its `wake_word_set` reports `ok` for that phrase, within 30 seconds. An
+after its `wake_word_set` reports `ok` for that phrase. Require a first answer within 30 seconds.
+On `pending`, return control to the conversation and await the final answer on that socket. An
 error, disconnect, or missing result does not confirm a switch. Report a failed
-switch as failed; the device keeps its previous model and phrase, and
-`device_wake_words` is left unchanged, so the device hears its previous phrase
-in `ready` when it reconnects. `assistant_name` remains the client's choice,
-independent of the wake phrase.
+switch as failed and leave the previous preference in `device_wake_words` for reconnect.
+The client chooses `assistant_name` independently of the wake phrase.
 
 | Tool result | Meaning |
 |---|---|
 | `{"wake_word":"Hey Arya","phrases":[{"phrase":"Hey Sakura","formats":["micro_wake_word","open_wake_word"],"description":"..."}]}` | No `phrase` was given: the device's configured phrase and the phrases on offer. `unavailable_dictionaries` lists repositories that could not be refreshed. |
+| `{"result":"pending","phrase":"Hey Sakura"}` | The named switch is queued. Listing includes `pending_phrase` until completion. |
 | `{"result":"ok","phrase":"Hey Sakura"}` | The device reported that it switched. |
 | `{"result":"failed","error":"..."}` | No switch was confirmed. `unknown_phrase`, `model_unavailable`, `download_failed` and `hash_mismatch` come from the server before anything was sent; `model_unavailable`, `download_failed`, `hash_mismatch` and `load_failed` come from the device; `timeout` and `disconnected` mean it did not answer; `setting_not_saved` means the device switched but its setting could not be written. |
 | `{"result":"not_attached"}` | No device is connected to this conversation. |
