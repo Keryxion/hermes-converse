@@ -266,34 +266,23 @@ deterministic PCM/public speech; private diagnostic recordings stay uncommitted.
 
 ## Named Aryas
 
-Keep each profile-local device's routing identity, optional room/aliases, and
-Hermes session reference in `plugin-data/hermes-converse/devices.db`. Device
-labels are unique within that profile. Authenticate with the API-server key
-before conversation access; names are routing labels, not credentials, and
-key-sharing clients share the access boundary.
-
-A same-name replacement closes the old socket `4409 attachment_replaced` and
-takes over the running turn. Fence old attachment callbacks; closing a socket
-alone does not prove its speaker is silent. Supply trusted source-device context
-to tools; transcript text cannot choose that identity.
-
-Hermes owns conversation history, deletion recovery, compression, and retention.
-Use its existing APIs rather than a second conversation store or compactor.
-There is no inactivity expiry. Configure compression with `compression.threshold`
-and `compression.threshold_tokens`; the latter caps the trigger, not retained
-context. Preserve routing identity through compaction and recover local standby
-bookkeeping when needed.
-
-Prompt both names, routing identity, proactive output, and the requirement for
-successful tool receipts before confirming countdowns/reminders. Prompt guidance
-cannot override a scheduling tool's refusal.
+Store profile-unique device labels, routing identity, optional room/aliases and Hermes session
+references in `plugin-data/hermes-converse/devices.db`. Authenticate before conversation access;
+labels are not credentials. Key-sharing clients share access.
+A same-name replacement closes the old socket `4409 attachment_replaced` and takes over its turn.
+Fence old callbacks; socket closure does not prove speaker silence. Tools receive trusted device
+context; transcripts cannot choose it. Preserve identity through compaction and recover standby state.
+Hermes owns history, recovery, compression and retention; reuse its APIs. Sessions have no inactivity
+expiry except [temporary devices](#admin-connections). `compression.threshold` and
+`compression.threshold_tokens` control the trigger, not retained context.
+Prompt both names, routing identity, proactive output and successful countdown/reminder receipts;
+guidance cannot override a scheduling refusal.
 
 ### What `start` accepts
 
-Names are strings of at most 98 characters as sent, without control characters.
-Trim them, collapse internal whitespace, and apply Unicode NFC. Normalized
-spellings identify the same device; `ready` returns the names in use.
-The listener determines the Hermes profile.
+Names are strings of at most 98 characters as sent, without control characters. Trim them, collapse
+internal whitespace, and apply Unicode NFC. Normalized spellings identify the same device; `ready`
+returns the names in use. The listener determines the Hermes profile.
 
 | Input | Result |
 |---|---|
@@ -308,6 +297,7 @@ The listener determines the Hermes profile.
 | `transcripts` or `models` other than `true` | Use false. |
 | Non-string `after` | Treat as absent. |
 | `after` outside this conversation | `new_session: true`. |
+| Non-Boolean `temporary`, or lifetime different from the stored device | `4400 bad_start`. |
 | Other fields | Ignore. |
 
 ### What a control frame accepts
@@ -477,10 +467,8 @@ are sent only while `HERMES_VOICE_DEBUG=1`.
 
 ## Gateway conversation
 
-Every voice conversation is a gateway session on the `converse` platform, the
-same kind of session a Telegram or Slack chat has. The plugin registers the platform;
-it needs no credentials and is enabled with the plugin. The WebSocket route, its URL,
-and API-key authentication stay on the API server.
+Register `converse` with the plugin as a gateway platform, without separate credentials.
+The API server owns the WebSocket route and authentication.
 
 | Voice event | Gateway interface |
 |---|---|
@@ -494,16 +482,10 @@ and API-key authentication stay on the API server.
 | `command` from the client | the gateway command named in `name`, with `args`, stopping a turn in flight only for canonical `new`; its reply is not spoken and goes back to the client in a `command` frame |
 | Model selection | the authorized gateway `/model` command; read the resulting session route and reasoning level into `current_model` |
 
-The chat is the device's conversation: chat name
-`<assistant_name>: <device_name>`, user `recipient_id`, user name `device_name`.
-Hermes owns the session, its history,
-compaction, and its place in the web UI. Every event comes from a socket that
-presented the API key, so the platform is registered as trusted inbound and needs no
-user allowlist or pairing.
-
-A message another producer submits to the session, such as a Cadence wake or a
-background process completion, runs as an ordinary turn. Its final reply reaches
-`send` and is spoken on the attached device without a wake word. Outcomes:
+Use chat name `<assistant_name>: <device_name>`, user `recipient_id`, user name `device_name`.
+Hermes owns the session and web UI entry. Authenticated sockets are trusted inbound, without pairing.
+Other producers' messages (Cadence wakes, background completions) run ordinary turns; `send`
+speaks their final replies on the attached device without wake:
 
 | Situation | Outcome |
 |---|---|
@@ -515,30 +497,30 @@ background process completion, runs as an ordinary turn. Its final reply reaches
 | Voice turn interrupted | Its late reply is discarded. |
 | Stream delta arriving after the final | Discarded, so nothing is spoken twice. |
 
-Status text meant for a screen (busy acknowledgements, tool progress, error notices)
-is never spoken; the platform's display defaults turn it off. Approval prompts are
-answered as described under Approvals, and clarify prompts are cancelled.
-
-The gateway serializes the session. A stopped turn can outlive its stop, for
-example inside a long tool call; the next request is admitted behind it, and the
-stopped turn's late reply is discarded. A device is never refused because an
-earlier turn has not settled.
-
-At startup a socket waits up to 30 s for the platform to connect. When the
-platform is not hosted, the connection is refused with `conversation_unavailable`.
+Disable platform display output: never speak screen status, progress or error notices.
+Handle approvals under Approvals; cancel clarify prompts. The gateway serializes requests behind
+unfinished stopped turns and discards their late replies; never refuse a device for an unsettled turn.
+At startup wait up to 30 s for the platform; refuse an unhosted platform with `conversation_unavailable`.
 
 ## Admin connections
 
-Implement [admin frames and authentication](admin.md). Send device changes to
-every admin connection. Handle each request in its own task so a pending set
-cannot block later frames.
+Implement [admin frames and authentication](admin.md). Send device changes to every admin
+connection. Handle each request in its own task so a pending set cannot block later frames.
 
-Store `last_attached` and `address` in the device row's JSON settings at attach/
-detach. Address is the first X-Forwarded-For value, otherwise the socket peer;
-keep it while detached. At startup and hourly, delete unattached devices older
-than 30 days and their conversation-routing rows; retain Hermes sessions. Seed
-missing last_attached with now. Reconnecting after removal creates a new device
-and conversation. Broadcast device_removed for each deletion.
+Store `last_attached` and `address` in the device row's JSON settings at attach/detach. Address is
+the first X-Forwarded-For value, otherwise the socket peer; keep it while detached. At startup and
+hourly, delete unattached devices older than 30 days and their conversation-routing rows; retain
+Hermes sessions. Seed missing last_attached with now. Reconnecting after removal creates a new
+device and conversation. Broadcast device_removed for each deletion.
+
+Persist `temporary` in device settings (missing means false); echo true in `ready`. Use the same
+startup/hourly sweep for temporary devices disconnected for one hour. Expiry and admin
+[forget](admin.md#forget) delete every conversation/session belonging to that device through
+Hermes's existing deletion APIs, then remove its routing and settings. Cancel its countdowns and
+pending work first. Keep failed cleanup retryable; return `failed` on explicit cleanup failure.
+Serialize removal against attachments: a reconnect before deletion starts preserves the device;
+never delete an attached device. Ordinary 30-day expiry retains Hermes sessions as above. Names
+alone never opt into expiry.
 
 ## Announcements
 

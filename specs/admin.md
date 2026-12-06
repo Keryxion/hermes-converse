@@ -1,16 +1,8 @@
 # Admin spec — how to manage Arya devices
 
-`hermes-converse` exposes one WebSocket route for managing the devices attached
-to it:
-
-```
-GET /v1/audio/admin
-```
-
-It is for software that looks after the devices, such as the Arya Devices
-integration for Home Assistant, and not for a voice device; those use
-[the client spec](client.md). An admin connection sees every device, is told
-when one changes, and can announce on devices and change their settings, model and reasoning level.
+Connect to `GET /v1/audio/admin` to list devices, receive changes, announce,
+change settings/model/reasoning, or forget disconnected devices. This route serves
+management software such as Home Assistant; voice devices use [the client spec](client.md).
 
 ## 1. Connect
 
@@ -28,7 +20,7 @@ sent every change.
 ## 2. Devices
 
 The first frame lists every device the server knows. It forgets one that has
-not been attached for 30 days.
+not been attached for 30 days; [temporary test devices](client.md#temporary-test-devices) expire sooner.
 
 ```json
 {"type": "devices", "devices": [
@@ -79,9 +71,21 @@ A request that fails is answered with an `error`:
 | `unknown_device` | No device has that name. |
 | `not_attached` | The device is not attached. Nothing is kept for later. |
 | `change_pending` | Another model or reasoning change is still waiting. |
-| `failed` | The server could not run the model command or list the models. |
+| `failed` | The server could not complete the request. |
+| `attached` | Disconnect the device before forgetting it. |
 
 A frame that is not a JSON object, or has no string `request_id`, is ignored.
+
+### Forget
+
+Delete a disconnected device and all its Hermes conversations and history:
+```json
+{"type":"forget","request_id":"11","device_name":"arya-test-run-42"}
+{"type":"result","request_id":"11","device_name":"arya-test-run-42"}
+```
+This explicitly permits deleting ordinary devices too; it requires admin authentication.
+An absent device succeeds, so teardown can retry. An attached device returns `attached`.
+Success broadcasts `device_removed`; reconnecting creates a fresh identity and history.
 
 ### Announce
 

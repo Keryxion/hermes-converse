@@ -61,6 +61,7 @@ Exchange either grant's code at `POST /v1/audio/oauth/token`:
 | `key` | Required unless authenticated by subprotocol. |
 | `assistant_name` | Required assistant name, normally `Arya`, without “Hey”; used in the voice prompt. |
 | `device_name` | Required device label, such as `Den Echo`; identifies its conversation. |
+| `temporary` | Boolean, default false; disposable test device ([lifecycle](#temporary-test-devices)). |
 | `audio_format` | `"pcm16"` (default) or `"opus"`, fixed for both directions until reconnect. |
 | `input_rate` | Microphone Hz; PCM16 integer 8000–48000, default 16000. |
 | `output_rate` | Reply Hz; PCM16 integer 8000–48000, default 24000. |
@@ -92,6 +93,19 @@ blocks are ideal (480 samples at 16 kHz). The timestamps support clock-skew esti
 `session_id` identifies the socket; `recipient_id` identifies the device. Both
 are opaque. Wake clients follow section 8 before streaming; other clients may
 stream after `ready`.
+
+### Temporary test devices
+
+Use a unique name per test scenario and send `"temporary":true` in `start`:
+```json
+{"type":"start","key":"<KEY>","assistant_name":"Arya","device_name":"arya-test-run-42","temporary":true}
+```
+`ready` echoes `"temporary":true` when accepted; without it, stop the test rather
+than leave persistent data. Repeat the flag on reconnect. An existing device's
+lifetime cannot change: a mismatched flag closes `4400 bad_start`.
+After disconnect, history survives reconnects for one hour, then becomes eligible
+for deletion. Teardown disconnects every test socket and uses admin
+[forget](admin.md#forget) to remove the device and its Hermes history immediately.
 
 ### Opt in to Opus
 
