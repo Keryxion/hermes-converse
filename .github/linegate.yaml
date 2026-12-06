@@ -1,3 +1,4 @@
+# Shared spec budget; fenced Mermaid blocks have no separate limit.
 groups:
   - name: Specifications
     paths: ["specs/**/*.md"]
