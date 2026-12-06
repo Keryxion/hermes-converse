@@ -545,6 +545,9 @@ async def test_deferred_switch_outlives_initial_deadline(connected, monkeypatch,
     frame = {"type": "wake_word_set", "phrase": "Hey Sakura"}
     await connected.ws.send_json({**frame, "status": "pending"})
     assert await _result(task) == {"result": "pending", "phrase": "Hey Sakura"}
+    await connected.ws.send_json({**frame, "status": "pending"})
+    await connected.ws.send_json({"type": "wake_word_set", "phrase": "Computer", "status": "ok"})
+    assert json.loads(await connected.call({"phrase": "Hey Sakura"})) == {"result": "pending", "phrase": "Hey Sakura"}
     await asyncio.sleep(.2)
     assert json.loads(await connected.call({}))["pending_phrase"] == "Hey Sakura"
     assert "device_wake_words" not in connected.settings
