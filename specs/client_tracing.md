@@ -53,3 +53,8 @@ and bounded; drop telemetry when the queue is full. Tracing never delays audio o
 wake decisions. Never export audio, transcripts, reply text, credentials or hardware
 identifiers. Device labels, session and turn IDs, timing and state are sensitive
 metadata; limit collector access and retention to operational diagnostics.
+
+## Export diagnostics
+
+Expose bounded local export health in client diagnostics, starting with iOS. Report attempt, success and failure counts and last full success time, scoped to the current process and reset on restart (not persisted); identify this scope. An attempt is each sent export request, including retries, not discovery failures or queued or dropped records. In-flight requests have no outcome yet. Count one outcome per completed attempt: success only for full batch acceptance; transport errors, rejection and partial acceptance are failures. Classify partial acceptance as `partial_acceptance`, never full success. Show no last success when none is known. Report export state as `enabled`, `disabled` or `unknown`; unavailable counts and destination are `unknown`, not zero or success.
+Show a known destination only as scheme, host and port; strip userinfo, path, query and fragment. Never include credentials, headers, raw URLs, response bodies, exception text, trace contents, audio or transcripts. Report the most recent failure only as `dns`, `connection`, `timeout`, `tls`, `authentication`, `http_rejection`, `partial_acceptance` or `other`; say when none is known. Diagnostics must not block voice or recursively generate export attempts.
