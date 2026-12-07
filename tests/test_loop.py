@@ -1753,9 +1753,10 @@ def test_outbound_question_explicitly_opens_listening():
     assert _turn_done_frame(sent)["next_action"] == "listen"
 
 
-def test_driver_does_not_speak_a_silent_reply():
+@pytest.mark.parametrize("marker", ["[SILENT]", "NO_REPLY"])
+def test_driver_does_not_speak_a_silent_reply(marker):
     assert _spoken_bytes(_run_driver(_FakeConverseSession(["hi"]), [], ["Hello."])) == b"Hello."
-    sent = _run_driver(_FakeConverseSession(["never mind"]), [], ["[SILENT]"])
+    sent = _run_driver(_FakeConverseSession(["never mind"]), [], [marker])
     assert _spoken_bytes(sent) == b""
     assert not any(isinstance(f, dict) and f.get("type") == "transcript" and f.get("role") == "assistant"
                    for f in sent)

@@ -484,7 +484,7 @@ and API-key authentication stay on the API server.
 
 | Voice event | Gateway interface |
 |---|---|
-| Endpointed utterance | `handle_message` with a text `MessageEvent`; the voice prompt is its `channel_prompt` |
+| Endpointed utterance | `handle_message` with a text `MessageEvent`; the voice prompt is its `channel_prompt`. `reply_expected` is false, so the model may stay silent at speech not meant for it; a `typed` message leaves it unset |
 | Reply text as it is generated | `on_stream_delta` plugin hook |
 | Final reply | `send` marked `notify`; speaks only what the stream did not carry |
 | Turn settled | `on_processing_complete` |
@@ -511,7 +511,7 @@ background process completion, runs as an ordinary turn. Its final reply reaches
 | Device capturing or replying | Spoken after the current exchange. |
 | No device attached | `send` succeeds; this is not delivery, and nothing is queued for a later connection. |
 | Reply expired after 60 s | `send` reports failure; nothing is queued for a later connection. |
-| `speak_this` with `""`, or an empty or `[SILENT]` reply | No speech. |
+| `speak_this` with `""`, or an empty, `[SILENT]` or `NO_REPLY` reply | No speech. |
 | Voice turn interrupted | Its late reply is discarded. |
 | Stream delta arriving after the final | Discarded, so nothing is spoken twice. |
 

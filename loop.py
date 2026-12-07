@@ -35,6 +35,7 @@ from typing import Any, AsyncIterator, Awaitable, Callable, Optional
 from . import speech, vad
 from . import _server_recording as diagnostic
 from .audio_transport import on_audio_thread
+from .catchup import is_silent
 from .level import InputLevel
 from .speech_detector import DEFAULT_VAD_MODEL, SpeechDetector
 from .settings import (
@@ -1688,7 +1689,7 @@ async def drive_converse_turns(
             return
         # Trailing whitespace stays: the pieces that follow are appended to this.
         text = "" if turn.transient else "".join(turn.reply_parts).lstrip()
-        if text.strip().upper() in ("", "[SILENT]"):
+        if not text.strip() or is_silent(text):
             text = ""
         # Text so far is in the snapshot: none of it is spoken after this (contract, section 4).
         turn.shown = [text] if text else []
@@ -1817,7 +1818,9 @@ async def drive_converse_turns(
         if d.record_transcript is not None:
             d.record_transcript({'type': 'transcript', 'role': 'user', 'text': str(transcript),
                                  **meta, 'activation': {'kind': source, 'claim_id': claim_id}})
-        turn.input_text = "\n".join([*unsubmitted, str(transcript)])
+        turn.input_text = "\n".join([*unsubmitted, transcript])
+        if any(isinstance(words, TypedMessage) for words in (*unsubmitted, transcript)):
+            turn.input_text = TypedMessage(turn.input_text)  # typed words are owed a reply
         try:
             session.reserve_turn(turn_id, turn.tts_stop, transcript)
             if d.transcripts and d.message_ids is not None:
@@ -1830,7 +1833,7 @@ async def drive_converse_turns(
             if turn.agent_started:
                 unsubmitted.clear()
             elif getattr(transcript, "superseded", False):
-                unsubmitted.append(str(transcript))
+                unsubmitted.append(transcript)
             else:
                 unsubmitted.clear()  # explicit cancellation does not carry a request forward
             if action == "standby":  # the device stops sending audio
@@ -1965,7 +1968,7 @@ async def _run_turn(d: _Driver, turn: _Turn, tt: Any) -> Optional[str]:
     barged = bool(session.take_interrupted() or turn.tts_stop.is_set()) and not turn.timed_out
     turn_err = bool(turn.result.get("err"))
     final = (turn.result.get("reply") or "").strip()
-    if barged and turn.released and not turn.pcm_chunks and final and final.upper() != "[SILENT]":
+    if barged and turn.released and not turn.pcm_chunks and final and not is_silent(final):
         # The run had finished, but none of its reply had played: it is delivered, as a
         # Telegram reply is, before the answer to what the person said.
         turn.unheard = final
@@ -2162,7 +2165,7 @@ async def _produce_speech(d: _Driver, turn: _Turn) -> None:
                 tone += tone_pcm(sentence.name, d.synth.sample_rate)
                 continue
             text = str(sentence)
-            if text.strip().upper() in ("", "[SILENT]"):  # Hermes's say-nothing reply
+            if not text.strip() or is_silent(text):  # Hermes's say-nothing reply
                 continue
             # The transcript carries the reply as written, links, line breaks and all (a client
             # appends the pieces unchanged); only what goes to the synthesizer is cleaned, because a URL read aloud is noise.
