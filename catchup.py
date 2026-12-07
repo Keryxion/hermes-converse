@@ -159,7 +159,8 @@ def _transcript_text(rows: list[dict[str, Any]]) -> str:
             if isinstance(text, str):
                 tool_texts.append(text)
     texts = tool_texts if used else [r["content"] for r in rows if isinstance(r.get("content"), str)
-                                     and not r["content"].lstrip().startswith(INTERRUPT_NOTICE)]
+                                     and not r["content"].lstrip().startswith(INTERRUPT_NOTICE)
+                                     and not is_silent(r["content"])]
     joined = "\n\n".join(text.strip() for text in texts if text.strip())
     return "" if is_silent(joined) else joined
 
