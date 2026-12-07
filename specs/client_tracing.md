@@ -15,8 +15,8 @@ through follow-ups and barge-in. A timeout does not prove server receipt.
 | Record | Attributes |
 |---|---|
 | Connection | Connecting duration and close code or loss reason |
-| Wake claim | `wake_word`, `wake.outcome`, duration, and abandonment reason if any |
-| Turn | `turn_id` and initiating `claim_id` if any; an exchange runs from granted or timed-out wake to standby |
+| Wake claim | `wake_word`, `wake.outcome`, duration, and `wake.reason` if abandoned |
+| Turn | One record per `turn_id`, with initiating `claim_id` if any; an exchange runs from granted or timed-out wake or manual Talk to standby |
 | Playback | `turn_id`, first and last reply audio playback, and when state left `speaking` |
 | `quiet.received` | Received `quiet_seconds`, configured stop threshold (0 means off), listening phase, completed-turn eligibility, and stop or ignore decision with bounded reason |
 | `state.changed` | Previous and new client state, bounded cause, and listening/activation intent |
@@ -37,8 +37,8 @@ Record exactly one outcome per claim sent, from send to resolution:
 |---|---|
 | `granted` | Matching grant before the deadline |
 | `denied` | Matching denial before the deadline |
-| `timeout` | No matching decision within 1000 ms; proceed with buffered activation and live audio |
-| `abandoned` | Gave up first: `disconnected`, `cancelled`, `buffer_overflow`, or `bad_wake` |
+| `timeout` | No matching decision within 1000 ms and no abandonment guard applies; proceed with buffered activation and live audio |
+| `abandoned` | Gave up, including when an abandonment guard applies at the deadline; `wake.reason` is `disconnected`, `cancelled`, `buffer_overflow`, or `bad_wake` |
 
 Late or mismatched decisions do not change the outcome.
 
