@@ -160,8 +160,8 @@ the socket, except a bad `wake` (section 8) or `command` (below), which get an e
 
 A typed message with empty or missing text is ignored. Otherwise it queues behind
 any active turn and its playback tail, then runs as an ordinary turn in the same
-device conversation as speech: a user `transcript` when enabled, then the usual
-`thinking`, reply, and `turn_done` frames. It does not open the microphone or
+device conversation as speech: the usual `thinking`, then a user `transcript`
+when enabled, reply, and `turn_done` frames. It does not open the microphone or
 switch the client to listening; reply audio plays as normal.
 
 ### Push to talk
@@ -564,13 +564,13 @@ before live frames, that whole turn and every later one arrive display-only:
 
 Replace what is displayed for a replayed turn, so the cursor's turn gains a reply
 it lacked and repeating a replay duplicates nothing; append later turns. Without
-a cursor, receive the most recent 100 turns.
+a cursor, receive the most recent 100 turns that have a turn ID.
 
 | `ready.new_session` | Meaning | Action |
 |---|---|---|
-| `false` | `after` is a turn of this conversation. | Apply the replay. |
-| `true`, answering `start` | `after` is not a turn of this conversation; the latest 100 turns follow. | Clear the view and cursor first. |
-| `true`, on an open socket | The conversation changed, by `new` or elsewhere; its latest 100 turns follow. | Clear the view and cursor first. |
+| `false` | `after` is a turn ID of this conversation. | Apply the replay. |
+| `true`, answering `start` | `after` is not a turn ID of this conversation; the latest 100 turns with a turn ID follow. | Clear the view and cursor first. |
+| `true`, on an open socket | The conversation changed, by `new` or elsewhere; its latest 100 turns with a turn ID follow. | Clear the view and cursor first. |
 
 Replayed replies contain their whole text, even if interrupted or never
 played because the device was away. Silent replies are absent. Replay never

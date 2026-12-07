@@ -610,11 +610,16 @@ The conversation keeps the title `<assistant_name>: <device_name>`.
 Use Hermes's stored messages, not another history store, for
 [transcripts and reconnect](client.md#user-and-assistant-transcripts).
 A turn's `turn_id` is the platform message ID Hermes stores on the user row that
-starts it: the ID given to `handle_message` for a voice request, and the stored
-ID of the message a server-started turn answers. Its reply is the assistant rows
-up to the next user row. Send no Hermes row ID or `message_uid`: compaction
-copies rows under new row IDs. Send a closing frame only when the turn's user
-row is stored, so that a client's cursor can always be found again.
+starts it: the ID given to `handle_message` for a voice request, and, for a
+server-started turn, the ID the server gave the message that starts it, stored
+as that turn's user row before the turn runs. Its reply is the assistant rows up
+to the next user row. Send no Hermes row ID or `message_uid`: compaction copies
+rows under new row IDs. Send a closing frame only when the turn's user row is
+stored, so that a client's cursor can always be found again. A turn with no
+stored user row, or whose user row has no platform message ID, has no replayable
+turn ID: never replay it, send it no closing frame, never let it move a cursor,
+and never accept it as `after`. A mid-run message's origin ID is its turn ID
+(below); legacy rows written before platform message IDs were kept have none.
 Find each request by its own turn_id, never the active run.
 Around cancellation/handover, settle storage first: send a stored user message
 before interruption, otherwise none. If history cannot be read, send none.
@@ -627,10 +632,11 @@ privacy.redact_pii, hashed origin IDs prevent this lookup and yield no transcrip
 Replay only user/assistant messages, including compacted messages still retained.
 Take assistant text, Markdown and links included, from stored reply/speak_this
 content, not synthesized audio; silent replies are absent. Replay after ready and
-before live output, oldest first and never splitting a turn: the turn named by a
-valid `after` and every later turn, otherwise the latest 100 turns. When after
-was supplied, set ready.new_session false if it names a turn of this
-conversation and true otherwise.
+before live output, oldest first and never splitting a turn: the turn whose
+`turn_id` is the valid `after`, found among stored user rows by platform message
+ID and never by row ID, and every later turn with a turn ID, otherwise the latest
+100 turns with one. When after was supplied, set ready.new_session false if it is
+a turn ID of this conversation and true otherwise.
 
 ### A turn running at reconnect
 
