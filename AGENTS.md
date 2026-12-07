@@ -40,7 +40,7 @@
 ## Specifications
 
 - Keep `specs/**/*.md` within 2,500 total lines, excluding fenced Mermaid blocks;
-  run `python3 scripts/check_specs.py`. Keep readable wrapping and examples.
+  enforced by the Linegate GitHub App using `.github/linegate.yaml`. Keep readable wrapping and examples.
 - Give each rule one home and link to it. Edit existing rules instead of adding
   asides; put rationale, history, and repeated test checklists in the PR.
 - Tie new requirements and exceptions to a user need or demonstrated failure.
