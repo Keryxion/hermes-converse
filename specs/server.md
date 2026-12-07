@@ -611,9 +611,10 @@ A turn's `turn_id` is the platform message ID on the user row that starts it: th
 turn begins with, stored as that user row before it runs. Its reply is the
 assistant rows up to the next user row. Send no row ID or `message_uid`, and no
 closing frame unless that row is stored. A turn with no stored user row, or no
-platform message ID, has no replayable turn ID: never replay it, send no closing
-frame, never a cursor or an `after`. A mid-run message uses its origin ID; legacy
-rows have none. Find each request by its own turn_id, never the active run.
+platform message ID and no origin ID, has no replayable turn ID: never replay it,
+send no closing frame, never a cursor or an `after`. A mid-run message uses its
+origin ID; legacy rows have none. Find each request by its own turn_id, never the
+active run.
 Around cancellation/handover, settle storage first: send a stored user message
 before interruption, otherwise none. If history cannot be read, send none.
 
@@ -624,11 +625,11 @@ privacy.redact_pii, hashed origin IDs prevent this lookup and yield no transcrip
 
 Replay only user/assistant messages, compacted ones included, oldest first and
 never splitting a turn: the turn whose `turn_id` is a valid `after`, found among
-stored user rows by platform message ID, never row ID, then every later turn with
-a turn ID; otherwise the latest 100. At reconnect, replay only the running turn's
-stored user message, then its assistant text so far, state, counters, and pending
-approval as the client orders, with fresh codecs after that. Set
-`ready.new_session` false when `after` is such a turn ID, true otherwise.
+stored user rows by platform message ID or origin ID, never row ID, then every
+later turn with a turn ID; otherwise the latest 100. At reconnect, replay only
+the running turn's stored user message, then its assistant text so far, state,
+counters, and pending approval as the client orders, with fresh codecs after that.
+Set `ready.new_session` false when `after` is such a turn ID, true otherwise.
 Assistant text comes from stored reply or `speak_this` content with Markdown and
 links, never audio; silent replies are absent.
 
