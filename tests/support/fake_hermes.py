@@ -143,7 +143,7 @@ class FakeHermes:
         override = self.store.models.get(key) or {}
         turn = {"text": event.text, "instructions": event.channel_prompt, "chat_id": event.source.chat_id,
                 "chat_name": event.source.chat_name, "user_id": event.source.user_id,
-                "user_name": event.source.user_name, "model": override.get("model"),
+                "user_name": event.source.user_name, "reply_expected": event.reply_expected, "model": override.get("model"),
                 "provider": override.get("provider"), "status": "running", "output": "", "redirects": []}
         self.turns.append(turn)
         self.store.add(self.store.peek_session_id(key), "user", event.text, str(event.message_id))

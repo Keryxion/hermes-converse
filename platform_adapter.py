@@ -37,7 +37,7 @@ from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from .server_turn import ServerTurn
 
-from .catchup import History
+from .catchup import History, is_silent
 from . import command_catalog
 
 from .approvals import Approvals
@@ -48,7 +48,6 @@ logger = logging.getLogger(__name__)
 PLATFORM = "converse"
 # A proactive reply is only worth speaking while it is fresh; the hub drops it afterwards.
 OUTPUT_TTL = 60.0
-SILENT = "[SILENT]"
 COMMAND_TIMEOUT = 15.0
 
 
@@ -320,7 +319,7 @@ class ConverseAdapter(BasePlatformAdapter):
             # Nobody's words followed it and none of it was heard: it is delivered, as a Telegram
             # reply is, before the answer to what the person said.
             reply = (turn.final or "").strip()
-            if reply and reply.upper() != SILENT:
+            if reply and not is_silent(reply):
                 self._hub.publish(chat_id, reply, f"unheard:{turn.event.message_id}",
                                   expires_at=time.time() + OUTPUT_TTL, next_action="listen", unheard=True)
         for key in (str(turn.event.message_id or ""), turn.admitted_id):
@@ -356,7 +355,7 @@ class ConverseAdapter(BasePlatformAdapter):
         next_action = "standby" if server_turn is not None and server_turn.standby else None
         no_barge_in = server_turn is not None and server_turn.no_barge_in
         after_playback = server_turn.after_playback if server_turn is not None else None
-        if not text or text.upper() == SILENT:
+        if not text or is_silent(text):
             if next_action is None and not no_barge_in and after_playback is None:
                 return SendResult(success=True, message_id=uuid.uuid4().hex)
             # A silent server-started turn still ends: its `turn_done` carries what the turn
@@ -380,7 +379,7 @@ class ConverseAdapter(BasePlatformAdapter):
         turn.final = final
         if turn.exclusive:
             return
-        if not text or text.upper() == SILENT:
+        if not text or is_silent(text):
             return
         if turn.skip_stream:  # none of this response was spoken
             turn.on_delta(final)
@@ -553,7 +552,8 @@ class GatewayTurns:
         return self._turn is None or self._turn.done.is_set()
 
     async def run_turn(self, *, text: str, on_delta: Callable[[str], None],
-                       instructions: Optional[str] = None, turn_id: Optional[str] = None) -> TurnResult:
+                       instructions: Optional[str] = None, turn_id: Optional[str] = None,
+                       typed: bool = False) -> TurnResult:
         adapter = self._adapter
         # The client's turn id is the message's platform id, so replay names the turn as live did.
         turn_id = turn_id or uuid.uuid4().hex
@@ -562,6 +562,10 @@ class GatewayTurns:
             channel_prompt=instructions,
             # Device input stays conversational, including text that starts with a slash.
             allow_gateway_control=False)
+        if not typed:
+            # The microphone also hears a television or people talking to each other, so the model
+            # may answer speech with a silence marker. Hermes otherwise speaks a warning instead.
+            event.reply_expected = False
         turn = _VoiceTurn(event, on_delta, self._session_key)
         earlier, self._turn = self._run(), turn
         self._following = None

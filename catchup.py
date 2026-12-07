@@ -19,10 +19,15 @@ logger = logging.getLogger(__name__)
 
 REPLAY_AFTER_LIMIT = 100
 REPLAY_FRESH_LIMIT = 20
-SILENT = "[SILENT]"
+# Hermes's say-nothing replies. It also takes "SILENT" and "NO REPLY", which a reply may say.
+SILENT_MARKERS = ("[SILENT]", "NO_REPLY")
 # What Hermes stores as the reply of a turn it interrupted ("Operation interrupted: waiting for
 # model response (10.6s elapsed)."). It was never said, so it is not replayed.
 INTERRUPT_NOTICE = "Operation interrupted"
+
+
+def is_silent(text: str) -> bool:
+    return text.strip().upper() in SILENT_MARKERS
 
 
 class History:
@@ -156,7 +161,7 @@ def _transcript_text(rows: list[dict[str, Any]]) -> str:
     texts = tool_texts if used else [r["content"] for r in rows if isinstance(r.get("content"), str)
                                      and not r["content"].lstrip().startswith(INTERRUPT_NOTICE)]
     joined = "\n\n".join(text.strip() for text in texts if text.strip())
-    return "" if joined.upper() == SILENT else joined
+    return "" if is_silent(joined) else joined
 
 
 def replay_frames(rows: list[dict[str, Any]], after: Optional[str]) -> list[dict[str, Any]]:
