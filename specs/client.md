@@ -559,9 +559,10 @@ turn ID here, true when it is not or the conversation changed on an open socket;
 when true, clear the view and cursor first; the latest 100 turns with a turn ID
 follow.
 
-Replayed replies contain their whole text, even if interrupted or never played.
-Silent replies are absent; replay starts no turn, timer, audio, request, or
-activation, and replies completed while away are never spoken later.
+Replayed replies contain their whole text, even if interrupted or never played;
+silent replies are absent, replay starts no turn, timer, audio, request, or
+activation, replies completed while away are never spoken later, and it does
+not distinguish interrupted from failed replies — both show as incomplete.
 
 ### Reconnecting during a turn
 
@@ -569,8 +570,8 @@ Discard queued audio on disconnect. A running turn continues on the new socket.
 After `ready`, receive in order:
 
 1. Turn replay, including the running request once stored.
-2. With transcripts on, one assistant replay frame with the running ID and text
-   so far; replace pieces.
+2. With transcripts on and reply text available, one assistant replay frame
+   with the running ID and text so far; replace pieces.
 3. Current `state`, then `thinking` with counters preserved, repeating as usual.
 4. Any pending `approval_request`, with the same approval ID.
 5. Further live text pieces, speech, closing transcript, and `turn_done`.

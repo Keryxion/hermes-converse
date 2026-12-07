@@ -598,9 +598,9 @@ filter by the slash-access policy; the gateway applies it when a command runs. A
 a `command` frame whose `name` is not one of Hermes's commands or aliases with
 `unknown_command` instead of sending it.
 
-After `new` or an alias, send the answer and keep the socket attached: `ready`
-with `new_session: true`, then the new conversation's replay when transcripts are
-on. Do the same when the session changes elsewhere.
+After a `new` or alias that starts a new conversation, send the answer and keep the
+socket attached: `ready` with `new_session: true`, then the new conversation's
+replay when transcripts are on. Do the same when the session changes elsewhere.
 
 ## Catching up
 
@@ -626,9 +626,9 @@ privacy.redact_pii, hashed origin IDs prevent this lookup and yield no transcrip
 Replay only user/assistant messages, compacted ones included, oldest first and
 never splitting a turn: the turn whose `turn_id` is a valid `after`, found among
 stored user rows by platform message ID or origin ID, never row ID, then every
-later turn with a turn ID; otherwise the latest 100. At reconnect, replay only
-the running turn's stored user message, then its assistant text so far, state,
-counters, and pending approval as the client orders, with fresh codecs after that.
+later turn with a turn ID; otherwise the latest 100. At reconnect, the running
+turn's entry carries only its stored user message, then its assistant text so far,
+state, counters, and pending approval as the client orders, with fresh codecs.
 Set `ready.new_session` false when `after` is such a turn ID, true otherwise.
 Assistant text comes from stored reply or `speak_this` content with Markdown and
 links, never audio; silent replies are absent.
