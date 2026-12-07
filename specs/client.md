@@ -5,9 +5,6 @@ The server handles speech detection, endpointing, transcription, and agent turns
 Each device uses a Hermes conversation titled `<assistant_name>: <device_name>`.
 History survives reconnects. If deleted, the next turn reuses a compatible
 conversation with that title or starts a fresh one; deleted history stays deleted.
-The socket is only a transport: it stays open with no turn active and across turn
-completion, cancellation, and a change of conversation. A drop ends neither the
-conversation nor a running turn, and proves nothing about what was delivered.
 
 See [server responsibilities](server.md), [audio levels](audio.md),
 [animations](animations.md), [tones](tones.md), and [client tracing](client_tracing.md).
@@ -524,11 +521,10 @@ their speech and append unchanged by turn ID, carrying their own spaces and line
 {"type":"transcript","role":"assistant","turn_id":"turn-42","text":""}
 ```
 
-The `turn_id` is the only ID: it is on every frame from the turn's first, and
-frames carry no message ID. Completion adds a closing frame with empty text once
-the reply is stored; a one-sentence reply still has one. Interrupted/failed
-replies have no closing frame; silent turns have no assistant frame. Ordinary and
-server-started conversation replies follow this rule.
+The `turn_id` is the only ID, on ordinary and server-started replies alike: every
+frame carries it, and none carries a message ID. Completion adds an empty closing
+frame once the reply is stored; interrupted or failed replies have none, and
+silent turns have no assistant frame.
 Announcements and spoken approval questions have no transcripts or replay.
 
 User transcripts arrive after first thinking but before
@@ -552,30 +548,20 @@ hearing. Never send reasoning, tool payloads, credentials, or internal errors.
 
 ### Catching up
 
-The cursor is a `turn_id`. Keep the `turn_id` of the latest user transcript or
-closing frame received, live or replayed, for every connection; no other frame
-moves it. Send it as `start.after`, with transcripts enabled. After `ready`,
-before live frames, that whole turn and every later one arrive display-only:
+The cursor is a `turn_id`: the latest from a user transcript or closing frame,
+live or replayed; no other frame moves it. Send it as `start.after`; after
+`ready`, that turn and every later one arrive display-only, with `replay: true`.
 
-```jsonl
-{"type":"transcript","role":"user","turn_id":"turn-41","text":"What's tomorrow?","replay":true}
-{"type":"transcript","role":"assistant","turn_id":"turn-41","text":"The dentist at nine and lunch with Sam.","replay":true}
-```
+Replace a replayed turn's display, so the cursor's turn gains a reply it lacked
+and repeats duplicate nothing; append later turns. Without a cursor, the latest
+100 turns with a turn ID arrive. `ready.new_session` is false when `after` is a
+turn ID here, true when it is not or the conversation changed on an open socket;
+when true, clear the view and cursor first; the latest 100 turns with a turn ID
+follow.
 
-Replace what is displayed for a replayed turn, so the cursor's turn gains a reply
-it lacked and repeating a replay duplicates nothing; append later turns. Without
-a cursor, receive the most recent 100 turns that have a turn ID.
-
-| `ready.new_session` | Meaning | Action |
-|---|---|---|
-| `false` | `after` is a turn ID of this conversation. | Apply the replay. |
-| `true`, answering `start` | `after` is not a turn ID of this conversation; the latest 100 turns with a turn ID follow. | Clear the view and cursor first. |
-| `true`, on an open socket | The conversation changed, by `new` or elsewhere; its latest 100 turns with a turn ID follow. | Clear the view and cursor first. |
-
-Replayed replies contain their whole text, even if interrupted or never
-played because the device was away. Silent replies are absent. Replay never
-starts a turn, timer, audio, request, or microphone activation. Replies completed
-while away are never spoken later.
+Replayed replies contain their whole text, even if interrupted or never played.
+Silent replies are absent; replay starts no turn, timer, audio, request, or
+activation, and replies completed while away are never spoken later.
 
 ### Reconnecting during a turn
 
@@ -583,8 +569,8 @@ Discard queued audio on disconnect. A running turn continues on the new socket.
 After `ready`, receive in order:
 
 1. Turn replay, including the running request once stored.
-2. With transcripts enabled and reply text available, one assistant replay frame
-   with the running ID and text so far. Replace pieces.
+2. With transcripts on, one assistant replay frame with the running ID and text
+   so far; replace pieces.
 3. Current `state`, then `thinking` with counters preserved, repeating as usual.
 4. Any pending `approval_request`, with the same approval ID.
 5. Further live text pieces, speech, closing transcript, and `turn_done`.

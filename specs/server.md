@@ -501,10 +501,9 @@ compaction, and its place in the web UI. Every event comes from a socket that
 presented the API key, so the platform is registered as trusted inbound and needs no
 user allowlist or pairing.
 
-The device's channel and routing identity outlive both its Hermes session and its
-WebSocket. Keep the socket open with no turn active and across turn completion,
-cancellation, and session change. A disconnect ends neither the channel, session,
-nor a running turn; a replacement socket attaches to the same channel.
+The device's channel and routing identity outlive its Hermes session and socket,
+so the socket stays open with no turn active, across turns and a session change;
+a disconnect ends neither, and a replacement attaches to the same channel.
 
 A message another producer submits to the session, such as a Cadence wake or a
 background process completion, runs as an ordinary turn. Its final reply reaches
@@ -599,28 +598,22 @@ filter by the slash-access policy; the gateway applies it when a command runs. A
 a `command` frame whose `name` is not one of Hermes's commands or aliases with
 `unknown_command` instead of sending it.
 
-After a command that starts a new conversation (`new`, or any alias of it), send
-the answer and keep the socket attached. Send `ready` with `new_session: true`,
-then the new conversation's replay when transcripts are on, before live frames.
-Do the same when the session changes elsewhere while a socket is attached.
-The conversation keeps the title `<assistant_name>: <device_name>`.
+After `new` or an alias, send the answer and keep the socket attached: `ready`
+with `new_session: true`, then the new conversation's replay when transcripts are
+on. Do the same when the session changes elsewhere.
 
 ## Catching up
 
 Use Hermes's stored messages, not another history store, for
 [transcripts and reconnect](client.md#user-and-assistant-transcripts).
-A turn's `turn_id` is the platform message ID Hermes stores on the user row that
-starts it: the ID given to `handle_message` for a voice request, and, for a
-server-started turn, the ID the server gave the message that starts it, stored
-as that turn's user row before the turn runs. Its reply is the assistant rows up
-to the next user row. Send no Hermes row ID or `message_uid`: compaction copies
-rows under new row IDs. Send a closing frame only when the turn's user row is
-stored, so that a client's cursor can always be found again. A turn with no
-stored user row, or whose user row has no platform message ID, has no replayable
-turn ID: never replay it, send it no closing frame, never let it move a cursor,
-and never accept it as `after`. A mid-run message's origin ID is its turn ID
-(below); legacy rows written before platform message IDs were kept have none.
-Find each request by its own turn_id, never the active run.
+A turn's `turn_id` is the platform message ID on the user row that starts it: the
+`handle_message` ID of a voice request, or the ID of the message a server-started
+turn begins with, stored as that user row before it runs. Its reply is the
+assistant rows up to the next user row. Send no row ID or `message_uid`, and no
+closing frame unless that row is stored. A turn with no stored user row, or no
+platform message ID, has no replayable turn ID: never replay it, send no closing
+frame, never a cursor or an `after`. A mid-run message uses its origin ID; legacy
+rows have none. Find each request by its own turn_id, never the active run.
 Around cancellation/handover, settle storage first: send a stored user message
 before interruption, otherwise none. If history cannot be read, send none.
 
@@ -629,21 +622,15 @@ without a platform message ID; redirected copies have a steer wrapper. Read the
 origin ID and strip metadata/wrappers from live and replayed text. With
 privacy.redact_pii, hashed origin IDs prevent this lookup and yield no transcript.
 
-Replay only user/assistant messages, including compacted messages still retained.
-Take assistant text, Markdown and links included, from stored reply/speak_this
-content, not synthesized audio; silent replies are absent. Replay after ready and
-before live output, oldest first and never splitting a turn: the turn whose
-`turn_id` is the valid `after`, found among stored user rows by platform message
-ID and never by row ID, and every later turn with a turn ID, otherwise the latest
-100 turns with one. When after was supplied, set ready.new_session false if it is
-a turn ID of this conversation and true otherwise.
-
-### A turn running at reconnect
-
-Replay only the running turn's stored user message in turn replay.
-Then send its assistant text so far, current state/counters,
-and pending approval, as ordered in the client spec. Resume pieces after that
-snapshot; synthesize only text generated after reattachment with fresh codecs.
+Replay only user/assistant messages, compacted ones included, oldest first and
+never splitting a turn: the turn whose `turn_id` is a valid `after`, found among
+stored user rows by platform message ID, never row ID, then every later turn with
+a turn ID; otherwise the latest 100. At reconnect, replay only the running turn's
+stored user message, then its assistant text so far, state, counters, and pending
+approval as the client orders, with fresh codecs after that. Set
+`ready.new_session` false when `after` is such a turn ID, true otherwise.
+Assistant text comes from stored reply or `speak_this` content with Markdown and
+links, never audio; silent replies are absent.
 
 ### Nobody attached
 
@@ -814,9 +801,8 @@ A command that starts a new conversation (`new`, or any alias of it) returns
 after approval. This acknowledges deferral, not execution. Wait until the
 calling turn's final reply has played (the device's `state` leaves `speaking`
 for that reply, or its playback tail ends), then submit the command and send
-`ready` with `new_session: true` as after the frame, only if Hermes actually
-changed the session. Playback of the approval question or another
-turn does not trigger it.
+`ready` with `new_session: true` only if Hermes actually changed the session.
+Playback of the approval question or another turn does not trigger it.
 If the socket disconnects or the turn is cancelled or interrupted before the
 final reply has played, drop the deferred command.
 
