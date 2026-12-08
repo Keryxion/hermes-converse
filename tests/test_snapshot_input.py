@@ -57,8 +57,14 @@ async def test_mixed_input_waits_fifo_but_lifecycle_stays_responsive(monkeypatch
             else:
                 text(env.ws,{'type':'cancel','turn_id':'turn'})
                 await until(lambda:env.events and env.events[0]=='cancel')
-            await until(lambda:len(env.events)==(5 if signal=='cancel' else 4))
-            assert env.events==(['cancel'] if signal=='cancel' else [])+['commands','typed:first','pcm:0102','commands']
+            expected=(['cancel','commands','typed:first','commands'] if signal=='cancel'
+                      else ['commands','typed:first','pcm:0102','commands'])
+            await until(lambda:len(env.events)==len(expected))
+            assert env.events==expected
+            if signal=='cancel':
+                env.ws.inbox.put_nowait(SimpleNamespace(type=web.WSMsgType.BINARY,data=b'\x03\x04'))
+                await until(lambda:env.events[-1]=='pcm:0304')
+                assert env.events==expected+['pcm:0304']
             await until(lambda:sum(f['type']=='commands' for f in env.ws.frames)==2)
             if signal=='release':
                 assert [f['type'] for f in env.ws.frames[:3]]==['transcript','state','thinking']

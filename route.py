@@ -784,6 +784,7 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
 
     ordinary = asyncio.Queue(maxsize=MAX_PENDING_CLIENT_FRAMES)
     pending_frames = pending_bytes = 0
+    audio_generation = 0  # an accepted cancel abandons binary input already admitted
 
     async def _process_client(msg) -> bool:
         nonlocal explicit_stop
@@ -886,10 +887,12 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
         nonlocal pending_frames, pending_bytes
         await ordinary_ready.wait()
         while True:
-            msg, size = await ordinary.get()
+            msg, size, generation = await ordinary.get()
             try:
                 if named_connection.replaced.is_set() or getattr(ws, "_voice_revoked", False):
                     return
+                if msg.type == web.WSMsgType.BINARY and generation != audio_generation:
+                    continue  # pre-cancel microphone input belongs to the abandoned capture
                 if not await _process_client(msg):
                     return
             finally:
@@ -897,7 +900,7 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
                 pending_bytes -= size
 
     async def _pump_client() -> None:
-        nonlocal explicit_stop, pending_frames, pending_bytes
+        nonlocal explicit_stop, pending_frames, pending_bytes, audio_generation
         try:
             async for msg in ws:
                 if named_connection.replaced.is_set() or getattr(ws, "_voice_revoked", False):
@@ -919,8 +922,10 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
                             explicit_stop = True
                             _mark_closed(ws, "client")
                             break
-                        if session.cancel(frame.get("turn_id")) and resuming is not None:
-                            resuming.cancel()
+                        if session.cancel(frame.get("turn_id")):
+                            audio_generation += 1
+                            if resuming is not None:
+                                resuming.cancel()
                         continue
                     size = len(msg.data.encode("utf-8"))
                 elif msg.type == web.WSMsgType.BINARY:
@@ -937,7 +942,7 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
                     break
                 pending_frames += 1
                 pending_bytes += size
-                ordinary.put_nowait((msg, size))
+                ordinary.put_nowait((msg, size, audio_generation))
                 # Buffered receives need not suspend: share service with the replay owner
                 # and ordinary worker, without waiting for space or releasing the barrier.
                 await asyncio.sleep(0)
