@@ -1553,7 +1553,7 @@ def _pace_driver(sent, *, turn_timeout=0.0, rate=8000):
 
 
 def _pace_turn():
-    return types.SimpleNamespace(pcm_q=asyncio.Queue(), tts_stop=threading.Event(), meta={}, pcm_chunks=0, skipping=False,
+    return types.SimpleNamespace(pcm_q=asyncio.Queue(), tts_stop=threading.Event(), meta={}, pcm_chunks=0, skipping=False, speech_epoch=0,
                                  ns={}, timed_out=False, result={}, state=None)
 
 
@@ -1576,9 +1576,9 @@ def test_reply_audio_is_sent_at_most_the_lead_ahead_of_playback(monkeypatch):
 
     start, sent = asyncio.run(main())
     assert len(sent) == 10
-    assert all(t - start < 0.05 for t, _ in sent[:3])  # time to first audio is not delayed
+    assert all(t - start < 0.05 for t, _ in sent[:2])  # time to first audio is not delayed
     for i, (t, _) in enumerate(sent):
-        assert i * 0.1 - (t - start) <= 0.2 + 0.02  # queued audio never exceeds the lead
+        assert (i + 1) * 0.1 - (t - start) <= 0.2 + 0.02  # queued audio never exceeds the lead
     assert sent[-1][0] - start >= 0.9 - 0.2 - 0.02
 
 
