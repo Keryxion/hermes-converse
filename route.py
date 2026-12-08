@@ -829,7 +829,8 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
                     if frame.get("type") == "controls":
                         report(frame)  # the device's own mute and volume, for admin connections
                     if frame.get("type") == "cancel":
-                        session.cancel(frame.get("turn_id"))
+                        if session.cancel(frame.get("turn_id")) and resuming is not None:
+                            resuming.cancel()
                     if frame.get("type") == "heard":
                         # Neither cancel nor barge-in: the turn carries on unchanged, unless it
                         # called `no_barge_in`, where the wake word is how the person interrupts.
@@ -1074,14 +1075,33 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
         )
 
     detached = False
-    pump = None
+    pump = resuming = None
     driver = adopted.driver if adopted is not None else asyncio.ensure_future(_drive_turns())
     fence = asyncio.create_task(named_connection.replaced.wait())
     try:
         if adopted is not None and (resume := control.get("resume")) is not None:
-            await resume(transcripts)
+            async def resume_connection():
+                try:
+                    async with asyncio.timeout(REPLACEMENT_TIMEOUT):
+                        await resume(transcripts)
+                except TimeoutError:
+                    if relay.ws is ws:
+                        relay.ws = None
+                    raise ConnectionResetError("reconnect snapshot timed out") from None
+            resuming = asyncio.create_task(resume_connection())
         pump = asyncio.ensure_future(_pump_client())
-        done, _ = await asyncio.wait({pump, driver, fence}, return_when=asyncio.FIRST_COMPLETED)
+        waiting = {pump, driver, fence}
+        if resuming is not None:
+            done, _ = await asyncio.wait(waiting | {resuming}, return_when=asyncio.FIRST_COMPLETED)
+            if resuming in done:
+                if not resuming.cancelled():
+                    resuming.result()
+                    if not relay.attached:
+                        raise ConnectionResetError("reconnect socket detached")
+                if not done.intersection(waiting):
+                    done, _ = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+        else:
+            done, _ = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
         if driver in done:
             driver.result()  # surface a crash
         elif (not explicit_stop and hub is not None and attachment is not None
@@ -1115,6 +1135,8 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
             named_connection.session = None
         else:
             session.stop()
+        if resuming is not None:
+            resuming.cancel()
         if pump is not None:
             pump.cancel()
         if not detached:
@@ -1123,7 +1145,8 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
             if task is not model_change or not dispatched:
                 task.cancel()
         fence.cancel()
-        await asyncio.gather(*([] if pump is None else [pump]), *([] if detached else [driver]),
+        await asyncio.gather(*([] if resuming is None else [resuming]),
+                             *([] if pump is None else [pump]), *([] if detached else [driver]),
                              *wake_tasks, fence, recording.wait_closed(),
                              return_exceptions=True)
         if arbitrator is not None:
