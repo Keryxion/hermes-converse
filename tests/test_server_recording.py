@@ -135,6 +135,9 @@ async def test_overflow_records_why_capture_stopped(tmp_path, monkeypatch):
     r.diagnostic({'type': 'capture_started', 'capture_id': 'capture'})
     r.audio(bytes(640))
     r.audio(bytes(640))
+    # Further callbacks before the close sentinel must not fill its reserved queue slots.
+    r.audio(bytes(640))
+    r.audio(bytes(640))
     await r.wait_closed()
     events = [json.loads(line) for line in next(recording.ROOT.glob('input-*.jsonl')).read_text().splitlines()]
     assert events[-2]['event'] == 'recording_stopped'

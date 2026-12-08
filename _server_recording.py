@@ -1,5 +1,6 @@
 """Local audio diagnostics gated by two explicit debug flags."""
 import asyncio
+import copy
 from collections import deque
 from contextlib import contextmanager, suppress
 import fcntl
@@ -229,6 +230,8 @@ class _Files:
                 wav.setsampwidth(2)
                 wav.setframerate(getattr(self.session, '_recording_output_rate', 24000)
                                  if output else self.session._input_rate)
+                info = os.fstat(handle.fileno())
+                self.event('audio_file', direction=direction, file_dev=info.st_dev, file_ino=info.st_ino)
         return wav
 
     def _reopened(self):
@@ -332,6 +335,7 @@ class _ConversationFiles(_Files):
         self.capture_ends = {}
         # The session survives socket reconnects. Keep unfinished rows with it until completion.
         self.turn_rows = session.__dict__.setdefault('_recording_turn_rows', {})
+        self.negative_jobs = []
         self.wake_deadline = None
         self.capture_failure = None
         self.active = False
@@ -504,10 +508,7 @@ class _ConversationFiles(_Files):
                       'recording': self.capture_files.get(cid, self._stem), **frame}
             append_turn_log(marker)
             if kind == 'false_wake':
-                try:
-                    preserve_negative(marker, self.capture_files.get(cid), self.turn_rows)
-                except OSError:
-                    log.warning('could not preserve negative capture=%s', cid, exc_info=True)
+                self.negative_jobs.append((marker, self.capture_files.get(cid), copy.deepcopy(self.turn_rows)))
             return
         if tid is None or kind not in ('transcript', 'turn_started', 'turn_finished'):
             return
@@ -536,120 +537,205 @@ class _ConversationFiles(_Files):
                            user_end_ms=self.capture_ends.get(cid, timestamp),
                            microphone=self._stem + '.wav', reply_audio=self._stem + '-output.wav')
         elif kind == 'turn_finished':
-            row.update(end_ms=timestamp, outcome=frame.get('outcome'))
+            row.update(end_ms=frame.get('end_ms', timestamp), outcome=frame.get('outcome'))
+            for field in ('transcript', 'reply'):
+                if isinstance(frame.get(field), str):
+                    row[field] = frame[field]
             append_turn_log(row)
             self.turn_rows.pop(tid, None)
 
 
-def preserve_negative(marker, source_stem, pending):
-    """Save only the target wake and its reply. Never retain the spoken report as a negative."""
+async def _short_io(operation, *args):
+    worker = asyncio.create_task(asyncio.to_thread(operation, *args))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        await asyncio.gather(worker, return_exceptions=True)
+        raise
+
+
+async def _json_lines(path):
+    """Read a fixed file snapshot in bounded batches, without holding a recorder lock."""
+    fd = await _short_io(os.open, path, os.O_RDONLY | os.O_NOFOLLOW)
+    handle = os.fdopen(fd, 'rb')
+    try:
+        remaining = (await _short_io(os.fstat, fd)).st_size
+        pending = b''
+        while remaining:
+            data = await _short_io(handle.read, min(65536, remaining))
+            if not data:
+                break
+            remaining -= len(data)
+            lines = (pending + data).split(b'\n')
+            pending = lines.pop()
+            for line in lines:
+                with suppress(ValueError):
+                    row = json.loads(line)
+                    if isinstance(row, dict):
+                        yield row
+    finally:
+        await _short_io(handle.close)
+
+
+async def _negative_write(armed, operation, *args, size=0):
+    def write():
+        # A short chunk shares mute's privacy gate, never the recorders' global write lock.
+        with _privacy_lock:
+            if not armed() or _mute_disarmed or not _enabled():
+                raise OSError('negative preservation disarmed')
+            space = os.statvfs(ROOT)
+            if space.f_bavail * space.f_frsize < MIN_FREE_BYTES + size:
+                raise OSError('negative preservation: disk reserve reached')
+            return operation(*args)
+    return await _short_io(write)
+
+
+async def preserve_negative(marker, source_stem, pending, armed=lambda: True):
+    """Stream only the target capture and its reply into a private, atomic saved sample."""
     cid = marker['capture_id']
     if not re.fullmatch(r'[a-f0-9]{32}', cid):
         return
-    rows = list(pending.values())
-    path = ROOT / 'turns.jsonl'
-    if not path.is_symlink() and path.exists():
-        for line in path.read_text().splitlines():
-            with suppress(ValueError):
-                row = json.loads(line)
-                if isinstance(row, dict) and row.get('event') == 'turn':
-                    rows.append(row)
-    target = next((r for r in reversed(rows) if r.get('capture_id') == cid), None)
+    target = next((r for r in pending.values() if r.get('capture_id') == cid), None)
+    async for row in _json_lines(ROOT / 'turns.jsonl'):
+        if row.get('event') == 'turn' and row.get('capture_id') == cid:
+            target = row
     if target is not None and target.get('turn_id') == marker.get('turn_id'):
         return
     stem = target['recording'] if target else source_stem
-    if not stem or not re.fullmatch(r'input-[a-f0-9]{32}', stem):
-        return
-    def events(name):
-        if not re.fullmatch(r'input-[a-f0-9]{32}', name):
+    def timeline(name):
+        if not isinstance(name, str) or not re.fullmatch(r'input-[a-f0-9]{32}', name):
             raise OSError('invalid source recording')
-        fd = os.open(ROOT / (name + '.jsonl'), os.O_RDONLY | os.O_NOFOLLOW)
-        result = []
-        with os.fdopen(fd) as source:
-            for line in source:
-                with suppress(ValueError):
-                    value = json.loads(line)
-                    if isinstance(value, dict):
-                        result.append(value)
-        return result
-    source = events(stem)
+        return _json_lines(ROOT / (name + '.jsonl'))
     def timestamp(e):
         return e.get('received_unix_ms', e.get('unix_ms', 0))
-    def details(e):
-        value = e.get('frame')
-        return value if isinstance(value, dict) else {}
-    captures = [e for e in source if e.get('event') == 'diagnostic'
-                and details(e).get('capture_id') == cid]
-    started = next((e for e in captures if e['frame'].get('type') == 'capture_started'), None)
-    if started is None:
+    started = endpoint = claim = target_turn = None
+    async for event in timeline(stem):
+        frame = event.get('frame')
+        frame = frame if isinstance(frame, dict) else {}
+        if event.get('event') == 'diagnostic' and frame.get('capture_id') == cid:
+            if frame.get('type') == 'capture_started': started = event
+            elif frame.get('type') == 'endpoint': endpoint = event
+            elif frame.get('type') == 'turn_started': target_turn = frame.get('turn_id')
+        if event.get('event') == 'client' and frame.get('type') == 'wake' and frame.get('claim_id') == marker.get('claim_id'):
+            claim = event
+    if started is None or target_turn is not None and target_turn == marker.get('turn_id'):
         return
-    target_turn = next((e['frame'].get('turn_id') for e in captures
-                        if e['frame'].get('type') == 'turn_started'), None)
-    if target_turn is not None and target_turn == marker.get('turn_id'):
-        return
-    claim = next((e for e in source if e.get('event') == 'client' and details(e).get('type') == 'wake'
-                  and e['frame'].get('claim_id') == marker.get('claim_id')), started)
-    endpoint = next((e for e in captures if e['frame'].get('type') == 'endpoint'), None)
-    first = timestamp(claim) - 1200
+    first = timestamp(claim or started) - 1200
     last = timestamp(endpoint) if endpoint else (target or {}).get('user_end_ms', timestamp(started))
     directory = ROOT / 'negative-samples'
-    directory.mkdir(mode=0o700, exist_ok=True)
-    if directory.is_symlink():
-        raise OSError('negative-samples is a symlink')
     destination = directory / cid
-    if destination.exists():
+    def prepare():
+        directory.mkdir(mode=0o700, exist_ok=True)
+        if directory.is_symlink():
+            raise OSError('negative-samples is a symlink')
+        if destination.exists():
+            return None
+        temp = directory / ('.sample-' + uuid.uuid4().hex)
+        temp.mkdir(mode=0o700)
+        return temp
+    temp = await _negative_write(armed, prepare)
+    if temp is None:
         return
-    temp = directory / ('.sample-' + uuid.uuid4().hex)
-    temp.mkdir(mode=0o700)
-    def audio(name, timeline, direction, filename):
-        suffix = '.wav' if direction == 'input' else '-output.wav'
-        selected = [e for e in timeline if e.get('event') == 'audio' and e.get('direction') == direction
-                    and ((timestamp(e) >= first) if direction == 'input'
-                         else target_turn is not None and e.get('turn_id') == target_turn)]
-        if not selected:
-            return False
-        fd = os.open(ROOT / (name + suffix), os.O_RDONLY | os.O_NOFOLLOW)
-        with os.fdopen(fd, 'rb') as incoming, wave.open(incoming, 'rb') as wav:
-            rate = wav.getframerate()
-            output = bytearray()
-            for event in selected:
-                offset, count = event['offset_samples'], event['samples']
-                if direction == 'input':
-                    begin = timestamp(event) - count * 1000 / rate
-                    lo = max(0, round((first - begin) * rate / 1000))
-                    hi = min(count, round((last - begin) * rate / 1000))
-                else:
-                    lo, hi = 0, count
-                if hi <= lo or offset + lo >= wav.getnframes():
+    def open_input(name, direction, identity):
+        fd = os.open(ROOT / (name + ('.wav' if direction == 'input' else '-output.wav')),
+                     os.O_RDONLY | os.O_NOFOLLOW)
+        handle = os.fdopen(fd, 'rb')
+        try:
+            info = os.fstat(fd)
+            if (info.st_dev, info.st_ino) != (identity['file_dev'], identity['file_ino']):
+                raise OSError('source audio was replaced')
+            return handle, wave.open(handle, 'rb')
+        except BaseException:
+            handle.close()
+            raise
+    def open_output(filename, rate):
+        fd = os.open(temp / filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        handle = os.fdopen(fd, 'wb', buffering=0)
+        wav = wave.open(handle, 'wb')
+        wav.setnchannels(1); wav.setsampwidth(2); wav.setframerate(rate)
+        return handle, wav
+    def close_wave(pair):
+        if pair is not None:
+            # Closing can only patch metadata; no queued PCM is written after disarm.
+            pair[1].close()
+            pair[0].close()
+    async def audio(name, direction, filename):
+        identity = None
+        incoming = outgoing = None
+        try:
+            async for event in timeline(name):
+                if event.get('event') == 'audio_file' and event.get('direction') == direction:
+                    identity = event
+                if event.get('event') != 'audio' or event.get('direction') != direction:
                     continue
-                wav.setpos(offset + lo)
-                output.extend(wav.readframes(hi - lo))
-        if not output:
-            return False
-        with (temp / filename).open('xb') as handle:
-            os.chmod(temp / filename, 0o600)
-            with wave.open(handle, 'wb') as wav:
-                wav.setnchannels(1); wav.setsampwidth(2); wav.setframerate(rate)
-                wav.writeframes(output)
-        return True
+                if direction == 'output' and (target_turn is None or event.get('turn_id') != target_turn):
+                    continue
+                if identity is None:
+                    raise OSError('source audio has no recorded file identity')
+                if incoming is None:
+                    incoming = await _short_io(open_input, name, direction, identity)
+                wav = incoming[1]
+                rate = wav.getframerate()
+                count, offset = event['samples'], event['offset_samples']
+                begin = timestamp(event) - count * 1000 / rate
+                lo = max(0, round((first - begin) * rate / 1000)) if direction == 'input' else 0
+                hi = min(count, round((last - begin) * rate / 1000)) if direction == 'input' else count
+                hi = min(hi, wav.getnframes() - offset)
+                while hi > lo:
+                    amount = min(hi - lo, 32768)
+                    def read(position=offset + lo, amount=amount):
+                        wav.setpos(position)
+                        return wav.readframes(amount)
+                    data = await _short_io(read)
+                    if not data:
+                        break
+                    if outgoing is None:
+                        outgoing = await _negative_write(armed, open_output, filename, rate, size=128)
+                    await _negative_write(armed, outgoing[1].writeframesraw, data, size=len(data) + 128)
+                    lo += len(data) // 2
+            return outgoing is not None
+        finally:
+            await _short_io(close_wave, outgoing)
+            await _short_io(close_wave, incoming)
     try:
-        if not audio(stem, source, 'input', 'microphone.wav'):
+        if not await audio(stem, 'input', 'microphone.wav'):
             return
         replies = []
         for i, name in enumerate((target or {}).get('recordings', [stem])):
             filename = f'reply-{i}.wav'
-            if audio(name, source if name == stem else events(name), 'output', filename):
+            if await audio(name, 'output', filename):
                 replies.append(filename)
         report = {'marker': marker, 'turn': target, 'source_recording': stem,
                   'captured_unix_ms': timestamp(started), 'start_ms': first, 'end_ms': last,
                   'microphone': 'microphone.wav', 'replies': replies}
-        with (temp / 'report.json').open('x') as handle:
-            os.chmod(temp / 'report.json', 0o600)
-            json.dump(report, handle)
-        os.rename(temp, destination)  # Publish the complete capture, never partial metadata.
+        data = json.dumps(report).encode()
+        fd = await _negative_write(armed, os.open, temp / 'report.json',
+                                   os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        handle = os.fdopen(fd, 'wb')
+        try:
+            for start in range(0, len(data), 65536):
+                chunk = data[start:start+65536]
+                await _negative_write(armed, handle.write, chunk, size=len(chunk))
+            await _short_io(handle.flush)
+        finally:
+            await _short_io(handle.close)
+        await _negative_write(armed, os.rename, temp, destination)
     finally:
-        if temp.exists():
-            shutil.rmtree(temp)
+        if await _short_io(temp.exists):
+            await _short_io(shutil.rmtree, temp)
+
+
+def _finish_detached(session, frame):
+    if not _enabled() or _mute_disarmed or getattr(session, '_diagnostic_disarmed', False):
+        return
+    row = getattr(session, '_recording_turn_rows', {}).pop(frame.get('turn_id'), None)
+    if row is None:
+        return
+    row.update(end_ms=frame.get('end_ms', int(time.time() * 1000)), outcome=frame.get('outcome'))
+    for field in ('transcript', 'reply'):
+        if isinstance(frame.get(field), str):
+            row[field] = frame[field]
+    append_turn_log(row)
 
 
 TURN_LOG_MAX_BYTES = 16 * 1024 * 1024
@@ -704,6 +790,8 @@ class ServerRecording:
         self._queued_bytes = 0
         self._disarmed = False
         self._close_reason = 'disconnected'
+        self._closing = False
+        self._preservations = set()
         self._loop = asyncio.get_running_loop()
         self._session = session
         lock = getattr(session, '_state_lock', None)
@@ -752,6 +840,10 @@ class ServerRecording:
                 if not await asyncio.to_thread(self._write_if_armed, files.write, item):
                     reason = 'recording_unavailable'
                     break
+                while files.negative_jobs:
+                    task = asyncio.create_task(self._preserve(*files.negative_jobs.pop(0)))
+                    self._preservations.add(task)
+                    task.add_done_callback(self._preservations.discard)
         except asyncio.CancelledError:
             reason = 'shutdown'
             raise
@@ -772,6 +864,22 @@ class ServerRecording:
                     files.finish('mute' if self._disarmed else reason)
             await asyncio.to_thread(finish)
 
+    async def finish_detached(self, frame):
+        """Drain old source events, then finalize text metadata without opening any audio files."""
+        try:
+            if self._task is not None:
+                await asyncio.shield(self._task)
+            await _short_io(self._write_if_armed, _finish_detached, self._session, frame)
+        except Exception:
+            log.warning('could not finalize detached turn=%s', frame.get('turn_id'), exc_info=True)
+
+    async def _preserve(self, marker, stem, pending):
+        try:
+            await preserve_negative(marker, stem, pending,
+                                    armed=lambda: not self._disarmed and not getattr(self._session, '_diagnostic_disarmed', False))
+        except Exception:
+            log.warning('could not preserve negative capture=%s', marker['capture_id'], exc_info=True)
+
     def _record(self, item):
         queue = self._queue
         if queue is None or self._disarmed:
@@ -791,6 +899,8 @@ class ServerRecording:
         queue.put_nowait(item)
 
     def _overflow(self, reason):
+        if self._closing:
+            return
         log.warning('diagnostic recording stopped: session=%s reason=%s', self._session.session_id, reason)
         if self._queue is not None:
             self._queue.put_nowait({'event': 'recording_stopped', 'reason': reason,
@@ -814,14 +924,22 @@ class ServerRecording:
         disarm()
 
     def close(self, reason='disconnected'):
-        queue, self._queue = self._queue, None
-        if queue is not None:
-            self._close_reason = reason
-            queue.put_nowait(None)
+        if self._queue is None or self._closing:
+            return
+        self._closing = True
+        self._close_reason = reason
+        def finish():
+            queue, self._queue = self._queue, None
+            if queue is not None:
+                queue.put_nowait(None)
+        # Drain diagnostics already posted from tool/audio threads before the close sentinel.
+        self._loop.call_soon_threadsafe(finish)
 
     async def wait_closed(self):
         if self._task is not None:
             await asyncio.shield(self._task)
+        while self._preservations:
+            await asyncio.gather(*tuple(self._preservations), return_exceptions=True)
 
 
 def record_for_sessions(session_ids, frame):

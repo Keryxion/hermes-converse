@@ -196,7 +196,18 @@ class Relay:
     def __init__(self, ws: Any, *, audio=None, source_rate=None) -> None:
         self.ws = ws
         self.audio, self.source_rate = audio, source_rate
-        self.recording = None
+        self._recording = self._last_recording = None
+        self._recording_tasks = set()
+
+    @property
+    def recording(self):
+        return self._recording
+
+    @recording.setter
+    def recording(self, value):
+        self._recording = value
+        if value is not None:
+            self._last_recording = value
 
     @property
     def attached(self) -> bool:
@@ -239,6 +250,14 @@ class Relay:
     def record_transcript(self, frame: dict) -> None:
         if self.recording is not None:
             self.recording.frame(frame, direction='diagnostic')
+        elif self._last_recording is not None and frame.get('type') == 'turn_finished':
+            task = asyncio.create_task(self._last_recording.finish_detached(dict(frame)))
+            self._recording_tasks.add(task)
+            task.add_done_callback(self._recording_tasks.discard)
+
+    async def wait_recordings(self):
+        while self._recording_tasks:
+            await asyncio.gather(*tuple(self._recording_tasks), return_exceptions=True)
 
     async def send_bytes(self, data: bytes) -> None:
         ws = self.ws

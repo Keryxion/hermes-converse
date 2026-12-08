@@ -53,7 +53,10 @@ there is no answer within 20 seconds. A review request does not request standby 
 `turns.jsonl` is the append-only index of completed turns and report markers. Each turn line
 includes its session, conversation and device, timestamps, transcript, reply text, recording name, capture/turn
 IDs and microphone/reply file pointers. Pending summaries survive reconnects; `recordings` lists
-all source sets for a split reply. Markers identify the target capture and reporting turn.
+all source sets for a split reply. Completion records the full normalized reply exactly once,
+including buffered and detached text. A turn finishing while detached writes its summary after
+the old recorder drains; no audio files are opened or captured while detached.
+Markers identify the target capture and reporting turn.
 At 16 MiB the index is compacted atomically to its newest complete lines (about 8 MiB).
 The turn log has no age-based expiry: its transcript and reply copies can outlive seven days
 even when no clips have been exported.
@@ -64,7 +67,12 @@ plus only its assistant reply, in `negative-samples/<capture_id>/`. The report t
 excluded. A report targeting its own turn does not create a negative sample. Each saved folder
 contains `microphone.wav`, available `reply-<part>.wav` files and `report.json` with original turn
 and marker details. A temporary folder is renamed only after all audio and metadata are complete.
-These saved captures survive source-recording retention until explicitly deleted.
+These saved captures survive source-recording retention until explicitly deleted. Preservation
+runs as a cooperative task: timelines stream in bounded read batches and audio is copied in
+bounded chunks outside the process-wide recorder write lock. Other sessions continue recording.
+Each source WAV must match its recorded device/inode identity; a replaced WAV is refused.
+Creation and each copy chunk respect the existing free-space reserve. Mute stops pending
+preservation before publication; incomplete temporary folders are removed.
 
 Review requests remain marker-only. The debugger's **Export audio** selects about the preceding
 five minutes of turns from the same conversation, including the request turn when present.

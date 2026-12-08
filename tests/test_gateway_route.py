@@ -309,3 +309,41 @@ async def test_reconnect_during_paced_reply_only_speaks_fresh_text(tmp_path, mon
         assert len(fake.turns) == 1 and fake.turns[0]["status"] == "completed"
         await replacement.close()
         await ws.close()
+
+
+async def test_detached_completion_keeps_full_normalized_turn_log(tmp_path, monkeypatch):
+    import json
+    from hermes_converse import _server_recording as recording
+    from tests.test_recording_privacy import configure
+    configure(monkeypatch, tmp_path)
+    fake = _patch(monkeypatch)
+    fake.deltas = ('  <think>private reasoning</think>Before the client disconnects.', ' buffered')
+    fake.after_hang = (' during detach.', ' After.')
+    fake.hang = True
+    harness = Harness(fake, device_store=DeviceStore(tmp_path / 'devices.db'))
+    async with harness as client:
+        ws, _ = await _connect(client)
+        for chunk in _speech_then_silence_pcm():
+            await ws.send_bytes(chunk)
+        async with asyncio.timeout(5):
+            while True:
+                frame = await ws.receive_json()
+                if frame.get('type') == 'transcript' and frame.get('role') == 'assistant':
+                    assert frame['text'].strip() == 'Before the client disconnects.'
+                    break
+        await ws.close()
+        async with asyncio.timeout(5):
+            while not harness.route.hub.detached:
+                await asyncio.sleep(.01)
+        entry = next(iter(harness.route.hub.detached.values()))
+        fake.hang = False
+        async with asyncio.timeout(5):
+            while not (recording.ROOT / 'turns.jsonl').exists():
+                await asyncio.sleep(.01)
+        await entry.relay.wait_recordings()
+        rows = [json.loads(line) for line in (recording.ROOT / 'turns.jsonl').read_text().splitlines()]
+        assert len(rows) == 1
+        assert rows[0]['transcript'] == 'hello'
+        assert rows[0]['reply'] == 'Before the client disconnects. buffered during detach. After.'
+        assert rows[0]['capture_id']
+        assert len(list(recording.ROOT.glob('input-*.jsonl'))) == 1

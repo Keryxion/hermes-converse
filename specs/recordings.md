@@ -34,7 +34,7 @@ limit also end recording. Reconnection starts a separate set on activity; `sessi
 and `turn_id` join resumed work. Replacing or deleting active files starts a fresh set
 on the next event, with reason `files_replaced`; removed audio is never copied back.
 
-`turns.jsonl` appends one `event: "turn"` line per completed turn: session/conversation/device,
+`turns.jsonl` appends completed turns, including detached completion (text only): session/conversation/device,
 `turn_id`, `capture_id`, `start_ms`, `user_end_ms`, `end_ms`, `transcript`, `reply`,
 `recording`, `recordings` (all reconnect sources), `microphone` and `reply_audio` pointers.
 Report markers carry diagnostic fields plus `unix_ms`, `session_id` and source `recording`.
@@ -71,7 +71,7 @@ Local diagnostic frames describe boundaries explicitly:
 | `false_wake` | `capture_id`, `claim_id`, `wake_word`, `turn_id`, `device_name`, `conversation_id`, `reason`: marks and preserves the latest eligible wake, at most once per wake, until the next granted wake or 30 seconds after exchange end (whichever comes first). Find its capture/audio by `capture_id` across timelines; exclude the reporting `turn_id` from the saved capture. |
 | `review_requested` | `capture_id`, `turn_id`, `device_name`, `conversation_id`, `reason`: marks a review request; `reason` is supplied inline, collected by one short question, or empty after no answer. A marker does not change standby or create exported files. |
 | `turn_started` | `turn_id`, `capture_id` (nullable), `source`: `speech`, `server`, or `resume`. Join capture to turn by ID, never proximity. |
-| `turn_finished` | `turn_id`, `outcome`, `next_action`, `playback_pending`: generation/sending ended; playback may continue. |
+| `turn_finished` | `turn_id`, `outcome`, `next_action`, `playback_pending`, `end_ms`, `transcript`, `reply`: generation/sending ended; full normalized text finalizes the turn log even while detached. Playback may continue. |
 | `playback_ended` | `turn_id`, `reason`: `reported`, `timeout`, `interrupted`, or `disconnected`. |
 | `transcript` | `turn_id`, `role`, `text`: user text or assistant pieces. User frames include `activation.kind` and `activation.claim_id`. |
 
@@ -89,8 +89,8 @@ Disabling the debug gates prevents further writes, including terminal metadata.
 
 ## Audio mapping
 
-An `audio` event has `direction` (`input` or `output`), `received_unix_ms`,
-`offset_samples` (zero-based in that direction's WAV), and `samples` (chunk length).
+`audio_file` records WAV `direction` (`input`/`output`), `file_dev` and `file_ino`; archives reject replacements.
+`audio` gives `direction`, `received_unix_ms`, zero-based `offset_samples` and sample count `samples`.
 Output events also have `turn_id`; select by this ID to separate adjacent replies,
 even when chunks have identical send times. Input is shared context and is not
 assigned exclusively to one turn.

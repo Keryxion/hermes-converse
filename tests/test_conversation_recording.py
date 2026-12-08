@@ -90,7 +90,7 @@ def test_followups_and_barge_in_stay_in_one_file_until_standby(files):
     timeline = events(recording.ROOT)
     assert [e['frame']['turn_id'] for e in timeline if e.get('frame', {}).get('type') == 'turn_started'] == ['t1', 't2', 't3']
     assert timeline[-1]['reason'] == 'standby'
-    assert next(e for e in timeline if e.get('direction') == 'output')['turn_id'] == 't1'
+    assert next(e for e in timeline if e.get('event') == 'audio' and e.get('direction') == 'output')['turn_id'] == 't1'
     # Late reports cannot leak into the next conversation.
     files.write(frame('playback_ended', turn_id='t2', reason='reported'))
     files.write(frame('stt_completed', capture_id='c2', text='old'))
@@ -181,7 +181,7 @@ def test_overlapping_turns_label_output_samples_with_their_turn_id(files):
     assert [e['frame']['turn_id'] for e in timeline
             if e.get('frame', {}).get('type') == 'turn_started'] == ['t1', 't2']
     assert timeline[-1]['reason'] == 'standby'
-    chunks = [e for e in timeline if e.get('direction') == 'output']
+    chunks = [e for e in timeline if e.get('event') == 'audio' and e.get('direction') == 'output']
     assert [(e['turn_id'], e['offset_samples'], e['samples']) for e in chunks] == [
         ('t1', 0, 240), ('t2', 240, 240)]
     with wave.open(str(path.with_name(path.stem + '-output.wav'))) as wav:
@@ -268,7 +268,8 @@ def test_deletion_restarts_active_turn_without_copying_removed_audio(files):
     assert events(recording.ROOT)[-1]['reason'] == 'standby'
 
 
-def test_negative_is_preserved_immediately_without_report_audio(files, monkeypatch):
+@pytest.mark.parametrize('failure', [None, 'replaced', 'low_space'])
+async def test_negative_is_preserved_immediately_without_report_audio(files, monkeypatch, failure):
     f = files
     base = int(time.time() * 1000)
     cid, report_cid = 'a' * 32, 'b' * 32
@@ -294,6 +295,22 @@ def test_negative_is_preserved_immediately_without_report_audio(files, monkeypat
     f.write(((4000).to_bytes(2, 'little', signed=True) * 2400, base+2700))
     send('false_wake', 2800, capture_id=cid, turn_id='report', claim_id='w1', reason='television')
     saved = recording.ROOT / 'negative-samples' / cid
+    if failure == 'replaced':
+        old = recording.ROOT / (f._stem + '.wav')
+        replacement = old.with_suffix('.replacement')
+        with wave.open(str(replacement), 'wb') as wav:
+            wav.setnchannels(1); wav.setsampwidth(2); wav.setframerate(16000)
+            wav.writeframes(b'\x77\x77' * 16000)
+        replacement.replace(old)
+    elif failure == 'low_space':
+        from types import SimpleNamespace
+        monkeypatch.setattr(recording.os, 'statvfs', lambda path: SimpleNamespace(f_bavail=1, f_frsize=1))
+    if failure:
+        with pytest.raises(OSError):
+            await recording.preserve_negative(*f.negative_jobs.pop(0))
+        assert not saved.exists()
+        return
+    await recording.preserve_negative(*f.negative_jobs.pop(0))
     metadata = json.loads((saved / 'report.json').read_text())
     with wave.open(str(saved / 'microphone.wav'), 'rb') as wav:
         assert wav.readframes(wav.getnframes()) == (1000).to_bytes(2, 'little', signed=True) * 16000
@@ -333,9 +350,66 @@ def test_reconnect_preserves_pending_turn_summary(files):
         resumed.finish('shutdown')
 
 
-def test_reporting_turn_cannot_be_saved_as_its_own_negative(files):
+async def test_reporting_turn_cannot_be_saved_as_its_own_negative(files):
     cid = 'a' * 32
     capture(files, cid)
     start(files, 'report', cid)
     files.write(frame('false_wake', capture_id=cid, turn_id='report', claim_id='w1'))
+    await recording.preserve_negative(*files.negative_jobs.pop(0))
     assert not (recording.ROOT / 'negative-samples' / cid).exists()
+
+
+@pytest.mark.parametrize('mute', [False, True])
+async def test_negative_scan_yields_to_other_recorders(tmp_path, monkeypatch, mute):
+    configure(monkeypatch, tmp_path)
+    entered, release, other_written = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    original_lines, original_write = recording._json_lines, recording._Files.write
+    async def paused(path):
+        entered.set()
+        await release.wait()
+        async for row in original_lines(path):
+            yield row
+    monkeypatch.setattr(recording, '_json_lines', paused)
+    loop = asyncio.get_running_loop()
+    def observed(files, item):
+        result = original_write(files, item)
+        if files.session.device_name == 'Other':
+            loop.call_soon_threadsafe(other_written.set)
+        return result
+    monkeypatch.setattr(recording._Files, 'write', observed)
+    owner, other = session(), session()
+    owner.device_name, other.device_name = 'Owner', 'Other'
+    first, second = recording.ServerRecording(owner), recording.ServerRecording(other)
+    try:
+        cid = 'a' * 32
+        first.diagnostic({'type': 'capture_started', 'capture_id': cid, 'wake': True})
+        first.audio(b'\x01\x00' * 16000)
+        first.diagnostic({'type': 'turn_started', 'capture_id': cid, 'turn_id': 'target'})
+        first.diagnostic({'type': 'turn_finished', 'turn_id': 'target', 'next_action': 'listen'})
+        first.diagnostic({'type': 'false_wake', 'capture_id': cid, 'turn_id': 'report', 'claim_id': 'w1'})
+        await asyncio.wait_for(entered.wait(), 3)
+        if mute:
+            recording.disarm()
+        else:
+            second.diagnostic({'type': 'capture_started', 'capture_id': 'b' * 32, 'wake': False})
+            second.audio(b'\x02\x00' * 1600)
+            await asyncio.wait_for(other_written.wait(), 2)
+    finally:
+        release.set()
+        first.close(); second.close()
+        await asyncio.gather(first.wait_closed(), second.wait_closed())
+    if mute:
+        assert not (recording.ROOT / 'negative-samples' / ('a' * 32)).exists()
+
+
+async def test_close_drains_already_posted_diagnostic_marker(tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    recorder = recording.ServerRecording(session())
+    cid = 'a' * 32
+    recorder.diagnostic({'type': 'capture_started', 'capture_id': cid, 'wake': True})
+    asyncio.get_running_loop().call_soon(recorder.diagnostic, {
+        'type': 'false_wake', 'capture_id': cid, 'turn_id': 'report', 'claim_id': 'w1'})
+    recorder.close()
+    await recorder.wait_closed()
+    rows = [json.loads(line) for line in (recording.ROOT / 'turns.jsonl').read_text().splitlines()]
+    assert rows[-1]['event'] == 'false_wake'

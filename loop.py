@@ -1937,6 +1937,8 @@ async def _run_turn(d: _Driver, turn: _Turn, tt: Any) -> str:
     if d.record_transcript is not None:
         d.record_transcript({'type': 'turn_finished', 'turn_id': turn.turn_id,
                              'outcome': outcome, 'next_action': next_action,
+                             'end_ms': int(time.time() * 1000), 'transcript': str(turn.transcript) if turn.output is None else '',
+                             'reply': _diagnostic_reply(turn),
                              'playback_pending': bool(getattr(session, '_tail_active', False)
                                                       and session._tail_turn_id == turn.turn_id)})
     _finish_trace(tt, turn, reply, err=turn_err, barged=barged, next_action=next_action)
@@ -2213,6 +2215,21 @@ async def _stream_reply(d: _Driver, turn: _Turn, turn_task: asyncio.Future) -> N
         logger.warning("converse: turn abandoned after %.0fs without progress", d.turn_timeout)
     if speaking:
         d.session.set_playing(False)
+
+
+def _diagnostic_reply(turn: _Turn) -> str:
+    """Normalize every generated text piece once, independently of socket replay or TTS pacing."""
+    if turn.transient:
+        return ''
+    chunker = speech.sentence_chunker()
+    pieces = []
+    for delta in (turn.reply_parts or [turn.result.get('reply') or '']):
+        if isinstance(delta, Aside):
+            pieces.extend(speech.flush_sentences(chunker))
+        else:
+            pieces.extend(chunker.feed(delta))
+    pieces.extend(speech.flush_sentences(chunker))
+    return ''.join(piece for piece in pieces if piece.strip().upper() not in ('', '[SILENT]')).lstrip()
 
 
 def _record_history(history: list[dict[str, str]], turn: _Turn) -> str:
