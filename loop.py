@@ -1026,7 +1026,7 @@ class ConverseSession:
             return
         self._quiet_seconds += self._block / self._input_rate  # == 0.03 s per block
         if self._quiet_seconds + 1e-6 >= self._next_quiet_at:
-            self._claim_id = None  # the exchange a wake started has gone quiet
+            self.end_exchange()
             self.transcripts.put(QuietTick(round(self._quiet_seconds, 1)))
             self._next_quiet_at += self._quiet_interval
 

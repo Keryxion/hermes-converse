@@ -147,6 +147,16 @@ async def test_report_after_exchange_ends_and_recording_closes(den, tmp_path, mo
     wake_capture = next(f for f in frames if f['type'] == 'capture_started' and f['wake'])
     report = next(f for f in frames if f['type'] == 'false_wake')
     assert report['capture_id'] == wake_capture['capture_id']
+    saved = recording.ROOT / 'negative-samples' / report['capture_id']
+    assert (saved / 'microphone.wav').exists()
+    assert report['capture_id'] in (saved / 'source.jsonl').read_text()
+    assert json.loads((saved / 'report.json').read_text())['source_recording'] in {
+        path.stem for path in recording.ROOT.glob('*.jsonl')}
+    monkeypatch.setattr(recording, 'MAX_AGE_SECONDS', -1)
+    recording._cleanup()
+    assert not list(recording.ROOT.glob('*.jsonl'))
+    assert (saved / 'microphone.wav').read_bytes().startswith(b'RIFF')
+    assert report['capture_id'] in (saved / 'source.jsonl').read_text()
 
 
 async def test_recent_wake_expires(den, tmp_path, monkeypatch):
@@ -159,6 +169,29 @@ async def test_recent_wake_expires(den, tmp_path, monkeypatch):
         den.session.end_exchange()
         den.session._wake_report_deadline = 0
         assert await den.report() == 'no_wake'
+    finally:
+        den.session.stop()
+        recorder.close()
+        await recorder.wait_closed()
+
+
+async def test_quiet_end_starts_deadline_without_extending_it(den, tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    recorder = recording.ServerRecording(den.session)
+    den.session.start()
+    try:
+        wake(den.session)
+        await heard(den.session)
+        den.session.set_quiet_interval(.03)
+        den.session._quiet_held = False
+        den.session._account_received_silence()
+        deadline = den.session._wake_report_deadline
+        assert deadline is not None
+        den.session._account_received_silence()
+        assert den.session._wake_report_deadline == deadline
+        den.session._wake_report_deadline = 0
+        assert await den.report() == 'no_wake'
+        assert not den.turn.standby
     finally:
         den.session.stop()
         recorder.close()

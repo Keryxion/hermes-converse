@@ -324,6 +324,7 @@ class _ConversationFiles(_Files):
         self.conversation_turns = set()
         self.conversation_captures = set()
         self.closed_captures = deque(maxlen=256)
+        self.capture_files = {}  # bounded by the closed-capture history, plus active captures
         self.wake_deadline = None
         self.capture_failure = None
         self.active = False
@@ -367,6 +368,8 @@ class _ConversationFiles(_Files):
             self.event('recording_ended', reason=reason)
         self.closed_turns.extend(self.conversation_turns)
         self.closed_captures.extend(self.conversation_captures)
+        self.capture_files = {cid: stem for cid, stem in self.capture_files.items()
+                              if cid in self.closed_captures}
         self.conversation_turns.clear()
         self.conversation_captures.clear()
         self.close()
@@ -392,7 +395,8 @@ class _ConversationFiles(_Files):
         kind, tid, cid = frame.get('type'), frame.get('turn_id'), frame.get('capture_id')
         direction = item.get('event') if isinstance(item, dict) else None
         if ((tid and tid in self.closed_turns) or
-                (cid and cid in self.closed_captures and kind != 'false_wake')):
+                (cid and cid in self.closed_captures and
+                 not (direction == 'diagnostic' and kind == 'false_wake'))):
             return True  # a late report from an already-closed conversation
         wake = direction == 'client' and kind in ('wake', 'heard')
         capture = direction == 'diagnostic' and kind == 'capture_started'
@@ -424,12 +428,15 @@ class _ConversationFiles(_Files):
             self.output_turn_id = tid
         if not super().write(item):
             return False
+        if direction == 'diagnostic' and kind == 'false_wake':
+            self.preserve_negative(frame)
         reason = None
         if wake:
             self.claims.add(frame.get('claim_id'))
             if not self.had_turn and not self.captures:
                 self.wake_deadline = time.monotonic() + WAKE_TIMEOUT_SECONDS
         elif capture:
+            self.capture_files[cid] = self._stem
             self.captures.add(cid)
             self.conversation_captures.add(cid)
             self.wake_deadline = None
@@ -470,6 +477,50 @@ class _ConversationFiles(_Files):
             if reason:
                 self.finish(reason)
         return True
+
+    def preserve_negative(self, frame):
+        """Keep the original microphone and timeline before ordinary retention removes them."""
+        cid = frame.get('capture_id')
+        stem = self.capture_files.get(cid)
+        if stem is None or not isinstance(cid, str) or not cid.isalnum():
+            return
+        try:
+            with _locked_directory() as directory:
+                with suppress(FileExistsError):
+                    os.mkdir('negative-samples', mode=0o700, dir_fd=directory)
+                archive = os.open('negative-samples', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                  dir_fd=directory)
+                try:
+                    with suppress(FileExistsError):
+                        os.mkdir(cid, mode=0o700, dir_fd=archive)
+                    sample = os.open(cid, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=archive)
+                    try:
+                        try:
+                            os.stat('report.json', dir_fd=sample, follow_symlinks=False)
+                            return
+                        except FileNotFoundError:
+                            for name in ('microphone.wav', 'source.jsonl'):
+                                with suppress(FileNotFoundError):
+                                    os.unlink(name, dir_fd=sample)
+                        # A report is the completion marker. Incomplete copies are never listed.
+                        for suffix, name in (('.wav', 'microphone.wav'), ('.jsonl', 'source.jsonl')):
+                            source_name = stem + suffix
+                            if not stat.S_ISREG(os.stat(source_name, dir_fd=directory, follow_symlinks=False).st_mode):
+                                raise OSError('recording is not a regular file')
+                            # Same filesystem: preserve without copying hours of audio or blocking a worker.
+                            os.link(source_name, name, src_dir_fd=directory, dst_dir_fd=sample,
+                                    follow_symlinks=False)
+                        with _open_private(sample, 'report.json', 'wb') as outgoing:
+                            outgoing.write(json.dumps({'reported_unix_ms': int(time.time() * 1000),
+                                                       'source_recording': stem, **frame}).encode())
+                    finally:
+                        os.close(sample)
+                finally:
+                    os.close(archive)
+        except FileExistsError:
+            pass  # Repeated reports preserve the first saved sample.
+        except OSError:
+            log.warning('could not preserve negative wake sample: capture=%s', cid, exc_info=True)
 
 
 _mute_disarmed = False

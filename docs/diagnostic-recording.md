@@ -43,7 +43,12 @@ file or the recording directory is deleted or replaced, the next recording event
 set, recreating the directory when needed. Deleted audio is not copied into the new set.
 
 To flag a false wake, tell the assistant it was not being called: its `report_false_wake` tool
-writes a `false_wake` event naming the capture. Find them with `grep -l '"false_wake"' *.jsonl`.
+writes a `false_wake` event naming the capture. Each report automatically preserves the source
+microphone recording, timeline and report metadata in `negative-samples/<capture_id>/`.
+These saved files contain the source conversation context, including wake pre-roll. They remain
+until explicitly deleted; ordinary seven-day and count retention applies only to working recordings.
+The source can be an earlier recording than the report. Hard links avoid copying long recordings;
+an active source continues writing until it closes. Repeated reports keep the first saved sample.
 
 Recording is off by default. Enable it with the consent of people whose audio and text may
 be captured. Server mute closes and permanently disarms recording for the process; a restart
@@ -54,7 +59,7 @@ sets, kept for wake-word training; opening a new set replaces the oldest inactiv
 sets are active, under 1 GiB of disk is free (nothing is evicted then), or the bounded writer
 queue fills, recording stops accepting data. Files older than 7 days are removed on startup,
 hourly and when opening a set, except while in use. Household audio and transcripts therefore
-stay on the host for up to a week. A set is typically 1-3 MB, so a full directory uses about
+stay in working recordings for up to a week; saved negative samples remain until deleted. A set is typically 1-3 MB, so a full directory uses about
 1-3 GB. With the service stopped, remove retained files manually. Audio is not uploaded.
 
 Diagnostics also include each wake election's candidates, reported confidence/volume/time,
