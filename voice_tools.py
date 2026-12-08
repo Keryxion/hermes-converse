@@ -15,6 +15,7 @@ PLATFORMS = ("converse",)  # converse_voice defaults on for voice conversations 
 GLOBAL_TOOLSET = "converse_global"  # on everywhere: tools that work from any conversation
 TONES = ("confirm", "error")
 TONE_TTL = 30  # seconds a tone may wait behind queued speech before it is stale
+REVIEW_REASON_TIMEOUT = 20
 
 SCHEMAS = {
     "client_diagnostics": {
@@ -101,10 +102,10 @@ SCHEMAS = {
     "request_review": {
         "name": "request_review",
         "description": (
-            "Voice devices only. Save this recorded conversation for investigation when the person says "
+            "Voice devices only. Mark this recorded conversation for investigation when the person says "
             "'please review this', 'save this for review', or asks to flag a voice problem for review. "
-            "Preserves microphone audio, reply audio and diagnostics in the To review folder. "
-            "When the result is ok, say nothing and return to standby."),
+            "Include their reason when given inline. Without a reason this tool asks one short question "
+            "and records the answer, or an empty reason if they do not answer. It does not end listening."),
         "parameters": {"type": "object", "properties": {
             "reason": {"type": "string", "description": "What the person wants investigated."}}},
     },
@@ -229,17 +230,45 @@ def make_handlers(hub: Any) -> dict[str, Callable[..., Any]]:
             attachment.session.ignore_microphone(muted=False)
         return _result("ok")
 
-    def request_review(args: dict, **kw: Any) -> str:
+    async def request_review(args: dict, **kw: Any) -> str:
         error, attachment = device()
         if attachment is None:
             return _result(error)
+        session = attachment.session
         reason = args.get("reason")
-        result = attachment.session.request_review(
-            attachment.conversation_id, reason if isinstance(reason, str) else "")
-        if result != "ok":
-            return _result(result)
-        speak_this({"text": ""})
-        return standby({})
+        reason = reason.strip() if isinstance(reason, str) else ""
+        capture_id = getattr(session, '_diagnostic_capture_id', None)
+        turn_id = session._active_turn_id
+        if not any(r._queue is not None and not r._disarmed for r in session._diagnostic_recordings):
+            return _result("recording_off")
+        if not reason:
+            async def ask():
+                from .loop import Aside
+                if session.answer_hook is not None:
+                    return ""
+                answer = asyncio.get_running_loop().create_future()
+                def take(text):
+                    if not answer.done():
+                        answer.set_result(str(text))
+                    return True
+                session.answer_hook, session.answer_taken = take, False
+                try:
+                    turn = turn_of(attachment)
+                    if turn is not None:
+                        session.playback_until = float('inf')
+                        turn.on_delta(Aside("What should I look at?\n"))
+                    else:
+                        return ""
+                    async with asyncio.timeout(REVIEW_REASON_TIMEOUT):
+                        return await answer
+                except TimeoutError:
+                    return ""
+                finally:
+                    if session.answer_hook is take:
+                        session.answer_hook = None
+            reason = await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(ask(), session._worker.get_loop()))
+        return _result(session.request_review(attachment.conversation_id, reason,
+                                             capture_id=capture_id, turn_id=turn_id))
 
     async def controls(args: dict, **kw: Any) -> str:
         from .admin import _is_level
@@ -327,7 +356,7 @@ def register_tools(ctx: Any, hub: Any) -> None:
     lock = threading.Lock()
 
     def post_tool_call(*, tool_name=None, args=None, result=None, session_id=None, turn_id=None, **kw):
-        if tool_name in ("report_false_wake", "request_review"):
+        if tool_name == "report_false_wake":
             args = {"text": ""}  # an accepted report silences the turn, as speak_this("") does
         elif tool_name != "speak_this":
             return

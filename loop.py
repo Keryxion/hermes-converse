@@ -488,6 +488,7 @@ class ConverseSession:
         self._wake_word: Optional[str] = None  # of the latest granted claim
         self._wake_capture: Optional[dict] = None  # the latest capture a wake opened
         self._wake_report_deadline: Optional[float] = None
+        self._wake_reported = False
         self.session_id = uuid.uuid4().hex  # echoed in `ready`, joinable across client/server traces
         self.device_name: Optional[str] = None  # trace only; set by the route
         # Trace bookkeeping: the wake claim the current exchange belongs to, the live turn trace,
@@ -770,6 +771,7 @@ class ConverseSession:
         if claim_id is not None and claim_id == self._claim_id:
             self._wake_capture = None
             self._wake_report_deadline = None
+            self._wake_reported = False
             self._claim_granted, self._wake_word = True, wake_word
 
     # ── input task ──
@@ -958,20 +960,25 @@ class ConverseSession:
             if (wake is None or wake["claim_id"] is None or
                     (self._wake_report_deadline is not None and time.monotonic() >= self._wake_report_deadline)):
                 return "no_wake"
+            if self._wake_reported:
+                return "already_reported"
+            self._wake_reported = True
             frame = {"type": "false_wake", **wake, "turn_id": self._active_turn_id,
                      "device_name": self.device_name, "conversation_id": conversation_id, "reason": reason}
         self._record_diagnostic(frame)
         return "ok"
 
-    def request_review(self, conversation_id: str, reason: str) -> str:
+    def request_review(self, conversation_id: str, reason: str, *, capture_id=None, turn_id=None) -> str:
         """Preserve the recorded conversation for a person to investigate."""
         with self._state_lock:
             if not any(r._queue is not None and not r._disarmed for r in self._diagnostic_recordings):
                 return "recording_off"
-            capture_id = getattr(self, '_diagnostic_capture_id', None)
-            if capture_id is None:
+            capture_id = capture_id or getattr(self, '_diagnostic_capture_id', None)
+            turn_id = turn_id or self._active_turn_id
+            if capture_id is None and turn_id is None:
                 return "no_capture"
-            frame = {"type": "review_requested", "capture_id": capture_id, "turn_id": self._active_turn_id,
+            frame = {"type": "review_requested", "capture_id": capture_id,
+                     "turn_id": turn_id,
                      "device_name": self.device_name, "conversation_id": conversation_id, "reason": reason}
         self._record_diagnostic(frame)
         return "ok"

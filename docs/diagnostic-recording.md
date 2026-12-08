@@ -42,17 +42,28 @@ Reconnects create a new set; `session_id` joins a resumed interaction across set
 file or the recording directory is deleted or replaced, the next recording event opens a fresh
 set, recreating the directory when needed. Deleted audio is not copied into the new set.
 
-To flag a false wake, tell the assistant it was not being called: its `report_false_wake` tool
-writes a `false_wake` event naming the capture. Each report automatically preserves the source
-microphone recording, timeline and report metadata in `negative-samples/<capture_id>/`.
-These saved files contain the source conversation context, including wake pre-roll. They remain
-until explicitly deleted; ordinary seven-day and count retention applies only to working recordings.
-The source can be an earlier recording than the report. Hard links avoid copying long recordings;
-an active source continues writing until it closes. Repeated reports keep the first saved sample.
-Say “please review this” to save a conversation for investigation instead: `request_review`
-preserves it in `to-review/<capture_id>/`, with the same microphone, timeline and report files.
-Both collections also preserve `reply.wav` when reply audio exists. Review requests do not label
-audio as negative training data. Both tools silence the successful reporting turn and return to standby.
+To flag a false wake, tell the assistant it was not being called. `report_false_wake` appends
+one marker targeting the most recent wake; a wake can only be flagged once. It remains eligible
+until another wake is granted or 30 seconds after the exchange ends, whichever comes first.
+
+Say “please review this” to append a review marker. `request_review` asks “What should I look at?”
+when no reason was given inline, stores the answer as the reason, and saves an empty reason if
+there is no answer within 20 seconds. A review request does not request standby or stop listening.
+
+`turns.jsonl` is the append-only index of completed turns and report markers. Each turn line
+includes its session, conversation and device, timestamps, transcript, reply text, recording name, capture/turn
+IDs and microphone/reply file pointers. Markers identify the target capture and reporting turn.
+At 16 MiB the index is compacted atomically to its newest complete lines (about 8 MiB).
+The source recordings still follow ordinary retention; markers do not retain audio indefinitely.
+
+The debugger shows markers and creates files only when **Export audio** is selected.
+Negative exports in `negative-samples/` include only the targeted wake's pre-roll and microphone
+audio, plus that turn's reply. The report turn is excluded; if the report itself is the wake's
+only turn, there is no eligible negative audio. Review exports in `to-review/` include about
+the preceding five minutes of turns from the same conversation; the request turn may be included.
+Exports are ZIPs containing per-turn WAV clips and `manifest.json`, written by temporary file
+and atomic rename. They remain until explicitly deleted. Regrouping at export time does not
+change the original recordings or marker log.
 
 Recording is off by default. Enable it with the consent of people whose audio and text may
 be captured. Server mute closes and permanently disarms recording for the process; a restart
@@ -63,7 +74,7 @@ sets, kept for wake-word training; opening a new set replaces the oldest inactiv
 sets are active, under 1 GiB of disk is free (nothing is evicted then), or the bounded writer
 queue fills, recording stops accepting data. Files older than 7 days are removed on startup,
 hourly and when opening a set, except while in use. Household audio and transcripts therefore
-stay in working recordings for up to a week; saved negative samples remain until deleted. A set is typically 1-3 MB, so a full directory uses about
+stay in working recordings for up to a week; exported training/review clips remain until deleted. A set is typically 1-3 MB, so a full directory uses about
 1-3 GB. With the service stopped, remove retained files manually. Audio is not uploaded.
 
 Diagnostics also include each wake election's candidates, reported confidence/volume/time,

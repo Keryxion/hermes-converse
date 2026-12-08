@@ -16,7 +16,7 @@ def frame(kind, *, direction='diagnostic', **fields):
 
 
 def events(root):
-    return [json.loads(line) for line in next(root.glob('*.jsonl')).read_text().splitlines()]
+    return [json.loads(line) for line in next(root.glob('input-*.jsonl')).read_text().splitlines()]
 
 
 @pytest.fixture
@@ -86,7 +86,7 @@ def test_followups_and_barge_in_stay_in_one_file_until_standby(files):
     files.write(recording._Audio(b'\x03\x00' * 160))
     files.write(frame('playback_ended', turn_id='t3', reason='reported'))
     assert files.events is None
-    assert len(list(recording.ROOT.glob('*.jsonl'))) == 1
+    assert len(list(recording.ROOT.glob('input-*.jsonl'))) == 1
     timeline = events(recording.ROOT)
     assert [e['frame']['turn_id'] for e in timeline if e.get('frame', {}).get('type') == 'turn_started'] == ['t1', 't2', 't3']
     assert timeline[-1]['reason'] == 'standby'
@@ -96,7 +96,7 @@ def test_followups_and_barge_in_stay_in_one_file_until_standby(files):
     files.write(frame('stt_completed', capture_id='c2', text='old'))
     start(files, 't4')
     finish(files, 't4')
-    paths = list(recording.ROOT.glob('*.jsonl'))
+    paths = list(recording.ROOT.glob('input-*.jsonl'))
     assert len(paths) == 2
     newest = next(p for p in paths if 't4' in p.read_text())
     assert 't2' not in newest.read_text() and 'old' not in newest.read_text()
@@ -152,13 +152,13 @@ async def test_wake_timeout_and_max_age_are_per_recording(tmp_path, monkeypatch)
     r = recording.ServerRecording(session())
     r.frame({'type': 'wake', 'claim_id': 'wake'}, direction='client')
     async with asyncio.timeout(3):
-        while not list(recording.ROOT.glob('*.jsonl')) or 'wake_timeout' not in next(recording.ROOT.glob('*.jsonl')).read_text():
+        while not list(recording.ROOT.glob('input-*.jsonl')) or 'wake_timeout' not in next(recording.ROOT.glob('input-*.jsonl')).read_text():
             await asyncio.sleep(.01)
     assert r._queue is not None  # the socket remains able to record a new conversation
     monkeypatch.setattr(recording, 'MAX_DURATION_SECONDS', .02)
     r.diagnostic({'type': 'turn_started', 'turn_id': 't2', 'source': 'server'})
     async with asyncio.timeout(3):
-        while len(list(recording.ROOT.glob('*.jsonl'))) < 2 or not any('max_age' in p.read_text() for p in recording.ROOT.glob('*.jsonl')):
+        while len(list(recording.ROOT.glob('input-*.jsonl'))) < 2 or not any('max_age' in p.read_text() for p in recording.ROOT.glob('input-*.jsonl')):
             await asyncio.sleep(.01)
     r.close(); await r.wait_closed()
 
@@ -176,7 +176,7 @@ def test_overlapping_turns_label_output_samples_with_their_turn_id(files):
     files.write(frame('speaking', direction='server', turn_id='t2'))
     files.write((b'\x02\x00' * 240, now))
     finish(files, 't2')
-    path = next(recording.ROOT.glob('*.jsonl'))
+    path = next(recording.ROOT.glob('input-*.jsonl'))
     timeline = [json.loads(line) for line in path.read_text().splitlines()]
     assert [e['frame']['turn_id'] for e in timeline
             if e.get('frame', {}).get('type') == 'turn_started'] == ['t1', 't2']
@@ -211,7 +211,7 @@ async def test_socket_followup_and_tail_barge_share_recording(tmp_path, monkeypa
         ws, _ = await _connect(client)
         await ws.send_json({'type': 'state', 'state': 'standby'})
         await asyncio.sleep(.03)
-        assert not list(recording.ROOT.glob('*.jsonl'))
+        assert not list(recording.ROOT.glob('input-*.jsonl'))
         await ws.send_bytes(b''.join(_speech_then_silence_pcm()))
         first, _ = await _collect_turn(ws, drain=not interrupt_tail)
         tid1 = first[-1]['turn_id']
@@ -223,8 +223,8 @@ async def test_socket_followup_and_tail_barge_share_recording(tmp_path, monkeypa
         tid2 = second[-1]['turn_id']
         assert tid1 != tid2
         await ws.send_json({'type': 'state', 'turn_id': tid2, 'state': 'standby'})
-        await wait_for(lambda: any('recording_ended' in p.read_text() for p in recording.ROOT.glob('*.jsonl')))
-        paths = list(recording.ROOT.glob('*.jsonl'))
+        await wait_for(lambda: any('recording_ended' in p.read_text() for p in recording.ROOT.glob('input-*.jsonl')))
+        paths = list(recording.ROOT.glob('input-*.jsonl'))
         assert len(paths) == 1
         first_recording = paths[0].read_text()
         assert tid1 in first_recording and tid2 in first_recording
@@ -236,7 +236,7 @@ async def test_socket_followup_and_tail_barge_share_recording(tmp_path, monkeypa
                        e.get('frame', {}).get('type') == 'capture_started' for e in timeline)
         await ws.send_bytes(b''.join(_speech_then_silence_pcm()))
         third, _ = await _collect_turn(ws)
-        await wait_for(lambda: len(list(recording.ROOT.glob('*.jsonl'))) == 2)
+        await wait_for(lambda: len(list(recording.ROOT.glob('input-*.jsonl'))) == 2)
         assert third[-1]['turn_id'] not in paths[0].read_text()
         await ws.send_json({'stop': True})
         await ws.close()

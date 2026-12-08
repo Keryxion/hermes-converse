@@ -14,9 +14,9 @@ Files live under `~/.hermes/logs/converse-recordings`:
 
 Each WAV is mono, signed 16-bit little-endian PCM. Its rate is in the WAV header
 and recording metadata. Opus transport audio is decoded before recording.
-A direction with no audio has no WAV. A failed wake can have only JSONL.
+A direction with no audio has no WAV; a failed wake can have only JSONL.
 
-Reported false wakes are preserved in `negative-samples/<capture_id>/` as `microphone.wav`, `source.jsonl` and `report.json` until explicitly deleted. Working recordings keep up to 1,000 sets: a new set replaces the
+The server keeps up to 1,000 working recording sets: a new set replaces the
 oldest inactive one, and inactive sets older than 7 days are removed. No set starts with
 under 1 GiB of disk free, and then none is evicted.
 
@@ -33,6 +33,15 @@ in that conversation. Disconnect, shutdown, mute, overflow, and the 24-hour reco
 limit also end recording. Reconnection starts a separate set on activity; `session_id`
 and `turn_id` join resumed work. Replacing or deleting active files starts a fresh set
 on the next event, with reason `files_replaced`; removed audio is never copied back.
+
+`turns.jsonl` appends one `event: "turn"` line per completed turn: session/conversation/device,
+`turn_id`, `capture_id`, `start_ms`, `user_end_ms`, `end_ms`, `transcript`, `reply`,
+`recording`, `microphone` and `reply_audio` file pointers. `false_wake` and
+`review_requested` markers carry their diagnostic fields plus `unix_ms`, `session_id`
+and source `recording`. At 16 MiB, atomically retain the newest complete lines
+(about 8 MiB). Markers do not extend source-audio retention. Export selects the targeted
+wake and reply (excluding its report turn) into `negative-samples/`, or the preceding
+five minutes of conversation turns into `to-review/`, as ZIPs of WAV clips and a manifest.
 
 ## Events and ownership
 
@@ -58,8 +67,8 @@ Local diagnostic frames describe boundaries explicitly:
 | `stt_completed` | `capture_id`, `text`, `text_chars`: transcription result, possibly empty. |
 | `capture_finished` | `capture_id`, `outcome`: `request`, `answer`, `empty`, or `abandoned`. A request awaits its owning turn. |
 | `capture_abandoned` | `capture_id`, `reason`: capture raised or was cancelled. |
-| `false_wake` | `capture_id`, `claim_id`, `wake_word`, `turn_id`, `device_name`, `conversation_id`, `reason`: that capture is a negative wake-word sample. Find its `capture_started` by `capture_id` across recording timelines; microphone audio and pre-roll are in the capture's set, which may precede the report's set. |
-| `review_requested` | `capture_id`, `turn_id`, `device_name`, `conversation_id`, `reason`: the recorded conversation was saved in `to-review/<capture_id>/` for investigation, with microphone/reply audio, source timeline and `report.json`. |
+| `false_wake` | `capture_id`, `claim_id`, `wake_word`, `turn_id`, `device_name`, `conversation_id`, `reason`: marks the latest wake for negative export, at most once per wake, until the next granted wake or 30 seconds after exchange end (whichever comes first). Find its capture/audio by `capture_id` across timelines; exclude the reporting `turn_id` from negative exports. |
+| `review_requested` | `capture_id`, `turn_id`, `device_name`, `conversation_id`, `reason`: marks a review request; `reason` is supplied inline, collected by one short question, or empty after no answer. A marker does not change standby or create exported files. |
 | `turn_started` | `turn_id`, `capture_id` (nullable), `source`: `speech`, `server`, or `resume`. Join capture to turn by ID, never proximity. |
 | `turn_finished` | `turn_id`, `outcome`, `next_action`, `playback_pending`: generation/sending ended; playback may continue. |
 | `playback_ended` | `turn_id`, `reason`: `reported`, `timeout`, `interrupted`, or `disconnected`. |
@@ -125,13 +134,4 @@ Conversation with barge-in (audio payloads omitted):
 {"event":"diagnostic","unix_ms":1800000001900,"frame":{"type":"turn_finished","turn_id":"t2","outcome":"completed","next_action":"standby","playback_pending":true}}
 {"event":"diagnostic","unix_ms":1800000001950,"frame":{"type":"playback_ended","turn_id":"t2","reason":"reported"}}
 {"event":"recording_ended","unix_ms":1800000001951,"reason":"standby"}
-```
-
-Denied wake with no audio (neither WAV exists):
-
-```jsonl
-{"event":"recording_started","unix_ms":1800000010000,"reason":"wake","session_id":"s2","device_name":"Kitchen","vad":"silero","rate":16000,"output_rate":24000}
-{"event":"client","unix_ms":1800000010000,"frame":{"type":"wake","claim_id":"w1","wake_word":"Hey Arya"}}
-{"event":"server","unix_ms":1800000010100,"frame":{"type":"wake_deny","claim_id":"w1","wake_word":"Hey Arya"}}
-{"event":"recording_ended","unix_ms":1800000010101,"reason":"wake_denied"}
 ```

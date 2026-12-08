@@ -40,14 +40,15 @@ def _enabled():
 
 
 @contextmanager
-def _locked_directory(*, create=False):
+def _locked_directory(*, create=False, lock=True):
     if create:
         ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         if os.fstat(fd).st_uid != os.getuid():
             raise PermissionError('diagnostic directory must be owned by the service user')
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if lock:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         os.fchmod(fd, 0o700)
         yield fd
     finally:
@@ -325,6 +326,9 @@ class _ConversationFiles(_Files):
         self.conversation_captures = set()
         self.closed_captures = deque(maxlen=256)
         self.capture_files = {}  # bounded by the closed-capture history, plus active captures
+        self.capture_times = {}
+        self.capture_ends = {}
+        self.turn_rows = {}
         self.wake_deadline = None
         self.capture_failure = None
         self.active = False
@@ -382,6 +386,8 @@ class _ConversationFiles(_Files):
         self.claims.clear()
         self.had_turn = self.standby = False
         self.last_turn = self.deadline = self.wake_deadline = None
+        self.capture_times = {cid: t for cid, t in self.capture_times.items() if cid in self.closed_captures}
+        self.capture_ends = {cid: t for cid, t in self.capture_ends.items() if cid in self.closed_captures}
         self.active = False
 
     def timeout(self):
@@ -394,6 +400,10 @@ class _ConversationFiles(_Files):
             frame = {}
         kind, tid, cid = frame.get('type'), frame.get('turn_id'), frame.get('capture_id')
         direction = item.get('event') if isinstance(item, dict) else None
+        if direction == 'diagnostic' and kind in ('false_wake', 'review_requested'):
+            self.log_turn_frame(frame, item.get('received_unix_ms') or int(time.time() * 1000))
+            # Markers belong to the bounded turn log, even after standby closed the source set.
+            return super().write(item) if self.active else True
         if ((tid and tid in self.closed_turns) or
                 (cid and cid in self.closed_captures and
                  not (direction == 'diagnostic' and kind == 'false_wake'))):
@@ -428,10 +438,8 @@ class _ConversationFiles(_Files):
             self.output_turn_id = tid
         if not super().write(item):
             return False
-        if direction == 'diagnostic' and kind == 'false_wake':
-            self.preserve_sample(frame, 'negative-samples')
-        elif direction == 'diagnostic' and kind == 'review_requested':
-            self.preserve_sample(frame, 'to-review')
+        if direction == 'diagnostic':
+            self.log_turn_frame(frame, item.get('received_unix_ms') or int(time.time() * 1000))
         reason = None
         if wake:
             self.claims.add(frame.get('claim_id'))
@@ -439,6 +447,7 @@ class _ConversationFiles(_Files):
                 self.wake_deadline = time.monotonic() + WAKE_TIMEOUT_SECONDS
         elif capture:
             self.capture_files[cid] = self._stem
+            self.capture_times[cid] = item.get('received_unix_ms') or int(time.time() * 1000)
             self.captures.add(cid)
             self.conversation_captures.add(cid)
             self.wake_deadline = None
@@ -480,52 +489,63 @@ class _ConversationFiles(_Files):
                 self.finish(reason)
         return True
 
-    def preserve_sample(self, frame, folder):
-        """Keep the original microphone and timeline before ordinary retention removes them."""
-        cid = frame.get('capture_id')
-        stem = self.capture_files.get(cid)
-        if stem is None or not isinstance(cid, str) or not cid.isalnum():
+    def log_turn_frame(self, frame, timestamp):
+        kind, tid = frame.get('type'), frame.get('turn_id')
+        if kind == 'endpoint':
+            self.capture_ends[frame.get('capture_id')] = timestamp
+        if kind in ('false_wake', 'review_requested'):
+            cid = frame.get('capture_id')
+            append_turn_log({'event': kind, 'unix_ms': timestamp, 'session_id': self.session.session_id,
+                             'recording': self.capture_files.get(cid, self._stem), **frame})
             return
-        try:
-            with _locked_directory() as directory:
-                with suppress(FileExistsError):
-                    os.mkdir(folder, mode=0o700, dir_fd=directory)
-                archive = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                                  dir_fd=directory)
-                try:
-                    with suppress(FileExistsError):
-                        os.mkdir(cid, mode=0o700, dir_fd=archive)
-                    sample = os.open(cid, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=archive)
-                    try:
-                        try:
-                            os.stat('report.json', dir_fd=sample, follow_symlinks=False)
-                            return
-                        except FileNotFoundError:
-                            for name in ('microphone.wav', 'source.jsonl', 'reply.wav'):
-                                with suppress(FileNotFoundError):
-                                    os.unlink(name, dir_fd=sample)
-                        # A report is the completion marker. Incomplete copies are never listed.
-                        for suffix, name in (('.wav', 'microphone.wav'), ('.jsonl', 'source.jsonl'),
-                                             ('-output.wav', 'reply.wav')):
-                            source_name = stem + suffix
-                            if suffix == '-output.wav' and not os.path.exists(ROOT / source_name):
-                                continue
-                            if not stat.S_ISREG(os.stat(source_name, dir_fd=directory, follow_symlinks=False).st_mode):
-                                raise OSError('recording is not a regular file')
-                            # Same filesystem: preserve without copying hours of audio or blocking a worker.
-                            os.link(source_name, name, src_dir_fd=directory, dst_dir_fd=sample,
-                                    follow_symlinks=False)
-                        with _open_private(sample, 'report.json', 'wb') as outgoing:
-                            outgoing.write(json.dumps({'reported_unix_ms': int(time.time() * 1000),
-                                                       'source_recording': stem, **frame}).encode())
-                    finally:
-                        os.close(sample)
-                finally:
-                    os.close(archive)
-        except FileExistsError:
-            pass  # Repeated reports preserve the first saved sample.
-        except OSError:
-            log.warning('could not preserve voice sample: folder=%s capture=%s', folder, cid, exc_info=True)
+        if tid is None or kind not in ('transcript', 'turn_started', 'turn_finished'):
+            return
+        row = self.turn_rows.setdefault(tid, {'event': 'turn', 'turn_id': tid,
+            'session_id': self.session.session_id, 'device_name': getattr(self.session, 'device_name', None),
+            'conversation_id': getattr(self.session, 'conversation_id', None),
+            'unix_ms': timestamp, 'transcript': '', 'reply': ''})
+        if kind == 'transcript':
+            if frame.get('role') == 'user':
+                row['transcript'] = frame.get('text', '')
+                row['activation'] = frame.get('activation')
+            elif frame.get('role') == 'assistant':
+                row['reply'] += frame.get('text', '')
+        elif kind == 'turn_started':
+            cid = frame.get('capture_id')
+            row.update(capture_id=cid, recording=self._stem,
+                       start_ms=self.capture_times.get(cid, timestamp) - 1200,
+                       user_end_ms=self.capture_ends.get(cid, timestamp),
+                       microphone=self._stem + '.wav', reply_audio=self._stem + '-output.wav')
+        elif kind == 'turn_finished':
+            row.update(end_ms=timestamp, outcome=frame.get('outcome'))
+            append_turn_log(row)
+            self.turn_rows.pop(tid, None)
+
+
+TURN_LOG_MAX_BYTES = 16 * 1024 * 1024
+_turn_log_lock = threading.Lock()
+
+
+def append_turn_log(row):
+    """Append turn summaries and markers; retain a bounded tail without touching audio."""
+    if not _enabled():
+        return
+    with _turn_log_lock, _locked_directory(create=True, lock=False) as directory:
+        fd = os.open('turns.jsonl', os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW,
+                     0o600, dir_fd=directory)
+        with os.fdopen(fd, 'ab', buffering=0) as log_file:
+            log_file.write((json.dumps(row) + '\n').encode())
+            oversized = os.fstat(log_file.fileno()).st_size > TURN_LOG_MAX_BYTES
+        if oversized:
+            fd = os.open('turns.jsonl', os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+            with os.fdopen(fd, 'rb') as source:
+                source.seek(max(0, os.fstat(source.fileno()).st_size - TURN_LOG_MAX_BYTES // 2))
+                source.readline()  # discard a partial first line
+                tail = source.read()
+            name = 'turns-' + uuid.uuid4().hex + '.tmp'
+            with _open_private(directory, name, 'wb') as target:
+                target.write(tail)
+            os.rename(name, 'turns.jsonl', src_dir_fd=directory, dst_dir_fd=directory)
 
 
 _mute_disarmed = False

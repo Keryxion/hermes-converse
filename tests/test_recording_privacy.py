@@ -47,7 +47,7 @@ async def test_disabled_gate_stops_existing_stream_and_rms_timeline(tmp_path, mo
     await r.wait_closed()
     with wave.open(str(next(p for p in recording.ROOT.glob('*.wav') if not p.stem.endswith('-output'))), 'rb') as wav:
         assert wav.getnframes() == 1600
-    assert '"rms": 1000.0' in next(recording.ROOT.glob('*.jsonl')).read_text()
+    assert '"rms": 1000.0' in next(recording.ROOT.glob('input-*.jsonl')).read_text()
     assert recording.ROOT.stat().st_mode & 0o777 == 0o700
     assert all(p.stat().st_mode & 0o777 == 0o600 for p in recording.ROOT.iterdir())
 

@@ -31,7 +31,7 @@ def den(monkeypatch):
         # Hermes runs a plain tool handler on a worker thread.
         return json.loads(await asyncio.to_thread(make_handlers(hub)["report_false_wake"], args))["result"]
 
-    return SimpleNamespace(session=session, turn=turn, report=report, env=env)
+    return SimpleNamespace(session=session, turn=turn, report=report, env=env, hub=hub)
 
 
 async def heard(session, record=lambda pcm: None):
@@ -64,7 +64,7 @@ async def test_the_report_names_the_wake_capture_even_from_a_follow_up(den, tmp_
         recorder.close()
         await recorder.wait_closed()
     assert den.turn.standby and den.turn.exclusive
-    path = next(recording.ROOT.glob('*.jsonl'))
+    path = next(recording.ROOT.glob('input-*.jsonl'))
     timeline = [json.loads(line) for line in path.read_text().splitlines()]
     frames = [e['frame'] for e in timeline if e['event'] == 'diagnostic']
     first, follow_up = [f for f in frames if f['type'] == 'capture_started']
@@ -117,7 +117,8 @@ def test_offered_regardless_of_recording_and_silences_the_turn(monkeypatch, enab
     assert "check_fn" not in tools[tool]
     ids = dict(session_id="s", turn_id="t")
     hooks["post_tool_call"](tool_name=tool, args={}, result='{"result": "ok"}', **ids)
-    assert hooks["transform_llm_output"](response_text="(empty)", platform="converse", **ids) == "[SILENT]"
+    expected = '[SILENT]' if tool == 'report_false_wake' else None
+    assert hooks["transform_llm_output"](response_text="(empty)", platform="converse", **ids) == expected
 
 
 async def test_report_after_exchange_ends_and_recording_closes(den, tmp_path, monkeypatch):
@@ -132,7 +133,7 @@ async def test_report_after_exchange_ends_and_recording_closes(den, tmp_path, mo
         recorder.diagnostic({'type': 'turn_finished', 'turn_id': 'first', 'next_action': 'standby'})
         den.session.end_exchange()
         async with asyncio.timeout(5):
-            while not any('recording_ended' in path.read_text() for path in recording.ROOT.glob('*.jsonl')):
+            while not any('recording_ended' in path.read_text() for path in recording.ROOT.glob('input-*.jsonl')):
                 await asyncio.sleep(0.01)
         await heard(den.session, recorder.audio)
         den.session.begin_turn('followup', tts_stop=SimpleNamespace(is_set=lambda: False),
@@ -143,22 +144,18 @@ async def test_report_after_exchange_ends_and_recording_closes(den, tmp_path, mo
         recorder.close()
         await recorder.wait_closed()
     timelines = [[json.loads(line) for line in path.read_text().splitlines()]
-                 for path in recording.ROOT.glob('*.jsonl')]
+                 for path in recording.ROOT.glob('input-*.jsonl')]
     assert len(timelines) == 2
     frames = [event['frame'] for timeline in timelines for event in timeline if event['event'] == 'diagnostic']
     wake_capture = next(f for f in frames if f['type'] == 'capture_started' and f['wake'])
     report = next(f for f in frames if f['type'] == 'false_wake')
     assert report['capture_id'] == wake_capture['capture_id']
-    saved = recording.ROOT / 'negative-samples' / report['capture_id']
-    assert (saved / 'microphone.wav').exists()
-    assert report['capture_id'] in (saved / 'source.jsonl').read_text()
-    assert json.loads((saved / 'report.json').read_text())['source_recording'] in {
-        path.stem for path in recording.ROOT.glob('*.jsonl')}
-    monkeypatch.setattr(recording, 'MAX_AGE_SECONDS', -1)
-    recording._cleanup()
-    assert not list(recording.ROOT.glob('*.jsonl'))
-    assert (saved / 'microphone.wav').read_bytes().startswith(b'RIFF')
-    assert report['capture_id'] in (saved / 'source.jsonl').read_text()
+    rows = [json.loads(line) for line in (recording.ROOT / 'turns.jsonl').read_text().splitlines()]
+    marker = next(row for row in rows if row['event'] == 'false_wake')
+    assert marker['capture_id'] == report['capture_id']
+    assert marker['recording'] in {path.stem for path in recording.ROOT.glob('input-*.jsonl')}
+    assert not (recording.ROOT / 'negative-samples').exists()
+
 
 
 async def test_recent_wake_expires(den, tmp_path, monkeypatch):
@@ -200,26 +197,76 @@ async def test_quiet_end_starts_deadline_without_extending_it(den, tmp_path, mon
         await recorder.wait_closed()
 
 
-async def test_review_request_preserves_manual_conversation(den, tmp_path, monkeypatch):
+@pytest.mark.parametrize('inline,answer', [('reply cut off', None), ('', 'it misheard me'), ('', None)])
+async def test_review_request_appends_marker_and_collects_reason(den, tmp_path, monkeypatch, inline, answer):
     configure(monkeypatch, tmp_path)
+    monkeypatch.setattr('hermes_converse.voice_tools.REVIEW_REASON_TIMEOUT', .01)
     recorder = recording.ServerRecording(den.session)
+    questions = []
+    def question(text):
+        questions.append(str(text))
+        if answer is not None:
+            den.session.answer_hook(answer)
+    den.turn.on_delta = question
     den.session.start()
     try:
-        await heard(den.session, recorder.audio)  # no wake claim required
-        recorder.output_audio(bytes(3200))
-        handler = make_handlers(SimpleNamespace(
-            attachment=lambda conversation_id: SimpleNamespace(session=den.session, conversation_id='den'),
-            gateway=SimpleNamespace(_turns={'den': den.turn}, _server_turns={})))['request_review']
-        result = json.loads(await asyncio.to_thread(handler, {'reason': 'reply cut off'}))
+        await heard(den.session, recorder.audio)
+        result = json.loads(await make_handlers(den.hub)['request_review']({'reason': inline}))
         assert result['result'] == 'ok'
     finally:
         den.session.stop()
         recorder.close()
         await recorder.wait_closed()
-    assert den.turn.standby and den.turn.exclusive
-    saved = next((recording.ROOT / 'to-review').iterdir())
-    assert (saved / 'microphone.wav').exists()
-    assert (saved / 'source.jsonl').exists()
-    assert (saved / 'reply.wav').exists()
-    assert json.loads((saved / 'report.json').read_text())['reason'] == 'reply cut off'
-    assert not (recording.ROOT / 'negative-samples').exists()
+    assert not den.turn.standby and not den.turn.exclusive
+    assert len(questions) == (0 if inline else 1)
+    rows = [json.loads(line) for line in (recording.ROOT / 'turns.jsonl').read_text().splitlines()]
+    marker = next(row for row in rows if row['event'] == 'review_requested')
+    assert marker['reason'] == (inline or answer or '')
+    assert not (recording.ROOT / 'to-review').exists()
+
+
+async def test_wake_is_only_reported_once(den, tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    recorder = recording.ServerRecording(den.session)
+    den.session.start()
+    try:
+        wake(den.session)
+        await heard(den.session)
+        assert await den.report() == 'ok'
+        assert await den.report() == 'already_reported'
+    finally:
+        den.session.stop()
+        recorder.close()
+        await recorder.wait_closed()
+
+
+def test_turn_log_is_size_bounded_and_contains_complete_lines(tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    monkeypatch.setattr(recording, 'TURN_LOG_MAX_BYTES', 512)
+    for n in range(50):
+        recording.append_turn_log({'event': 'turn', 'turn_id': str(n), 'transcript': 'synthetic'})
+    data = (recording.ROOT / 'turns.jsonl').read_bytes()
+    assert len(data) <= 512
+    assert all(json.loads(line)['event'] == 'turn' for line in data.splitlines())
+
+
+async def test_review_marker_after_standby_does_not_open_a_recording(den, tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    recorder = recording.ServerRecording(den.session)
+    den.session.start()
+    try:
+        await heard(den.session, recorder.audio)
+        cid = den.session._diagnostic_capture_id
+        recorder.diagnostic({'type': 'turn_started', 'turn_id': 'done', 'capture_id': cid})
+        recorder.diagnostic({'type': 'turn_finished', 'turn_id': 'done', 'next_action': 'standby'})
+        async with asyncio.timeout(5):
+            while not any('recording_ended' in p.read_text() for p in recording.ROOT.glob('input-*.jsonl')):
+                await asyncio.sleep(.01)
+        assert den.session.request_review('den', 'please inspect the last reply') == 'ok'
+    finally:
+        den.session.stop()
+        recorder.close()
+        await recorder.wait_closed()
+    rows = [json.loads(line) for line in (recording.ROOT / 'turns.jsonl').read_text().splitlines()]
+    assert rows[-1]['event'] == 'review_requested'
+    assert len(list(recording.ROOT.glob('input-*.jsonl'))) == 1

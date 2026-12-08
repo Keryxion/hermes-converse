@@ -45,6 +45,7 @@ class ConversationHub:
             if conversation_id in self._attachments:
                 raise ValueError("conversation_in_use")
             item = Attachment(session, conversation_id, assistant_name=assistant_name)
+            session.conversation_id = conversation_id
             self._attachments[conversation_id] = item
             return item
 
