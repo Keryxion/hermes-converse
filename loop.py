@@ -2137,6 +2137,7 @@ async def _stream_reply(d: _Driver, turn: _Turn, turn_task: asyncio.Future) -> N
             continue
         if turn.skipping:
             continue
+        chunk_epoch = turn.speech_epoch
         if speaking and turn.respeak:
             turn.respeak = False
             await _send_state(d, turn, "speaking")
@@ -2154,21 +2155,28 @@ async def _stream_reply(d: _Driver, turn: _Turn, turn_task: asyncio.Future) -> N
             await _send_state(d, turn, "speaking")  # speech again after waiting on the person
         if turn.tts_stop.is_set():
             break
-        if rate:
-            # The first chunks go out at once; pacing starts only once the lead is reached.
-            paced = d.loop.time()
-            while play_end - d.loop.time() > MAX_AUDIO_LEAD_SECONDS and not turn.tts_stop.is_set():
-                await asyncio.sleep(min(AUDIO_PACE_STEP_SECONDS, play_end - d.loop.time() - MAX_AUDIO_LEAD_SECONDS))
-            if deadline is not None:
-                deadline += d.loop.time() - paced  # waiting on playback is not a stalled run
-            if turn.tts_stop.is_set():
+        # Provider chunks can be larger than the whole playback budget. Split on PCM16
+        # sample boundaries, then include the next packet in the lead before sending it.
+        packet_bytes = max(2, int(rate * MAX_AUDIO_LEAD_SECONDS) * 2) if rate else len(chunk)
+        for offset in range(0, len(chunk), packet_bytes):
+            packet = chunk[offset:offset + packet_bytes]
+            if rate:
+                duration = len(packet) / 2 / rate
+                paced = d.loop.time()
+                send_at = play_end + duration - MAX_AUDIO_LEAD_SECONDS
+                while d.loop.time() < send_at and not turn.tts_stop.is_set():
+                    await asyncio.sleep(min(AUDIO_PACE_STEP_SECONDS, send_at - d.loop.time()))
+                if deadline is not None:
+                    deadline += d.loop.time() - paced  # waiting on playback is not a stalled run
+            if turn.tts_stop.is_set() or turn.skipping or chunk_epoch != turn.speech_epoch:
                 break
-            play_end = max(play_end, d.loop.time()) + len(chunk) / 2 / rate
-            d.session.playback_until = play_end - d.loop.time() + time.monotonic()
-        else:
-            d.session.playback_until = math.inf
-        turn.pcm_chunks += 1
-        await d.send_bytes(chunk)
+            if rate:
+                play_end = max(play_end, d.loop.time()) + duration
+                d.session.playback_until = play_end - d.loop.time() + time.monotonic()
+            else:
+                d.session.playback_until = math.inf
+            turn.pcm_chunks += 1
+            await d.send_bytes(packet)
     turn.ns["pcm_done"] = time.time_ns()
     if turn.timed_out:
         turn.tts_stop.set()
