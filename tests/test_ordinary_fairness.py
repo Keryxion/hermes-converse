@@ -41,7 +41,9 @@ async def test_gate_open_stalled_write_keeps_bounds_and_priority(monkeypatch,cap
             await until(lambda:env.events==['commands','cancel'])
             assert not env.ws.closed and 'backlog exceeded' not in caplog.text
             gate.set()
-            await until(lambda:env.events==['commands','cancel','pcm:0102'])
+            env.ws.inbox.put_nowait(SimpleNamespace(type=web.WSMsgType.BINARY,data=b'\x03\x04'))
+            await until(lambda:env.events==['commands','cancel','pcm:0304'])
+            assert 'pcm:0102' not in env.events
         else:
             await asyncio.wait_for(env.task,1)
             assert env.ws.closed and cancelled.is_set()
