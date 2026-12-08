@@ -188,3 +188,59 @@ async def test_stale_resume_rechecks_turn_after_waiting_for_lock(monkeypatch):
         finish.set(); task.cancel()
         if resume is not None: resume.cancel()
         await asyncio.gather(task,*([resume] if resume else []),return_exceptions=True)
+
+@pytest.mark.parametrize('tag', ['reasoning', '思考', 'mm:think'])
+@pytest.mark.parametrize('boundary', ['idle', 'aside', 'reconnect'])
+async def test_private_attribute_state_survives_driver_boundaries(monkeypatch, tag, boundary):
+    frames, control, spoken = [], {}, []
+    release, emitted = asyncio.Event(), asyncio.Event()
+    monkeypatch.setattr(cl, 'IDLE_POLL_SECONDS', .005)
+    monkeypatch.setattr(cl, 'IDLE_POLLS_TO_FLUSH', 1)
+    class RecordingSynth(Synth):
+        def synth(self, text):
+            spoken.append(text)
+            yield bytes(960)
+    async def run(text, on_delta, **kwargs):
+        on_delta('Visible prefix. <' + tag[:2])
+        if boundary != 'reconnect':
+            on_delta(tag[2:] + ' mode="private">hidden first half')
+        if boundary == 'aside':
+            on_delta(cl.Aside('Private approval question?'))
+        emitted.set()
+        await release.wait()
+        if boundary == 'reconnect':
+            on_delta(tag[2:] + ' mode="private">hidden first half')
+        on_delta('hidden continuation</' + tag + '> Visible suffix.')
+        return 'Visible prefix.  Visible suffix.', None
+    async def send(frame): frames.append(frame)
+    task=asyncio.create_task(cl.drive_converse_turns(
+        session=Session(['question']), synth=RecordingSynth(), cap=4000,
+        loop=asyncio.get_running_loop(), send_json=send, send_bytes=lambda data: asyncio.sleep(0),
+        run_turn=run, history=[], transcripts=True, message_ids=_Ids(), tail_fallback=0, control=control))
+    try:
+        await asyncio.wait_for(emitted.wait(),2)
+        await asyncio.sleep(.03)
+        if boundary == 'reconnect':
+            await control['resume'](True)
+        release.set()
+        await asyncio.wait_for(task,2)
+        text=''
+        for f in frames:
+            if f.get('role')=='assistant':
+                text=f['text'] if f.get('replay') else text+f['text']
+        assert text=='Visible prefix.  Visible suffix.'
+        assert all('hidden' not in f.get('text','') and 'Private' not in f.get('text','') for f in frames)
+        assert not any('hidden' in text for text in spoken)
+        if boundary == 'aside':
+            assert any('Private approval' in text for text in spoken)
+    finally:
+        release.set(); task.cancel(); await asyncio.gather(task,return_exceptions=True)
+
+@pytest.mark.parametrize('tail', ['<thinking', '<reasoning mode="private"', '<思考', '<mm:think>', '<thinking>hidden'])
+def test_true_eof_never_releases_recognized_unfinished_private_blocks(tail):
+    text = 'Visible prefix. ' + tail
+    assert speech.display_text(text) == 'Visible prefix. '
+    c = speech.sentence_chunker()
+    out = c.feed(text[:18]) + c.feed(text[18:])
+    out += speech.flush_sentences(c, final=True)
+    assert ''.join(out) == 'Visible prefix. '

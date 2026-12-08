@@ -1937,15 +1937,12 @@ async def test_transcript_chunking_hides_split_reasoning_and_private_asides(deta
     for text in ['<thi', 'nking>secret.\n\n', '</thinking>', 'Visible.\n\n',
                  cl.Aside('Permission?'), '- [Link](https://example.org).', None]:
         turn.text_q.put(text)
-    driver = SimpleNamespace(gone=lambda: detached, transcripts=True, synth=_EchoSynth(),
+    frames = []
+    async def send(frame): frames.append(frame)
+    driver = SimpleNamespace(record_transcript=None, send_json=send, gone=lambda: detached, transcripts=True, synth=_EchoSynth(),
                              cap=4000, max_tts_chars=10000)
     await cl._produce_speech(driver, turn)
     assert ''.join(turn.shown) == 'Visible.\n\n- [Link](https://example.org).'
-    frames = []
-    while not turn.pcm_q.empty():
-        frame = turn.pcm_q.get_nowait()
-        if isinstance(frame, cl._Piece) and frame.frame is not None:
-            frames.append(frame.frame)
     assert ''.join(f['text'] for f in frames) == ('' if detached else ''.join(turn.shown))
 
 
@@ -1990,7 +1987,7 @@ async def test_reconnect_replays_formatted_prefix_then_appends_without_duplicate
         await asyncio.gather(task, return_exceptions=True)
 
 
-async def test_interruption_does_not_publish_the_next_sentence_or_affect_the_next_turn():
+async def test_interruption_does_not_publish_the_next_sentence_or_affect_the_next_turn(monkeypatch):
     from types import SimpleNamespace
     from hermes_converse import loop as cl
 
@@ -2003,7 +2000,18 @@ async def test_interruption_does_not_publish_the_next_sentence_or_affect_the_nex
             first.tts_stop.set()
             yield b'audio'
 
-    driver = SimpleNamespace(gone=lambda: False, transcripts=True, synth=InterruptSynth(),
+    frames = []
+    async def send(frame): frames.append(frame)
+    original = cl._reply_sentences
+    async def sentences(d, turn):
+        async for item in original(d, turn):
+            yield item
+            if turn is first:
+                # The second sentence is generated after cancellation, not merely unspoken.
+                while not first.tts_stop.is_set():
+                    await asyncio.sleep(0)
+    monkeypatch.setattr(cl, '_reply_sentences', sentences)
+    driver = SimpleNamespace(record_transcript=None, send_json=send, gone=lambda: False, transcripts=True, synth=InterruptSynth(),
                              cap=4000, max_tts_chars=10000)
     await cl._produce_speech(driver, first)
     assert 'Never display' not in ''.join(first.shown)
@@ -2012,11 +2020,8 @@ async def test_interruption_does_not_publish_the_next_sentence_or_affect_the_nex
     second.text_q.put('A separate **reply** with https://example.org.')
     second.text_q.put(None)
     driver.synth = _EchoSynth()
+    frames.clear()
     await cl._produce_speech(driver, second)
-    records = []
-    while not second.pcm_q.empty():
-        frame = second.pcm_q.get_nowait()
-        if isinstance(frame, cl._Piece) and frame.frame is not None:
-            records.append(frame.frame)
+    records = frames
     assert {f['turn_id'] for f in records} == {'new-turn'}
     assert ''.join(f['text'] for f in records) == 'A separate **reply** with https://example.org.'

@@ -1478,6 +1478,7 @@ class _Turn:
         self.input_text = str(transcript)
         self.agent_started = False
         self.text_q = AsyncQueue()  # deltas; None = turn done
+        self.speech_q: asyncio.Queue = asyncio.Queue()  # (epoch, prepared sentence); None = done
         self.transcript_lock = asyncio.Lock()  # snapshots and terminal frames share one order
         self.pcm_q: asyncio.Queue[Optional[bytes]] = asyncio.Queue()  # PCM out; None = done
         self.tts_stop = threading.Event()
@@ -1584,14 +1585,15 @@ async def drive_converse_turns(
         async with turn.transcript_lock:
             if d.turn is not turn:
                 return  # a captured resume outlived its turn
+            parts = list(turn.reply_parts)
             # Trailing whitespace stays: the pieces that follow are appended to this.
             text = "" if turn.transient else speech.display_text("".join(
-                part for part in turn.reply_parts if not isinstance(part, Aside)), final=False)
+                part for part in parts if not isinstance(part, Aside)), final=False)
             if text.strip().upper() in ("", "[SILENT]"):
                 text = ""
             # Text so far is in the snapshot: none of it is spoken after this (contract, section 4).
             turn.shown = [text] if text else []
-            turn.replayed_deltas, turn.speech_epoch, turn.skipping = len(turn.reply_parts), turn.speech_epoch + 1, True
+            turn.replayed_deltas, turn.speech_epoch, turn.skipping = len(parts), turn.speech_epoch + 1, True
             if transcripts and text:
                 await send_json({"type": "transcript", "role": "assistant", "turn_id": turn.turn_id,
                                  "text": text, "replay": True})
@@ -1988,7 +1990,7 @@ async def _run_agent(d: _Driver, turn: _Turn, interrupted: bool) -> None:
         turn.text_q.put(None)
 
 
-async def _reply_sentences(d: _Driver, turn: _Turn) -> AsyncIterator[str]:
+async def _reply_sentences(d: _Driver, turn: _Turn) -> AsyncIterator[tuple[int, str]]:
     """Cut the streaming deltas into sentences as they land. A buffered tail is spoken after ~2 s
     without a new delta (at once if it already ends a sentence), unless it is an open <think>."""
     chunker = speech.sentence_chunker()
@@ -2017,7 +2019,7 @@ async def _reply_sentences(d: _Driver, turn: _Turn) -> AsyncIterator[str]:
                 continue
             if buffered.endswith((".", "!", "?", "…", ":")) or idle_polls >= IDLE_POLLS_TO_FLUSH:
                 for sentence in speech.flush_sentences(chunker):
-                    yield sentence
+                    yield epoch, sentence
             continue
         idle_polls = 0
         if isinstance(delta, str):
@@ -2031,54 +2033,92 @@ async def _reply_sentences(d: _Driver, turn: _Turn) -> AsyncIterator[str]:
                 continue
         if isinstance(delta, Aside):
             for sentence in speech.flush_sentences(chunker):
-                yield sentence
-            yield delta
+                yield epoch, sentence
+            yield epoch, delta
             continue
         if delta is None:
             for sentence in speech.flush_sentences(chunker, final=True):
-                yield sentence
+                yield epoch, sentence
             return
         for sentence in chunker.feed(delta):
-            yield sentence
+            yield epoch, sentence
+
+
+async def _prepare_reply(d: _Driver, turn: _Turn) -> None:
+    """Publish safe, prepared reply text without waiting for synthesis or paced PCM."""
+    pending_whitespace, pending_epoch = "", turn.speech_epoch
+    try:
+        async for epoch, sentence in _reply_sentences(d, turn):
+            if turn.tts_stop.is_set():
+                break
+            await _flush_user_transcript(turn)
+            async with turn.transcript_lock:
+                if turn.tts_stop.is_set():
+                    break
+                if epoch != turn.speech_epoch:
+                    continue  # this text is already in the reconnect snapshot
+                if epoch != pending_epoch:
+                    pending_whitespace, pending_epoch = "", epoch
+                if not (turn.transient or isinstance(sentence, Aside)):
+                    text = speech.display_text(str(sentence))
+                    if not turn.shown:
+                        text = pending_whitespace + text
+                        if not text.strip():
+                            pending_whitespace = text
+                            continue
+                        pending_whitespace = ""
+                    if text:
+                        frame = {"type": "transcript", "role": "assistant",
+                                 "turn_id": turn.turn_id, "text": text}
+                        turn.shown.append(text)
+                        if d.record_transcript is not None:
+                            d.record_transcript(frame)
+                        if d.transcripts and not d.gone():
+                            await d.send_json(frame)
+                if not d.gone() and epoch == turn.speech_epoch:
+                    turn.speech_q.put_nowait((epoch, sentence))
+    except Exception:
+        logger.warning("converse reply preparation failed", exc_info=True)
+        turn.result.setdefault("err", "the reply could not be prepared")
+    finally:
+        turn.speech_q.put_nowait(None)
 
 
 async def _produce_speech(d: _Driver, turn: _Turn) -> None:
     """The reply's TTS task: synthesize each sentence as it lands, so playback overlaps generation.
     Each chunk is a short blocking call; no thread is held between chunks."""
     spoken_chars = 0
+    preparer = asyncio.create_task(_prepare_reply(d, turn))
     # A tone waits for the speech after it and goes out joined to its first audio. Sent on its own
     # it would play out while that speech is still being synthesized: a gap, and a client underrun.
     tone = b""
+    tone_epoch = turn.speech_epoch
     try:
-        async for sentence in _reply_sentences(d, turn):
-            epoch = turn.speech_epoch  # a reconnect after this replays the sentence instead
+        while not turn.tts_stop.is_set():
+            item = await turn.speech_q.get()
+            if item is None:
+                break
+            epoch, sentence = item
+            if epoch != tone_epoch:
+                tone, tone_epoch = b"", epoch
+            if epoch != turn.speech_epoch or spoken_chars >= d.max_tts_chars:
+                continue
             if isinstance(sentence, Tone):
                 tone += tone_pcm(sentence.name, d.synth.sample_rate)
                 continue
             text = str(sentence)
             if text.strip().upper() in ("", "[SILENT]"):  # Hermes's say-nothing reply
                 continue
-            # The transcript carries the reply as written, links, line breaks and all (a client
-            # appends the pieces unchanged); only what goes to the synthesizer is cleaned, because a URL read aloud is noise.
-            frame = None
-            if not (turn.transient or isinstance(sentence, Aside)):
-                frame = {"type": "transcript", "role": "assistant", "turn_id": turn.turn_id,
-                         "text": speech.display_text(text)}
-                turn.shown.append(frame["text"])
             turn.ns.setdefault("first_sentence", time.time_ns())
             cleaned = speech.strip_markdown(sentence)
-            if not cleaned:  # nothing sayable (a bare link, say) though the text still goes out
-                if frame is not None:
-                    turn.pcm_q.put_nowait(_Piece(epoch, frame))
+            if not cleaned:
                 continue
             for piece in split_text_for_tts_stream(cleaned, d.cap):
                 if turn.tts_stop.is_set():
                     return
                 if d.gone() or epoch != turn.speech_epoch:
                     break
-                # A sentence's text goes out once, with its first piece, not once per piece.
-                turn.pcm_q.put_nowait(_Piece(epoch, frame))
-                frame = None
+                turn.pcm_q.put_nowait(_Piece(epoch, None))
                 turn.spoken_parts.append(piece)
                 chunks = await asyncio.to_thread(lambda text=piece: iter(d.synth.synth(text)))
                 while (chunk := await asyncio.to_thread(next, chunks, None)) is not None:
@@ -2092,8 +2132,9 @@ async def _produce_speech(d: _Driver, turn: _Turn) -> None:
             spoken_chars += len(cleaned)
             if spoken_chars >= d.max_tts_chars:
                 logger.debug("converse: TTS output capped at %d chars", spoken_chars)
-                break
-        if tone and not turn.tts_stop.is_set() and not d.gone():  # no speech followed it
+                # Text preparation continues even when speech has reached its character cap.
+        if (tone and tone_epoch == turn.speech_epoch and not turn.tts_stop.is_set()
+                and not d.gone()):  # no speech followed the tone
             turn.pcm_q.put_nowait(_Piece(turn.speech_epoch, None))
             turn.pcm_q.put_nowait(tone)
     except Exception as exc:
@@ -2102,6 +2143,8 @@ async def _produce_speech(d: _Driver, turn: _Turn) -> None:
         # `error` then `turn_done`, never as an ordinary completion. The text is spoken-safe.
         turn.result.setdefault("err", "the reply could not be spoken")
     finally:
+        preparer.cancel()
+        await asyncio.gather(preparer, return_exceptions=True)
         turn.pcm_q.put_nowait(None)
 
 
