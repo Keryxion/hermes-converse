@@ -68,6 +68,20 @@ def test_probability_waits_for_full_model_window():
     assert stream.feed(np.zeros(480, np.int16)) == pytest.approx(0.9)
 
 
+
+def test_reset_restarts_state_context_and_framing():
+    model = RecordingSession()
+    stream = sv.SileroStream(model, np)
+    stream.feed(np.full(512 + 100, 1000, np.int16))  # one window plus a partial carry
+    stream.reset()
+    stream.feed(np.full(512, 7, np.int16))
+    assert len(model.calls) == 2
+    assert not model.calls[-1]['state'].any()
+    assert not model.calls[-1]['input'][0, :64].any()  # no context from before the reset
+    np.testing.assert_array_equal(model.calls[-1]['input'][0, 64:], np.full(512, 7 / 32768, np.float32))
+    assert stream.probability == 0
+
+
 @pytest.mark.parametrize('corrupt', [False, True])
 def test_download_verified_and_cached_atomically(tmp_path, monkeypatch, corrupt):
     path = tmp_path / 'model.onnx'
@@ -408,3 +422,128 @@ def test_real_talk_past_the_cap_is_split_at_a_pause(real_model, name):
         assert len(samples) < 20 * 16000  # ended before the cap, at a pause
     heard = np.concatenate([samples for samples, _reason in captures])
     assert np.array_equal(heard[:len(audio)], audio)
+
+
+def test_diagnostic_reasons_follow_actual_onset_thresholds(monkeypatch):
+    detector = sd.SpeechDetector(np, model='energy')
+    monkeypatch.setattr(detector, '_probability', lambda block: .9)
+    block = np.full(480, 5000, np.int16)
+    for _ in range(8):
+        assert detector.feed(block, False) is None
+    assert detector.decision['reason'] == 'speech_too_short'
+    assert detector.decision['speech_ms'] == 240
+    assert detector.feed(block, False) == 'generation'
+    assert detector.decision['reason'] == 'accepted'
+    assert detector.decision['speech_ms'] == 270
+    monkeypatch.setattr(detector, '_probability', lambda block: .1)
+    assert detector.feed(block, False) is None
+    assert detector.decision['reason'] == 'not_voiced'
+
+
+class ResettableStream(ScriptedStream):
+    resets = 0
+
+    def reset(self):
+        self.resets += 1
+
+
+async def _until(predicate, seconds=2.0):
+    for _ in range(int(seconds / 0.01)):
+        if predicate():
+            return True
+        await asyncio.sleep(0.01)
+    return predicate()
+
+
+async def test_speech_model_restarts_when_the_client_resumes_after_a_gap():
+    detector = sd.SpeechDetector(np, model='energy')
+    detector._stream = ResettableStream(iter(lambda: 0.0, 1))
+    session = ConverseSession(np, vad_model='energy', transcribe=lambda path: '')
+    session._detector = detector
+    session.stream.resume_gap_seconds = 0.05
+    session.start()
+    try:
+        session.stream.feed(np.zeros(4800, np.int16).tobytes())
+        assert await _until(lambda: detector._stream.calls >= 10)
+        before = detector._stream.resets
+        await asyncio.sleep(0.1)  # standby: the client sends nothing
+        session.stream.feed(np.zeros(4800, np.int16).tobytes())
+        assert await _until(lambda: detector._stream.resets == before + 1)
+    finally:
+        session.stop()
+        await asyncio.wait_for(session._worker, 2)
+
+
+async def test_speech_model_restarts_when_the_reply_has_drained():
+    detector = sd.SpeechDetector(np, model='energy')
+    detector._stream = ResettableStream(iter(lambda: 0.0, 1))
+    session = ConverseSession(np, vad_model='energy', transcribe=lambda path: '')
+    session._detector = detector
+    session.stream.resume_gap_seconds = 60  # continuous streaming: no gap
+    session.begin_turn('t1')
+    session.start()
+    try:
+        session.stream.feed(np.zeros(4800, np.int16).tobytes())
+        assert await _until(lambda: detector._stream.calls >= 10)
+        session.finish_turn('t1', playback_tail_seconds=30)
+        session.stream.feed(np.zeros(4800, np.int16).tobytes())
+        assert await _until(lambda: detector._stream.calls >= 20)
+        before = detector._stream.resets
+        session.playback_ended('t1')
+        session.stream.feed(np.zeros(4800, np.int16).tobytes())
+        assert await _until(lambda: detector._stream.resets == before + 1)
+    finally:
+        session.stop()
+        await asyncio.wait_for(session._worker, 2)
+
+
+def _long_non_speech(seconds=15):
+    t = np.arange(seconds * 16000) / 16000
+    chords = sum(np.sin(2 * np.pi * hz * t) * (1 + np.sin(2 * np.pi * 2 * t)) for hz in (220, 277, 330, 440))
+    return np.round(chords * (2000 / np.sqrt(np.mean(chords ** 2)))).astype(np.int16)
+
+
+async def test_real_speech_after_long_music_and_standby_is_still_heard(real_model):
+    # Kitchen, 2026-12-03: a reply and music left Silero's state scoring the next wake's
+    # request at 0, so no capture started and the device stayed listening.
+    speech = speech_fixture().astype(np.float64)
+    soft = np.round(speech * (300 / np.sqrt(np.mean(speech ** 2)))).astype(np.int16)
+    transcribed = []
+    session = ConverseSession(np, vad_model='silero', transcribe=lambda path: transcribed.append(path) or 'heard')
+    session.stream.resume_gap_seconds = 0.05
+    session.start()
+    try:
+        session.stream.feed(_long_non_speech().tobytes())
+        assert await _until(lambda: session.stream._carry.size < 480 and not session.stream._chunks, 10)
+        await asyncio.sleep(0.1)  # standby
+        session.stream.feed(np.concatenate([soft, np.zeros(4 * 16000, np.int16)]).tobytes())
+        assert await session.transcripts.get_async(10) == 'heard'
+    finally:
+        session.stop()
+        await asyncio.wait_for(session._worker, 2)
+
+
+async def test_speech_model_restarts_when_an_approval_question_has_played():
+    import time
+    detector = sd.SpeechDetector(np, model='energy')
+    detector._stream = ResettableStream(iter(lambda: 0.0, 1))
+    session = ConverseSession(np, vad_model='energy', transcribe=lambda path: '')
+    session._detector = detector
+    session.stream.resume_gap_seconds = 60  # continuous streaming: no gap
+    session.begin_turn('t1')
+    session.answer_hook = lambda transcript: True
+    session.playback_until = float('inf')  # the question is still playing
+    session.start()
+    try:
+        session.stream.feed(np.zeros(4800, np.int16).tobytes())
+        assert await _until(lambda: detector._stream.calls >= 10)
+        before = detector._stream.resets
+        session.playback_until = time.monotonic() - 60  # the question has played out
+        session.stream.feed(np.zeros(4800, np.int16).tobytes())
+        assert await _until(lambda: detector._stream.resets == before + 1)
+        session.stream.feed(np.zeros(4800, np.int16).tobytes())
+        assert await _until(lambda: detector._stream.calls >= 30)
+        assert detector._stream.resets == before + 1  # once per question, not per read
+    finally:
+        session.stop()
+        await asyncio.wait_for(session._worker, 2)

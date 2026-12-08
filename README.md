@@ -13,6 +13,8 @@ all apply, and a named device's conversation shows up in the web UI under its de
 
 ## Install
 
+For opt-in interaction audio and JSONL capture, see [diagnostic recording](docs/diagnostic-recording.md).
+
 ```bash
 hermes plugins install Keryxion/hermes-converse
 hermes plugins enable hermes-converse
@@ -20,27 +22,46 @@ hermes converse doctor      # checks audio libraries, STT/TTS config, the API se
 hermes gateway restart      # the route is registered when the API server platform connects
 ```
 
-Requirements: the `api_server` platform enabled with an `API_SERVER_KEY`, an STT provider
-(`stt.provider`, local whisper works) and a TTS provider (`tts.provider`; the default `edge` works
-through the one-shot path, a provider with a chunked API such as ElevenLabs or OpenAI gives the
-lowest latency). The plugin declares `numpy` and `av` (PyAV); Hermes installs them when you enable it.
+Requirements: Hermes **0.21.6 or newer** (`requires_hermes` in `plugin.yaml`; Hermes records a load
+error and never runs `register()` on an older release), the `api_server` platform enabled with an
+`API_SERVER_KEY`, an STT provider (`stt.provider`, local whisper works) and a TTS provider
+(`tts.provider`; the default `edge` works through the one-shot path, a provider with a chunked API
+such as ElevenLabs or OpenAI gives the lowest latency). The plugin declares `numpy` and `av` (PyAV);
+Hermes installs them when you enable it.
 
 Opus sessions also require the system libopus shared library (`apt install libopus0`
 on Debian/Ubuntu, `brew install opus` on macOS). PCM sessions do not load it.
 
 ## Talk to it
 
-Dial `ws://<host>:<port>/v1/audio/converse` and send one `start` frame first:
+For a new client, use the [OAuth device flow](specs/client.md#sign-in-with-oauth):
+request codes with public `client_id=arya`, show or speak the verification URL and code,
+then poll for a voice access token. The person signs in to the Hermes dashboard and approves on
+its **Voice devices** tab, which also lists and revokes issued credentials. Set
+an HTTPS `dashboard.public_url` so the server can tell clients where that tab is. Linking requires Hermes plugin RPC support and a profile `API_SERVER_KEY`, which the dashboard backend supplies automatically.
+For Arya Web or Capacitor Android, set the plugin's `web_redirect_uri` or `android_redirect_uri`
+to the application's exact HTTPS callback. For Web previews, append each exact callback to
+`web_redirect_uri`, separated by spaces. Android uses its verified App Link. Add each Web
+origin or Capacitor's `https://localhost` to the API server's `cors_origins` allowlist.
+The [browser authorization contract](specs/client.md#sign-in-with-oauth)
+uses the same dashboard sign-in and individually revocable voice credentials.
+
+Tokens survive restarts, need no refresh, and expire after one year without use.
+The OAuth endpoints require HTTPS. A TLS proxy on loopback must preserve `Host` and overwrite
+`X-Forwarded-Proto: https`; forwarding headers from remote peers are not trusted.
+
+Dial `wss://<host>/v1/audio/converse` and send one `start` frame first.
+`<KEY>` is the issued voice token or the existing `API_SERVER_KEY`:
 
 ```json
-{"type": "start", "key": "<API_SERVER_KEY>", "input_rate": 16000, "output_rate": 24000,
+{"type": "start", "key": "<KEY>", "input_rate": 16000, "output_rate": 24000,
  "quiet_interval": 0, "assistant_name": "Arya", "device_name": "Den Echo"}
 ```
 
 A browser client can put the key in the WebSocket subprotocols instead (`hermes-voice-v1` plus
-`hermes-key.<API_SERVER_KEY>`); the server accepts only `hermes-voice-v1` and never echoes the key.
-Either way the key is verified against the API server itself, so your existing key is the only
-secret.
+`hermes-key.<KEY>`); the server accepts only `hermes-voice-v1` and never echoes the key.
+Profile keys are verified by the API server; voice tokens are validated against their
+signature and active credential record. Revocation disconnects that credential's sockets.
 
 `assistant_name` is what you call the assistant. `device_name` is the microphone/speaker label,
 unique within this server/profile. The server opens the Hermes conversation titled
@@ -62,9 +83,9 @@ so endpointing and `quiet` retain their audio timing. `ready.input.format` and
 for sample rates and codec state across turns.
 
 For wake-word clients, detect the wake word locally, send `wake`, and buffer all microphone
-PCM while awaiting arbitration for up to **1000 ms**. Only a matching grant starts streaming:
+PCM while awaiting arbitration for up to **1000 ms**. A timely matching grant or timeout starts streaming:
 flush the buffered audio in capture order, then continue live PCM16 mono at `input_rate`
-(30 ms blocks are ideal). Denial or timeout discards the buffer and returns to local wake detection.
+(30 ms blocks are ideal). A timely matching denial discards the buffer and silently returns to local wake detection.
 A non-wake client may stream after `ready`. The server answers:
 
 | frame | meaning |
@@ -75,7 +96,7 @@ A non-wake client may stream after `ready`. The server answers:
 | `speaking` + binary frames | the reply as PCM16 at `output_rate` |
 | `interrupted` | you spoke over the reply: stop playing, the turn is cancelled |
 | `error` | the turn failed (the message is spoken-safe text) |
-| `turn_done` | the reply is fully sent; optional `next_action: "standby"` ends the exchange after drain, `"mute"` mutes the device at once |
+| `turn_done` | the reply is fully sent; optional `next_action: "standby"` ends the exchange after drain |
 | `quiet` | session mode: the stream has been silent for another `quiet_interval` seconds |
 | `client_diagnostics` | requests a fresh snapshot of the client's installed version, build, and diagnostic state; reply with the same `request_id` ([contract](specs/client.md#client-diagnostics)) |
 | `set_wake_word` | switch to this wake phrase and its models, then answer `wake_word_set` ([contract](specs/client.md#the-wake-word)) |
@@ -119,7 +140,7 @@ Keep streaming through playback drain, then follow `next_action`. An open socket
 require sending idle ambient audio. See [the client spec](specs/client.md#handling-turn_donenext_action)
 for the full action contract.
 
-Named clients send names and the API key, without a conversation override or another credential.
+Named clients send names and their voice token or profile API key, without a conversation override.
 `ready.session_id` identifies this socket; `ready.recipient_id` identifies the
 device for routing. A replacement closes the old socket with `4409 attachment_replaced` and
 settles its run before accepting new work. Uncertain admission or unfinished cancellation returns
@@ -134,6 +155,36 @@ See [client spec section 9](specs/client.md#9-conversation-output-without-user-i
 A countdown is a timer that ends with a tone on a device; see
 [client spec section 10](specs/client.md#10-countdowns). Spoken reminders come from a scheduler
 plugin such as Cadence and play as ordinary server-started turns.
+
+### Announcements from a chat
+
+Ask the agent from any conversation, Telegram included, to "announce dinner's ready" and every
+connected voice device speaks it. The `announce` tool is in the `converse_global` toolset; the
+other voice tools are in `converse_voice`, which is on by default for voice conversations only.
+
+### Announcements from Home Assistant
+
+The [Arya Devices](https://github.com/Keryxion/arya-homeassistant) integration for Home Assistant speaks a message on Arya devices, after a chime
+and with no agent turn. Install it with HACS, add it under Settings → Devices & services, and enter the Hermes server's
+address and API key. There is nothing to write in `configuration.yaml`.
+
+- Each Arya device becomes a Home Assistant device, named by its `device_name`, with one notify
+  entity: `Kitchen` has `notify.kitchen_announce`. A device that connects later appears by itself.
+- `binary_sensor.kitchen_attached` is on while the device is attached. The device's other entities
+  are unavailable while it is not.
+- `notify.arya_announce` announces on every attached device at once.
+- Each device also has `switch.kitchen_mute` for its microphone and `number.kitchen_volume`.
+
+```yaml
+action: notify.send_message
+target:
+  entity_id: notify.kitchen_announce
+data:
+  message: The laundry is done.
+```
+
+The integration holds one WebSocket to the server, `GET /v1/audio/admin`, so a change made on a
+device shows in Home Assistant at once; see [the admin spec](specs/admin.md).
 
 ## Editing voice instructions
 
@@ -159,6 +210,7 @@ plugin settings form):
 
 | key | default | what it does |
 |---|---|---|
+| `name` | `Arya` | assistant name the voice prompt uses when a client's `start` frame carries none |
 | `voice_model`, `voice_provider` | `""` | the default model for voice sessions without a model selection |
 | `turn_timeout_seconds` | `120` | a turn that makes no progress for this long is stopped and reported; each tool call and model call counts as progress |
 | `playback_tail_timeout_seconds` | `45` | how long to wait for the client's `drained` frame |
@@ -168,12 +220,14 @@ plugin settings form):
 | `endpoint_threshold` | `0.5` | probability at which Smart Turn considers the utterance complete |
 | `endpoint_silence_ms` | `700` | silence that ends an utterance; with Smart Turn, the first completion check |
 | `endpoint_max_silence_ms` | `3000` | longest pause allowed after the wake word or, with Smart Turn, inside an unfinished request |
+| `capture_no_data_seconds` | `5` | drop a partial capture after this long with no incoming audio; `0` disables |
 | `approval_choice` | `deny` | what a voice turn answers when the agent asks for a command approval |
 | `api_base_url` | `""` | loopback URL of the API server when it cannot be derived from the listener |
 | `arbitrate_enabled` | `false` | enable advisory wake selection for cooperating clients |
 | `arbitrate_policy` | `wake_signal` | rank wake claims with `wake_signal` |
 | `arbitrate_device_id` | `""` | optional label prefix for server-generated unique socket identifiers |
 | `arbitrate_wake_window_seconds` | `0.75` | how long the arbitrator collects concurrent wake claims for the same wake word before electing the primary device |
+| `countdown_ring_timeout_seconds` | `900` | how long a countdown alarm rings if nobody ends it; sent to the device as `ring_seconds` |
 | `wake_word` | `Hey Arya` | wake phrase for every named device |
 | `device_wake_words` | `{}` | wake phrase for particular devices by `device_name`; the `set_wake_word` voice tool writes it |
 | `wake_word_repositories` | `[{repository: Keryxion/wakewords, ref: main}]` | ordered GitHub wake-word dictionaries; the last one listing a phrase supplies it, and `[]` uses only cached models |
@@ -186,7 +240,9 @@ the exact detected `wake_word` phrase, and optional `confidence` (0–1), normal
 RMS `volume` (0–1), and `heard_at` (Unix milliseconds). Reports for the same phrase
 within a 750 ms window compete: highest confidence, then highest volume, then
 earliest detection time, then arrival order. The server echoes the request ID
-in `wake_grant` or `wake_deny`. Different phrases and claims arriving after the
+in `wake_grant` or `wake_deny`. A decision may carry a short `message` for the
+device to show as sent: on `wake_deny` the name of the device that is answering, and
+with `HERMES_VOICE_DEBUG=1` the election's numbers on both. Different phrases and claims arriving after the
 window elect independently; the larger window mitigates detector skew without
 making selection exclusive.
 
@@ -201,11 +257,17 @@ At INFO level, arbitration logs include claim receipt timestamps, election IDs,
 claim/device IDs, election age, winners, and decision wait times, without audio,
 wake phrases, or transcripts. Use election IDs to distinguish a shared election
 from a late claim opening a second one. After deployment, verify that only one
-physical device responds and the loser silently resumes wake detection.
+physical device responds when decisions arrive in time and the denied client
+silently resumes wake detection. Timeouts may let multiple devices proceed.
 
-Clients buffer audio while waiting for up to **1000 ms** and ignore late decisions. On a grant,
-send the complete buffer before live audio so the beginning of the utterance is preserved.
-On denial or timeout, discard the buffer without streaming. The grant covers the activation
+Clients buffer audio while waiting for up to **1000 ms** and ignore late decisions. On a timely
+matching grant or timeout, send the complete buffer once before live audio so the beginning of
+the utterance is preserved. A timely matching denial discards the buffer without streaming or
+a listening tone. Timeout enters listening once, without another wake or cancel; a late grant
+or denial cannot flush again or interrupt that activation. Disconnect, mute, Stop listening,
+session close, invalid wake, or buffer failure abandons the pending activation instead; queued
+timeouts and late decisions cannot reopen it or carry it to a replacement socket.
+The activation covers the initial request
 and its follow-up conversation, including uninterrupted upstream audio during thinking and
 playback for barge-in/control detection. The server's selection is advisory: it still accepts
 audio sent by noncooperating clients after a denial or without a claim. Cooperating clients
@@ -327,7 +389,8 @@ API-server client.
 | `synth.py` | one `text → int16 PCM` seam over streaming or one-shot TTS, plus resampling |
 | `speech.py` | the only module that imports Hermes core speech helpers |
 | `settings.py` | the settings schema |
-| `voice_tools.py` | the `speak_this`, `play_tone`, `standby`, `mute`, approved `command`, `client_diagnostics`, and `set_wake_word` agent tools |
+| `admin.py` | `GET /v1/audio/admin`: the device list, announcements, and mute and volume for managing software |
+| `voice_tools.py` | the `announce`, `speak_this`, `play_tone`, `standby`, `controls`, approved `command`, `client_diagnostics`, `set_wake_word`, and debug-only `report_false_wake` agent tools |
 | `wake_words.py` | wake-word dictionaries, the verified model cache behind `GET /v1/audio/wake/<slug>/<file>`, and live switches |
 | `client_diagnostics.py` | fresh diagnostic requests and responses on one client socket |
 | `named.py` | named-device routing records and public Hermes conversation lookup/continuation |

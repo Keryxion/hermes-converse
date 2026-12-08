@@ -77,11 +77,16 @@ def rms(np: Any, data: Any) -> float:
     return float(np.sqrt(np.mean(data.astype(np.float64) ** 2)))
 
 
+def voice_debug() -> bool:
+    """Whether HERMES_VOICE_DEBUG=1: the live-tuning switch shared with the CLI voice mode."""
+    return os.environ.get("HERMES_VOICE_DEBUG", "").strip() == "1"
+
+
 def vad_log(msg: str) -> None:
     """VAD diagnostic: logger.debug, plus stderr when HERMES_VOICE_DEBUG=1 (the live-tuning channel
     shared with the CLI voice mode)."""
     logger.debug(msg)
-    if os.environ.get("HERMES_VOICE_DEBUG", "").strip() == "1":
+    if voice_debug():
         with suppress(Exception):
             print(f"[converse-vad] {msg}", file=sys.stderr, flush=True)
 

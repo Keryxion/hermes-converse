@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Optional
 
-from .voice_tools import TOOLSET
+from .voice_tools import register_converse_tool
 
 logger = logging.getLogger(__name__)
 
@@ -30,11 +30,10 @@ STILL_RINGING_SECONDS = (60, 120, 240, 480)
 SCHEMA = {
     "name": "countdown",
     "description": (
-        "Voice devices only. The tool for a timer or alarm the user asks for ('set a timer for ten "
-        "minutes', 'wake me at seven'): it rings on the device whose conversation calls this. "
-        "set: a countdown at `at` (ISO 8601) or in `in_seconds`, with optional `sound` and `label`; "
-        "returns countdown_id. snooze: a new time for `countdown_id`, also while it rings. "
-        "cancel: end `countdown_id`, pending or ringing. list: this device's countdowns."),
+        "Voice devices only. Any timer or alarm the person asks for; it rings on this device. "
+        "set: at (ISO 8601) or in_seconds, optional sound and label; returns countdown_id. "
+        "snooze: new time for countdown_id, also while ringing. cancel: end countdown_id. "
+        "list: this device's countdowns."),
     "parameters": {
         "type": "object",
         "properties": {
@@ -285,5 +284,5 @@ class Countdowns:
 
 def register_tool(ctx: Any, hub: Any) -> None:
     hub.countdowns = Countdowns(hub)
-    ctx.register_tool(name="countdown", toolset=TOOLSET, schema=SCHEMA, handler=hub.countdowns.handle,
-                      description=SCHEMA["description"], emoji="⏲️")
+    register_converse_tool(ctx, name="countdown", schema=SCHEMA, handler=hub.countdowns.handle,
+                           description=SCHEMA["description"], emoji="⏲️")

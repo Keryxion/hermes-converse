@@ -47,13 +47,22 @@ def test_persistence_history_provides_user_message_ids_for_live_and_replay():
     assert replay_frames(history.rows(), None)[0]["text"] == "Question"
 
 
-def test_replay_is_user_and_assistant_text_for_speech():
+def test_replay_is_user_and_assistant_text_as_written():
     frames = replay_frames(ROWS, None)
     assert [(f["message_id"], f["role"], f["text"]) for f in frames] == [
         ("1", "user", "What is on today?"), ("2", "assistant", "Two things **today**."),
         ("3", "user", "Remind me"), ("6", "assistant", "Done, Sam."), ("7", "user", "Anything else?")]
     assert all(f["replay"] and f["type"] == "transcript" for f in frames)
     assert frames[1]["turn_id"] == "t1"
+
+
+def test_replay_keeps_the_links_the_reply_was_written_with():
+    rows = [row(1, "user", "Which PR?", platform_message_id="t1"),
+            row(2, "assistant", "That is #181: [it](https://github.com/Keryxion/arya-macos/pull/181) — "
+                                "or https://sakura.z13.org/voice-debugger/ for the debugger.")]
+    assert replay_frames(rows, None)[1]["text"] == (
+        "That is #181: [it](https://github.com/Keryxion/arya-macos/pull/181) — "
+        "or https://sakura.z13.org/voice-debugger/ for the debugger.")
 
 
 def test_after_replays_only_what_follows_and_unknown_after_gets_recent():
@@ -125,7 +134,7 @@ def test_output_id_is_the_stored_reply_that_said_it():
     rows = [row(1, "user", "hi", platform_message_id="t1"), row(2, "assistant", "Your **timer** is done."),
             row(3, "user", "[wake]"), row(4, "assistant", "Dinner at six.")]
     asyncio, ids = _ids(rows)
-    assert asyncio.run(ids.output_id("Your timer is done.")) == "2"
+    assert asyncio.run(ids.output_id("Your **timer** is done.")) == "2"
     assert asyncio.run(ids.output_id("something reworded")) == "4"
     asyncio, ids = _ids([])
     assert asyncio.run(ids.output_id("anything")) is None
@@ -163,6 +172,46 @@ def test_a_turn_is_never_given_another_turns_message():
         settled.set()
         return await ids.user_message("t2", settled)
     assert asyncio.run(look()) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['audio', 'speaking'])
+async def test_relay_drops_encoding_finished_for_replaced_socket(monkeypatch, kind):
+    import asyncio
+    from types import SimpleNamespace
+    from hermes_converse import catchup
+    entered, release = asyncio.Event(), asyncio.Event()
+    old_frames, new_frames = [], []
+    async def old_send(frame):
+        old_frames.append(frame)
+    async def new_send(frame):
+        new_frames.append(frame)
+    async def encode_later(fn, *args):
+        entered.set()
+        await release.wait()
+        return fn(*args)
+    monkeypatch.setattr(catchup, 'on_audio_thread', encode_later)
+    old = SimpleNamespace(send_bytes=old_send, send_json=old_send)
+    new = SimpleNamespace(send_bytes=new_send, send_json=new_send)
+    old_audio = SimpleNamespace(encode=lambda *args: [b'old-format'], begin=lambda turn: None)
+    new_audio = SimpleNamespace(encode=lambda *args: [b'new-format'], begin=lambda turn: None)
+    relay = catchup.Relay(old, audio=old_audio, source_rate=24000)
+    send = relay.send_bytes(b'pcm') if kind == 'audio' else relay.send_json({'type': 'speaking'})
+    pending = asyncio.create_task(send)
+    await asyncio.wait_for(entered.wait(), 2)
+    relay.attach(new, audio=new_audio)
+    release.set()
+    await pending
+    assert old_frames == new_frames == []
+    await relay.send_bytes(b'pcm')
+    assert new_frames == [b'new-format']
+
+
+def test_replay_keeps_line_breaks_within_and_between_messages():
+    rows = [{"id": 1, "role": "user", "content": "List them"},
+            {"id": 2, "role": "assistant", "content": "Checking."},
+            {"id": 3, "role": "assistant", "content": "Found:\n\n- one\n- two"}]
+    assert replay_frames(rows, None)[1]["text"] == "Checking.\n\nFound:\n\n- one\n- two"
 
 
 def test_replay_preserves_updates_links_and_speech_ownership_without_hidden_material():

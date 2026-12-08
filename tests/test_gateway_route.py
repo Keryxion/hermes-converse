@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+
 from hermes_converse.named import DeviceStore
 from tests.test_arbitrate_integration import _patch
 from tests.test_route import API_KEY, Harness, _collect_turn, _speech_then_silence_pcm, _start_msg
@@ -44,6 +46,70 @@ async def test_voice_turn_runs_in_the_gateway_conversation(tmp_path, monkeypatch
     assert "Your name is Arya" in turn["instructions"] and '"device_name": "Den Echo"' in turn["instructions"]
 
 
+async def test_typed_runs_in_gateway_without_microphone(tmp_path, monkeypatch):
+    fake = _patch(monkeypatch)
+    async with Harness(fake, device_store=DeviceStore(tmp_path / "devices.db")) as client:
+        ws, ready = await _connect(client)
+        await ws.send_json({"type": "typed", "text": "  Send diagnostic report  "})
+        frames, pcm = await _collect_turn(ws)
+        assert pcm
+        assert any(f["type"] == "transcript" and f["role"] == "user"
+                   and f["text"] == "Send diagnostic report" for f in frames)
+        assert frames[-1]["type"] == "turn_done"
+        await ws.close()
+    (turn,) = fake.turns
+    assert turn["text"] == "Send diagnostic report"
+    assert turn["user_id"] == ready["recipient_id"]
+
+
+async def test_typed_ignores_unusable_text_and_keeps_socket(monkeypatch):
+    fake = _patch(monkeypatch)
+    async with Harness(fake) as client:
+        ws, _ = await _connect(client)
+        await ws.send_json({"type": "typed"})
+        for text in [None, 5, False, [], {}, "", "  "]:
+            await ws.send_json({"type": "typed", "text": text})
+        await ws.send_json({"type": "typed", "text": "hello"})
+        frames, _ = await _collect_turn(ws)
+        assert all(f["type"] not in {"error", "typed_ack", "text_ack"} for f in frames)
+        await ws.close()
+    assert [turn["text"] for turn in fake.turns] == ["hello"]
+
+
+async def test_typed_has_no_custom_size_limit_or_deduplication(monkeypatch):
+    fake = _patch(monkeypatch)
+    async with Harness(fake) as client:
+        ws, _ = await _connect(client)
+        text = "🙂" * 32769
+        for _ in range(2):
+            await ws.send_json({"type": "typed", "text": text})
+            await _collect_turn(ws)
+        await ws.close()
+    assert [turn["text"] for turn in fake.turns] == [text, text]
+
+
+async def test_typed_waits_for_active_turn(monkeypatch):
+    fake = _patch(monkeypatch)
+    fake.hang = True
+    async with Harness(fake) as client:
+        ws, _ = await _connect(client)
+        for chunk in _speech_then_silence_pcm():
+            await ws.send_bytes(chunk)
+        while not fake.turns:
+            await ws.receive_json(timeout=3)
+        await ws.send_json({"type": "typed", "text": "follow up"})
+        # The command response fences the typed frame's arrival while speech is still running.
+        await ws.send_json({"type": "commands"})
+        while (await ws.receive_json(timeout=3))["type"] != "commands":
+            pass
+        assert len(fake.turns) == 1
+        fake.hang = False
+        await _collect_turn(ws)
+        await _collect_turn(ws)
+        await ws.close()
+    assert [turn["text"] for turn in fake.turns] == ["hello", "follow up"]
+
+
 async def test_reconnect_keeps_the_same_gateway_conversation(tmp_path, monkeypatch):
     fake = _patch(monkeypatch)
     async with Harness(fake, device_store=DeviceStore(tmp_path / "devices.db")) as client:
@@ -70,7 +136,11 @@ async def test_scheduled_reply_is_spoken_on_the_attached_device(tmp_path, monkey
         assert any(f["type"] == "transcript" and f["text"] == "Your timer is done." for f in frames)
         await ws.close()
         gone = await harness.adapter.send(chat_id, "Anyone?", metadata=NOTIFY)
-        assert not gone.success
+        assert gone.success and gone.error is None
+        ws, _ = await _connect(client)
+        with pytest.raises(asyncio.TimeoutError):
+            await ws.receive_json(timeout=0.1)
+        await ws.close()
 
 
 async def test_closing_the_socket_keeps_the_turn_in_the_gateway(tmp_path, monkeypatch):
@@ -184,4 +254,58 @@ async def test_say_sends_no_transcript(tmp_path, monkeypatch):
         frames, pcm = await _collect_turn(ws)
         assert pcm and [f["type"] for f in frames if f["type"] == "transcript"] == []
         assert frames[-1]["next_action"] == "standby"
+        await ws.close()
+
+
+@pytest.mark.parametrize("fresh_piece", [False, True])
+async def test_reconnect_during_paced_reply_only_speaks_fresh_text(tmp_path, monkeypatch, fresh_piece):
+    """Real sockets replace a driver while it holds an old PCM chunk for pacing."""
+    from aiohttp import web
+    from hermes_converse import loop, speech
+
+    fake = _patch(monkeypatch)
+    fake.hang, fake.after_hang = True, ("Fresh.",) if fresh_piece else ()
+    old_first = b"\x11\x11" * 48000  # oversized: the remainder must wait after its first packet
+    old_pending, fresh = b"\x22\x22" * 240, b"\x33\x33" * 240
+
+    class Streamer:
+        sample_rate = 24000
+
+        def stream(self, text):
+            yield from [fresh] if "Fresh" in text else [old_first, old_pending]
+
+    monkeypatch.setattr(speech, "streaming_provider", lambda cfg: Streamer())
+    monkeypatch.setattr(loop, "MAX_AUDIO_LEAD_SECONDS", 1.0)
+    harness = Harness(fake, device_store=DeviceStore(tmp_path / "devices.db"))
+    async with harness as client:
+        ws, first = await _connect(client)
+        for chunk in _speech_then_silence_pcm():
+            await ws.send_bytes(chunk)
+        while True:
+            message = await ws.receive(timeout=3)
+            if message.type == web.WSMsgType.BINARY:
+                assert message.data == old_first[:48000]  # one-second budget, then a paced remainder
+                break
+        # The first PCM packet filled the lead; the rest of this oversized chunk is paced.
+        await asyncio.sleep(0.05)
+        replacement, ready = await _connect(client)
+        assert ready["recipient_id"] == first["recipient_id"]
+        replay = []
+        while not replay or replay[-1]["type"] != "thinking":
+            replay.append(await replacement.receive_json(timeout=3))
+        assert any(f.get("replay") and f.get("text") == "Hello." for f in replay)
+        assert any(f.get("state") == "thinking" for f in replay)
+        fake.hang = False
+        frames, pcm = await _collect_turn(replacement)
+        assert pcm == ([fresh] if fresh_piece else [])
+        fresh_index = len(frames)
+        if fresh_piece:
+            fresh_index = next(i for i, f in enumerate(frames)
+                               if f["type"] == "transcript" and f.get("text", "").endswith("Fresh."))
+        assert not any(f["type"] == "speaking" or f.get("state") == "speaking"
+                       for f in frames[:fresh_index])
+        assert sum(f["type"] == "speaking" for f in frames) == fresh_piece
+        assert frames[-1]["type"] == "turn_done"
+        assert len(fake.turns) == 1 and fake.turns[0]["status"] == "completed"
+        await replacement.close()
         await ws.close()

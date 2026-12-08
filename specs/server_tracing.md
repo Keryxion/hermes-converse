@@ -1,12 +1,8 @@
 # Server tracing
 
-What the server records about voice turns and wake elections. The server's
-records are complete on their own: they show a whole election without any
-client exporting anything. What a client adds is in
-[client tracing](client_tracing.md).
-
-Tracing is optional. With no collector configured, or with one that is failing,
-voice works the same.
+Optional server tracing records whole elections and turns without client export.
+[Client tracing](client_tracing.md) adds device-side decisions/playback. Voice
+works identically with tracing off or a failing collector.
 
 ## Where it goes
 
@@ -34,9 +30,6 @@ A socket refused before `ready`, for a bad key or a bad `start`, is still
 recorded, with its close code. A replacement shows as
 two spans for one device: the old one closing `4409` as the new one opens.
 
-"It did not respond" is answered here first: either the device had a
-connection at that moment or it did not.
-
 ## Voice turns
 
 Record one `voice.turn` span for each turn, opened when capture starts, with a
@@ -54,8 +47,8 @@ Phases keep the times they were measured at, even when the span is written
 later. While a trace is active, the turn's `traceparent` goes out on its frames
 (client spec, section 4), so a client can attach its own records to the turn.
 
-`voice.drain` is how the server knows the reply was heard to the end. It
-carries:
+`voice.drain` records finished/discarded client playback, not proof of hearing.
+It carries:
 
 | Attribute | Value |
 |---|---|
@@ -69,7 +62,7 @@ Every `voice.turn` carries:
 | Attribute | Value |
 |---|---|
 | `device_name`, `session.id`, `turn_id` | Which device, connection, and turn. |
-| `claim_id` | The wake that started the exchange, if one did. An exchange runs from a granted wake until the device next returns to standby, and every turn in it carries the claim. |
+| `claim_id` | The wake that started the exchange, if one did. An exchange runs from a granted or timed-out wake until the device next returns to standby, and every turn in it carries the claim. |
 | `turn.source` | How the turn started: `wake` (a granted claim), `speech` (the device was already listening: a follow-up, Talk, or a client that always listens), or `server` (no speech: a reminder or another message submitted to the conversation). |
 | `outcome` | How it ended: `ok`, `interrupted`, `timeout`, or `error`. |
 | `turn.attached` | Whether a device was attached when the reply was ready. `false` means the reply went nowhere. |
@@ -108,8 +101,8 @@ record the inputs and the result the election used.
 
 Whose audio followed is read from the turns: the winner's `voice.turn` carries
 its `claim_id`. The server does not refuse audio from a device it denied, so a
-`voice.turn` carrying a denied or withdrawn `claim_id` is a device that ignored
-its denial.
+`voice.turn` can therefore carry a denied or withdrawn `claim_id`; this alone
+does not establish a client violation, since its decision may have arrived late.
 
 The server knows what it decided and what it received. It does not know whether
 a device received a grant in time; that is the client's to record.
@@ -168,37 +161,3 @@ audio.
 - Never export audio, transcripts, reply text, exception messages, credentials,
   or hardware identifiers. Only named attributes are exported; anything else is
   dropped.
-
-## Checks
-
-1. With no collector, and with a failing one, a turn and an election behave the
-   same as with tracing on.
-2. A device that connects, drops, and reconnects shows two connection spans, the
-   first closed `lost`; a second device taking the same names closes the first
-   with `4409`.
-3. A wake, a follow-up, and a reminder produce turns with `turn.source` `wake`,
-   `speech`, and `server`.
-4. A reply that finishes after its device disconnected has `turn.attached`
-   false and no `voice.drain`.
-5. A turn's message IDs find its user and assistant messages in Hermes's
-   history.
-6. A turn produces `voice.turn` with its five phases at their measured times,
-   carrying its device, session, and turn.
-7. A reply played to the end records `voice.drain` ending `reported`; a device
-   that never reports records `timeout`.
-8. Four devices claim one phrase, none of them exporting: one election span with
-   four claim events naming the four devices, one `granted`, three `denied`, and
-   the input that decided it.
-9. The winner's `claim_id` is on its `voice.turn` spans through a follow-up.
-10. A denied device that sends audio anyway produces a `voice.turn` with its
-   denied `claim_id`.
-11. Speaking over a reply stops it: the turn has one interrupt event with cause
-   `speech`, its phase, the detector's reading, and the turn the speech became.
-12. A noise that stops a reply and transcribes to nothing is recorded with result
-   `empty`.
-13. Speaking too quietly to interrupt leaves no event, and the turn's summary
-   shows `barge.rejected_quiet_ms` above zero with the peak level under the
-   threshold.
-14. A device that sends no microphone audio during a reply shows `barge.mic_ms`
-   of zero.
-15. No span carries audio, a transcript, or reply text.

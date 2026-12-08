@@ -125,9 +125,9 @@ class MessageIds:
         message that says *text*, else the latest one."""
         rows = await asyncio.get_running_loop().run_in_executor(None, self._client.history.rows)
         replies = [f for f in replay_frames(rows or [], None) if f["role"] == "assistant"]
-        said = " ".join(speech.strip_markdown(text).split())
+        said = " ".join(text.split())
         for frame in reversed(replies):
-            if " ".join(speech.strip_markdown(frame["text"]).split()) == said:
+            if " ".join(frame["text"].split()) == said:
                 return frame["message_id"]
         return replies[-1]["message_id"] if replies else None
 
@@ -137,7 +137,7 @@ class MessageIds:
         return None if found is None else str(found)
 
 
-def _spoken_text(rows: list[dict[str, Any]]) -> str:
+def _transcript_text(rows: list[dict[str, Any]]) -> str:
     """Display text selected by the turn's speech ownership, with assistant updates separated."""
     texts, used = [], False
     for row in rows:
@@ -179,7 +179,7 @@ def replay_frames(rows: list[dict[str, Any]], after: Optional[str]) -> list[dict
         if words.strip():
             frames.append((user["id"], {"type": "transcript", "message_id": str(user["id"]),
                                         "role": "user", **extra, "text": words, "replay": True}))
-        text = _spoken_text(assistants)
+        text = _transcript_text(assistants)
         if text and assistants:
             last = assistants[-1]["id"]
             frames.append((last, {"type": "transcript", "message_id": str(last),
@@ -197,6 +197,7 @@ class Relay:
     def __init__(self, ws: Any, *, audio=None, source_rate=None) -> None:
         self.ws = ws
         self.audio, self.source_rate = audio, source_rate
+        self.recording = None
 
     @property
     def attached(self) -> bool:
@@ -205,6 +206,7 @@ class Relay:
     def attach(self, ws: Any, *, audio=None) -> None:
         self.ws = ws
         self.audio = audio
+        self.recording = None
 
     async def _send(self, method: str, payload: Any) -> None:
         ws = self.ws
@@ -217,28 +219,39 @@ class Relay:
             # cancel it first, especially while the agent is waiting for an approval answer.
             if self.ws is ws:
                 self.ws = None
+                self.recording = None
 
     async def send_json(self, frame: dict) -> None:
-        if self.ws is not None:
+        ws = self.ws
+        if ws is not None:
             audio = self.audio
             if audio is not None and _changes_audio(frame):
                 # The Opus state is the audio thread's: every change to it runs there, in order.
                 for packet in await on_audio_thread(_audio_frame, audio, frame):
-                    if self.ws is None:
+                    if self.ws is not ws or self.audio is not audio:
                         return
                     await self._send("send_bytes", packet)
-                if self.ws is None:
+                if self.ws is not ws or self.audio is not audio:
                     return
+            if self.recording is not None:
+                self.recording.frame(frame)
             await self._send("send_json", frame)
 
+    def record_transcript(self, frame: dict) -> None:
+        if self.recording is not None:
+            self.recording.frame(frame, direction='diagnostic')
+
     async def send_bytes(self, data: bytes) -> None:
-        if self.ws is not None:
+        ws = self.ws
+        if ws is not None:
             audio = self.audio
+            if self.recording is not None:
+                self.recording.output_audio(data)
             if audio is None:
                 await self._send("send_bytes", data)
             else:
                 for packet in await on_audio_thread(lambda: list(audio.encode(data, self.source_rate))):
-                    if self.ws is None:
+                    if self.ws is not ws or self.audio is not audio:
                         return
                     await self._send("send_bytes", packet)
 
@@ -266,6 +279,6 @@ class Detached:
 
     relay: Relay
     client: Any  # the GatewayTurns running it
-    session: Any  # the dropped connection's session, which can still cancel the turn
+    session: Any  # the live detector, playback guard and input owner kept with its driver
     driver: asyncio.Future
     control: Any = None  # the driver's hooks: `resume` tells a new connection where the turn stands

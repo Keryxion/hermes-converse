@@ -33,6 +33,7 @@ from dataclasses import dataclass
 from typing import Any, AsyncIterator, Awaitable, Callable, Optional
 
 from . import speech, vad
+from . import _server_recording as diagnostic
 from .audio_transport import on_audio_thread
 from .level import InputLevel
 from .speech_detector import DEFAULT_VAD_MODEL, SpeechDetector
@@ -341,8 +342,10 @@ class ConversationOutput:
     """A completed conversation response, not a synthetic user transcript."""
 
     def __init__(self, text: str, event_id: str, *, next_action: Optional[str] = None,
-                 unheard: bool = False, transient: bool = False, no_barge_in: bool = False) -> None:
+                 unheard: bool = False, transient: bool = False, no_barge_in: bool = False,
+                 tones: tuple[str, ...] = ()) -> None:
         self.text, self.event_id, self.next_action = text, event_id, next_action
+        self.tones = tones  # played before the text
         self.transient = transient  # not a message of the conversation (`say`): no transcript frames
         self.no_barge_in = no_barge_in  # the turn that wrote it called the tool
         self.unheard = unheard  # a reply barge-in cut before any of it played: spoken before the next request
@@ -354,6 +357,48 @@ class ConversationOutput:
 class Aside(str):
     """Text a turn says that is not part of its reply (an approval question): spoken whole, and
     never sent as a transcript."""
+
+
+# tones.md: (Hz, ms) notes; 0 Hz is a rest.
+TONE_NOTES = {
+    "confirm": ((1047, 70),),
+    "error": ((262, 70), (0, 70), (262, 70)),
+    "approval": ((523, 70), (659, 70), (784, 70)),
+    "announcement": ((523, 90), (0, 30), (659, 90), (0, 30), (784, 90), (0, 30), (1047, 420)),
+}
+# The level and edges arya-ios played these tones with.
+TONE_GAIN = 0.125  # quiet next to speech: information, not an event
+ANNOUNCEMENT_GAIN = 0.5  # as loud as the speech after it: someone across the room knows to listen
+TONE_ATTACK_MS, TONE_RELEASE_MS = 8, 12  # ramped edges, so a note does not click
+
+
+class Tone(Aside):
+    """A tone at this point of a turn's reply: rendered into the reply audio, so it plays in order
+    with the speech around it. Its text is empty, so it adds nothing to the reply's text; it is
+    truthy so it passes the empty-delta filters."""
+
+    def __new__(cls, name: str) -> "Tone":
+        tone = super().__new__(cls, "")
+        tone.name = name
+        return tone
+
+    def __bool__(self) -> bool:
+        return True
+
+
+def tone_pcm(name: str, rate: int) -> bytes:
+    """The named tone as int16 mono PCM at *rate*."""
+    from array import array
+
+    out = array("h")
+    attack, release = rate * TONE_ATTACK_MS / 1000, rate * TONE_RELEASE_MS / 1000
+    gain = ANNOUNCEMENT_GAIN if name == "announcement" else TONE_GAIN
+    for hz, ms in TONE_NOTES[name]:
+        n = rate * ms // 1000
+        for i in range(n):
+            edge = min(1.0, i / attack, (n - 1 - i) / release)
+            out.append(round(32767 * gain * edge * math.sin(2 * math.pi * hz * i / rate)) if hz else 0)
+    return out.tobytes()
 
 
 class QuietTick:
@@ -400,6 +445,10 @@ class Utterance(str):
         return self
 
 
+class TypedMessage(str):
+    """A typed request uses the agent pipeline without claiming microphone origin."""
+
+
 def _default_transcribe(wav_path: str) -> str:
     return speech.transcribe_wav(wav_path)
 
@@ -434,6 +483,10 @@ class ConverseSession:
         self._endpointing = True
         self._endpointing_at_commit: Optional[bool] = None  # `on` sent with `commit`, applied when it is reached
         self._state_lock = threading.RLock()
+        self._diagnostic_disarmed = False
+        self._diagnostic_recordings = set()
+        self._wake_word: Optional[str] = None  # of the latest granted claim
+        self._wake_capture: Optional[dict] = None  # the latest capture a wake opened
         self.session_id = uuid.uuid4().hex  # echoed in `ready`, joinable across client/server traces
         self.device_name: Optional[str] = None  # trace only; set by the route
         # Trace bookkeeping: the wake claim the current exchange belongs to, the live turn trace,
@@ -500,6 +553,7 @@ class ConverseSession:
         self.transcripts = AsyncQueue()
         self._block = int(self._input_rate * vad.BLOCK_MS / 1000)
         self._detector = SpeechDetector(np, model=vad_model, input_rate=self._input_rate, mult=barge_multiplier)
+        self._answering = False
         self._level = InputLevel(np)  # specs/audio.md: one gain for this device, held through turns
         self._pre_roll: deque = deque(maxlen=max(1, vad.PRE_ROLL_MS // vad.BLOCK_MS))
         self._endpoint_blocks = max(1, math.ceil(endpoint_silence_ms / vad.BLOCK_MS))
@@ -601,6 +655,11 @@ class ConverseSession:
         return requested or ("listen" if self._exchange_listening else "standby")
 
     @_session_state
+    def exchange_listening(self) -> bool:
+        """True when the device was left listening: `listen` would not switch anything."""
+        return self._exchange_listening
+
+    @_session_state
     def record_next_action(self, action: str) -> None:
         self._exchange_listening = action == "listen"
 
@@ -663,9 +722,27 @@ class ConverseSession:
         self._level.attach(device_name)
 
     @_session_state
+    def feed_audio(self, pcm: bytes, record: Callable[[bytes], None]) -> None:
+        if not pcm or self._stop.is_set():
+            return
+        self.stream.feed(pcm)
+        # The detector still receives its normal input during a microphone hold.
+        record(pcm if self._mic != "muted" else b"")
+
+    @_session_state
+    def feed_encoded_audio(self, audio, packet: bytes, record: Callable[[bytes], None]) -> None:
+        pcm = audio.decode(packet, target_rate=self._input_rate)
+        self.feed_audio(pcm, record)
+
+    @_session_state
     def ignore_microphone(self, *, muted: bool) -> None:
         """Agent tool hook, for the turn under way until its playback ends: microphone audio does
         not interrupt it, and with *muted* is not heard at all."""
+        if muted:
+            self._diagnostic_disarmed = True
+            diagnostic.disarm()
+            for recording in tuple(self._diagnostic_recordings):
+                recording.disarm()
         if muted or self._mic != "muted":
             self._mic = "muted" if muted else "no_barge_in"
 
@@ -683,12 +760,12 @@ class ConverseSession:
             self._mic, self._wake_heard = None, True
 
     @_session_state
-    def note_wake(self, claim_id: Optional[str] = None) -> None:
+    def note_wake(self, claim_id: Optional[str] = None, wake_word: Optional[str] = None) -> None:
         """A wake was granted: the next capture waits through a pause after the wake word."""
         self._mic = None  # a new activation is the person's, whatever the last turn asked for
         self._wake_pending = True
         if claim_id is not None and claim_id == self._claim_id:
-            self._claim_granted = True
+            self._claim_granted, self._wake_word = True, wake_word
 
     # ── input task ──
     def start(self) -> None:
@@ -710,6 +787,8 @@ class ConverseSession:
                 try:
                     transcript, _volume = await self._capture_and_transcribe(recorder, wake=wake)
                 except BaseException:
+                    self._record_diagnostic({'type': 'capture_abandoned', 'reason': 'cancelled_or_error'})
+                    self._record_diagnostic({'type': 'capture_finished', 'outcome': 'abandoned'})
                     with self._state_lock:
                         self._capturing = self._continuation_capture = False
                         self.release_capture()
@@ -722,6 +801,7 @@ class ConverseSession:
                 with self._state_lock:
                     abandoned = self._capture_abandoned(capture_generation)
                     self._capturing = self._continuation_capture = False
+                    outcome = 'abandoned' if abandoned else 'empty'
                     if abandoned:
                         self._cancelled.clear()
                         recorder.set(outcome="cancelled")
@@ -730,12 +810,14 @@ class ConverseSession:
                         if interrupt is not None:
                             interrupt.resolve(None)
                     elif transcript and self._answers_approval(transcript):
+                        outcome = 'answer'
                         recorder.set(outcome="answer")
                         emit_turn_trace(recorder)
                         self.release_capture()
                         if interrupt is not None:
                             interrupt.resolve("empty")
                     elif transcript:
+                        outcome = 'request'
                         if self._managed:
                             self._pending_turn.set()
                         utterance = Utterance(transcript, recorder)
@@ -750,6 +832,7 @@ class ConverseSession:
                         self.release_capture()
                         if interrupt is not None:
                             interrupt.resolve("empty")
+                    self._record_diagnostic({'type': 'capture_finished', 'outcome': outcome})
         except Exception:
             logger.warning("converse VAD loop failed", exc_info=True)
         finally:
@@ -771,9 +854,10 @@ class ConverseSession:
                 return None  # samples received before the last drain/reset
             if self.stream.resumed:
                 # A new listening phase: silence before the client stopped sending is not
-                # part of this phase's quiet_interval.
+                # part of this phase's quiet_interval, and the speech model starts fresh.
                 self.stream.resumed = False
                 self._reset_quiet()
+                self._detector.reset()
             busy = self._turn_active.is_set() or self._pending_turn.is_set() or self._tail_active
             learn = not busy and not self.playing()
             # A pending approval whose question has played out listens for its answer as
@@ -781,6 +865,9 @@ class ConverseSession:
             answering = (self.answer_hook is not None
                          and time.monotonic() >= self.playback_until + APPROVAL_LISTEN_GRACE_SECONDS)
             playing = (self.playing() or self._tail_active) and not answering
+            if answering and not self._answering:
+                self._detector.reset()  # the question has played: listening for the answer starts fresh
+            self._answering = answering
             if not busy:
                 self._mic = None  # the turn it was for is over
             held, woken, self._wake_heard = self._mic, self._wake_heard and busy, False
@@ -834,17 +921,56 @@ class ConverseSession:
                 if self._managed:
                     self._pending_turn.set()
                 self._cancelled.clear()
+                recorder = PhaseRecorder(input_rate=self._input_rate, session_mode=self._quiet_interval > 0,
+                                         **{"session.id": self.session_id, "input.continuation": busy,
+                                            "input.gain_db": round(self._level.gain_db, 1)})
+                self._start_capture_diagnostic(recorder, wake)
+                if wake:
+                    self._wake_capture = {"capture_id": recorder.capture_id, "claim_id": self._claim_id,
+                                          "wake_word": self._wake_word}
                 # Latch capture ownership BEFORE cancellation can finalize the old turn.
                 if self._tail_active:
                     self._interrupt_tail()
                     self.end_playback_tail("interrupted")
                 elif self._turn_active.is_set() and self.answer_hook is None:
                     self._trigger_barge_in()
-                recorder = PhaseRecorder(input_rate=self._input_rate, session_mode=self._quiet_interval > 0,
-                                         **{"session.id": self.session_id, "input.continuation": busy,
-                                            "input.gain_db": round(self._level.gain_db, 1)})
                 return recorder, wake, self._generation, interrupt
         return None
+
+    def _start_capture_diagnostic(self, recorder, wake):
+        recorder.capture_id = uuid.uuid4().hex
+        self._diagnostic_capture_id = recorder.capture_id
+        self._record_diagnostic({'type': 'capture_started', 'wake': wake})
+
+    def report_false_wake(self, conversation_id: str, reason: str) -> str:
+        """Agent tool hook: record that the wake behind the current exchange was false.
+        Returns ``ok``, ``recording_off`` or ``no_wake``; only ``ok`` wrote anything."""
+        with self._state_lock:
+            if not any(r._queue is not None and not r._disarmed for r in self._diagnostic_recordings):
+                return "recording_off"
+            wake = self._wake_capture
+            # The claim id outlives follow-ups and is replaced or cleared when the exchange ends.
+            if wake is None or wake["claim_id"] is None or wake["claim_id"] != self._claim_id:
+                return "no_wake"
+            frame = {"type": "false_wake", **wake, "turn_id": self._active_turn_id,
+                     "device_name": self.device_name, "conversation_id": conversation_id, "reason": reason}
+        self._record_diagnostic(frame)
+        return "ok"
+
+    def _record_diagnostic(self, frame):
+        if frame['type'].startswith(('capture_', 'stt_')) or frame['type'] == 'endpoint':
+            frame = {'capture_id': getattr(self, '_diagnostic_capture_id', None), **frame}
+        with self._state_lock:
+            recorders = tuple(self._diagnostic_recordings)
+        try:
+            current_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            current_loop = None
+        for recording in recorders:
+            if recording._loop is current_loop:
+                recording.diagnostic(frame)
+            else:
+                recording._loop.call_soon_threadsafe(recording.diagnostic, frame)
 
     def _detect(self, blocks: list, learn: bool, playing: bool, interrupting: bool) -> list[tuple]:
         """Audio thread: each block at the session's gain through the speech detector, up to the
@@ -854,6 +980,13 @@ class ConverseSession:
         for raw in blocks:
             data = self._level.apply(raw, learn=learn)
             phase = detector.feed(data, playing, interrupting=interrupting)
+            if self._diagnostic_recordings:
+                self._record_diagnostic({'type': 'vad', 'processed_unix_ms': int(time.time() * 1000),
+                                         'phase': 'playback' if playing else 'generation',
+                                         'accepted': phase is not None, 'probability': getattr(detector, 'probability', None),
+                                         'rms': getattr(detector, 'level', None), 'gain': self._level.gain,
+                                         'threshold': getattr(detector, 'threshold', None),
+                                         **getattr(detector, 'decision', {})})
             heard.append((data, phase, self._level.gain, getattr(detector, "level", None),
                           getattr(detector, "probability", None), getattr(detector, "threshold", None)))
             if phase is not None:
@@ -890,6 +1023,12 @@ class ConverseSession:
             self._claim_id = None  # the exchange a wake started has gone quiet
             self.transcripts.put(QuietTick(round(self._quiet_seconds, 1)))
             self._next_quiet_at += self._quiet_interval
+
+    @_session_state
+    def set_quiet_interval(self, interval: float) -> None:
+        """Apply the replacement socket's requested quiet cadence without changing its reply."""
+        self._quiet_interval = float(interval)
+        self._reset_quiet()
 
     def _reset_quiet(self) -> None:
         self._quiet_held = False
@@ -972,12 +1111,15 @@ class ConverseSession:
         if self._tail_active and self._tail_turn_id is not None:
             self._tail_result = (self._tail_turn_id,
                                  "interrupted" if self._tail_interrupted else reason, time.time_ns())
+            self._record_diagnostic({'type': 'playback_ended', 'turn_id': self._tail_turn_id,
+                                     'reason': self._tail_result[1]})
         self._close_barge()
         self._tail_active = False
         self._tail_turn_id = None
         self._mic = None
         if not self.capture_pending():
             self.stream.discard()
+            self.stream.mark_resumed()  # listening after the reply is a new listening phase
             self._pre_roll.clear()
         self._tail_ended.set()
         self._active_turn_id = None
@@ -1059,6 +1201,8 @@ class ConverseSession:
         capture after a granted wake. Wake selection never gates this capture."""
         generation = self._generation
         recorder = recorder or PhaseRecorder()
+        if not getattr(recorder, 'capture_id', None):
+            self._start_capture_diagnostic(recorder, wake)
         with recorder.phase("voice.capture", **{
                 "endpoint.mode": ("commit" if not self._endpointing
                                   else "smart_turn" if self._turn_detector is not None else "fixed"),
@@ -1070,17 +1214,21 @@ class ConverseSession:
             cap.set(**{"vad.model": self._detector.name})
         self._pre_roll.clear()  # capture drained the pre-roll into the WAV
         if self.stream.no_data_return or self._capture_abandoned(generation):
+            self._record_diagnostic({'type': 'stt_skipped', 'reason': 'no_audio_data' if self.stream.no_data_return else 'capture_abandoned'})
             vad.unlink_quietly(wav_path)
             return "", volume
         with recorder.phase("voice.stt") as stt:
+            self._record_diagnostic({'type': 'stt_started'})
             try:
                 transcript = str(await asyncio.to_thread(self._transcribe, wav_path) or "").strip()
             except Exception:
                 logger.warning("converse transcription raised", exc_info=True)
+                self._record_diagnostic({'type': 'stt_error'})
                 transcript = ""
             finally:
                 vad.unlink_quietly(wav_path)
             stt.set(**{"stt.transcript_chars": len(transcript), "stt.success": bool(transcript)})
+            self._record_diagnostic({'type': 'stt_completed', 'text': transcript, 'text_chars': len(transcript)})
         return transcript, volume
 
     def _blocks_ms(self, blocks: int) -> float:
@@ -1170,6 +1318,8 @@ class ConverseSession:
                     "speech_ms=%.0f", self.session_id, "smart_turn" if self._turn_detector is not None else "fixed",
                     wake, reason, self._blocks_ms(c.quiet), self._blocks_ms(c.longest_pause),
                     self._blocks_ms(c.speech_blocks))
+        self._record_diagnostic({'type': 'endpoint', 'reason': reason, 'wake': wake,
+                                 'pause_ms': self._blocks_ms(c.quiet), 'speech_ms': self._blocks_ms(c.speech_blocks)})
         wav_path, volume, samples = await on_audio_thread(self._write_capture, c.frames)
         if phase is not None:
             phase.set(**{"input.audio_ms": samples * 1000 / self._input_rate})
@@ -1294,18 +1444,29 @@ class _Driver:
     tail_fallback: float
     max_tts_chars: int
     standby: Optional[Callable[[], bool]]
-    mute: Optional[Callable[[], bool]]
     transcripts: bool
     tool_calls: Optional[Callable[[], int]]
     reasoning_tokens: Optional[Callable[[], Optional[int]]]
     last_progress: Optional[Callable[[], float]]
     message_ids: Any = None  # reads Hermes's ids for the turn's messages (catchup.MessageIds)
     present: Optional[Callable[[], bool]] = None  # a device is attached to a stopped session's turn
+    record_transcript: Optional[Callable[[dict], None]] = None
     turn: Any = None  # the turn in flight
 
     def gone(self) -> bool:
-        """Nobody is listening: the session ended and no replacement connection has taken the turn."""
-        return self.session.stopped and not (self.present is not None and self.present())
+        """Nobody is listening: no connection is attached to the turn. A detached turn keeps its
+        session for the replacement connection, so a running session is not proof of a listener."""
+        if self.present is not None:
+            return not self.present()
+        return self.session.stopped
+
+
+class _Piece:
+    """Marks where one piece of reply text starts in ``pcm_q``; its audio follows it."""
+    __slots__ = ("epoch", "frame")
+
+    def __init__(self, epoch: int, frame: Optional[dict]):
+        self.epoch, self.frame = epoch, frame
 
 
 class _Turn:
@@ -1317,6 +1478,7 @@ class _Turn:
         self.input_text = str(transcript)
         self.agent_started = False
         self.text_q = AsyncQueue()  # deltas; None = turn done
+        self.transcript_lock = asyncio.Lock()  # snapshots and terminal frames share one order
         self.pcm_q: asyncio.Queue[Optional[bytes]] = asyncio.Queue()  # PCM out; None = done
         self.tts_stop = threading.Event()
         self.reply_parts: list[str] = []
@@ -1335,6 +1497,11 @@ class _Turn:
         self.released = False  # speech barged in: the run goes on for the person's words to reach
         self.unheard: Optional[str] = None  # a finished reply cut before any of it played
         self.settled = asyncio.Event()  # the agent run has ended: Hermes has stored what it will
+        # A reconnect replays the reply so far as text and starts a new epoch: text received
+        # before it is never spoken after it (client contract, "Reconnecting during a turn").
+        self.speech_epoch = 0
+        self.replayed_deltas = 0  # deltas received before the last reconnect
+        self.skipping = False  # the driver is dropping audio of a piece from an earlier epoch
         self.shown: list[str] = []  # the reply's text so far: pieces sent, and text nobody was there for
         self.respeak = False  # a new connection took the turn: its next audio follows a new `speaking`
 
@@ -1368,7 +1535,6 @@ async def drive_converse_turns(
     tail_fallback: float = DEFAULT_TAIL_FALLBACK,
     max_tts_chars: int = DEFAULT_MAX_TTS_CHARS,
     standby: Optional[Callable[[], bool]] = None,
-    mute: Optional[Callable[[], bool]] = None,
     transcripts: bool = False,
     tool_calls: Optional[Callable[[], int]] = None,
     reasoning_tokens: Optional[Callable[[], Optional[int]]] = None,
@@ -1377,6 +1543,7 @@ async def drive_converse_turns(
     present: Optional[Callable[[], bool]] = None,
     after_turn: Optional[Callable[[], Awaitable[None]]] = None,
     control: Optional[dict] = None,
+    record_transcript: Optional[Callable[[dict], None]] = None,
 ) -> None:
     """Run the per-transcript incremental-TTS turn loop.
 
@@ -1402,9 +1569,9 @@ async def drive_converse_turns(
                 send_bytes=send_bytes, run_turn=run_turn, history=history,
                 quiet_interval=quiet_interval, interrupt_turn=interrupt_turn, release_turn=release_turn,
                 turn_timeout=turn_timeout, tail_fallback=tail_fallback, max_tts_chars=max_tts_chars,
-                standby=standby, mute=mute, transcripts=transcripts, tool_calls=tool_calls,
+                standby=standby, transcripts=transcripts, tool_calls=tool_calls,
                 reasoning_tokens=reasoning_tokens, last_progress=last_progress,
-                message_ids=message_ids, present=present)
+                message_ids=message_ids, present=present, record_transcript=record_transcript)
     session.enable_turn_control()
 
     async def resume(transcripts: bool) -> None:
@@ -1413,15 +1580,27 @@ async def drive_converse_turns(
         turn = d.turn
         if turn is None:
             return
-        text = "".join(turn.shown)
-        if transcripts and text:
-            await send_json({"type": "transcript", "role": "assistant", "turn_id": turn.turn_id,
-                             "text": text, "replay": True})
-        state, turn.state, turn.respeak = "listening" if turn.state == "listening" else "thinking", None, True
-        await _send_state(d, turn, state)
-        await send_json(_thinking_frame(d, turn))
+        await _flush_user_transcript(turn)
+        async with turn.transcript_lock:
+            if d.turn is not turn:
+                return  # a captured resume outlived its turn
+            # Trailing whitespace stays: the pieces that follow are appended to this.
+            text = "" if turn.transient else speech.display_text("".join(
+                part for part in turn.reply_parts if not isinstance(part, Aside)), final=False)
+            if text.strip().upper() in ("", "[SILENT]"):
+                text = ""
+            # Text so far is in the snapshot: none of it is spoken after this (contract, section 4).
+            turn.shown = [text] if text else []
+            turn.replayed_deltas, turn.speech_epoch, turn.skipping = len(turn.reply_parts), turn.speech_epoch + 1, True
+            if transcripts and text:
+                await send_json({"type": "transcript", "role": "assistant", "turn_id": turn.turn_id,
+                                 "text": text, "replay": True})
+            state, turn.state, turn.respeak = "listening" if turn.state == "listening" else "thinking", None, True
+            await _send_state(d, turn, state)
+            await send_json(_thinking_frame(d, turn))
     if control is not None:
         control["resume"] = resume
+        control["active"] = lambda: d.turn is not None or session._tail_active
 
     async def notify_tail_barge(turn_id):
         await send_json({"type": "interrupted", "turn_id": turn_id})
@@ -1480,7 +1659,7 @@ async def drive_converse_turns(
         while unheard:
             await speak_output(unheard.pop(0))
 
-    while not session.stopped:
+    while not session.stopped and not (control or {}).get("detached", False):
         if deferred_outputs and not session.capture_pending():
             item = deferred_outputs.popleft()
         else:
@@ -1518,12 +1697,18 @@ async def drive_converse_turns(
         tt = start_turn(recorder=getattr(item, "recorder", None), turn_id=turn_id,
                         **{"session.id": getattr(session, "session_id", None)})
         take_origin = getattr(session, "take_origin", None)
-        claim_id, source = take_origin() if take_origin is not None else (None, "speech")
+        if isinstance(item, TypedMessage):
+            claim_id, source = None, "text"
+        else:
+            claim_id, source = take_origin() if take_origin is not None else (None, "speech")
         _open_trace(session, tt, turn_id, source, claim_id)
         meta: dict[str, Any] = {"turn_id": turn_id}
         if tt.traceparent:
             meta["traceparent"] = tt.traceparent
         turn = _Turn(transcript, turn_id, meta)
+        if d.record_transcript is not None:
+            d.record_transcript({'type': 'transcript', 'role': 'user', 'text': str(transcript),
+                                 **meta, 'activation': {'kind': source, 'claim_id': claim_id}})
         turn.input_text = "\n".join([*unsubmitted, str(transcript)])
         try:
             session.reserve_turn(turn_id, turn.tts_stop, transcript)
@@ -1540,7 +1725,7 @@ async def drive_converse_turns(
                 unsubmitted.append(str(transcript))
             else:
                 unsubmitted.clear()  # explicit cancellation does not carry a request forward
-            if action in ("standby", "mute"):  # either way the device stops sending audio
+            if action == "standby":  # the device stops sending audio
                 _discard_after_signoff(session, deferred_outputs)
                 getattr(session, "end_exchange", lambda: None)()
             await session.wait_for_playback_tail()
@@ -1571,14 +1756,20 @@ async def _send_user_transcript(d: _Driver, turn: _Turn) -> None:
 
 
 async def _flush_user_transcript(turn: _Turn) -> None:
-    frame, turn.user_frame = getattr(turn, "user_frame", None), None
+    frame = getattr(turn, "user_frame", None)
     if frame is not None:
         await frame
+        if turn.user_frame is frame:
+            turn.user_frame = None
 
 
 async def _run_turn(d: _Driver, turn: _Turn, tt: Any) -> str:
     """Run one agent turn and speak its reply; return the explicit client next action."""
     session = d.session
+    if d.record_transcript is not None:
+        d.record_transcript({'type': 'turn_started', 'turn_id': turn.turn_id,
+                             'capture_id': getattr(getattr(turn.transcript, 'recorder', None), 'capture_id', None),
+                             'source': 'server' if turn.output is not None else 'speech'})
     interrupted_in = session.take_interrupted()
     cancelled_before_start = turn.tts_stop.is_set()
     if cancelled_before_start:
@@ -1587,6 +1778,8 @@ async def _run_turn(d: _Driver, turn: _Turn, tt: Any) -> str:
         turn_task = asyncio.ensure_future(cancelled_reply())
     elif turn.output is not None:
         async def prepared_reply():
+            for name in turn.output.tones:
+                turn.on_delta(Tone(name))
             turn.on_delta(turn.output.text)
             turn.result["reply"] = turn.output.text
             turn.ns["agent_end"] = time.time_ns()
@@ -1604,9 +1797,9 @@ async def _run_turn(d: _Driver, turn: _Turn, tt: Any) -> str:
         d.loop.call_soon_threadsafe(d.release_turn, turn.pcm_chunks > 0)
     session.begin_turn(turn.turn_id, tts_stop=turn.tts_stop, on_interrupt=interrupt)
     d.turn = turn
-    if turn.output is not None and (turn.output.next_action == "mute" or turn.output.no_barge_in):
-        # A turn the server started called `mute` or `no_barge_in`: it holds from its reply's start.
-        getattr(session, "ignore_microphone", lambda **kw: None)(muted=turn.output.next_action == "mute")
+    if turn.output is not None and turn.output.no_barge_in:
+        # A turn the server started called `no_barge_in`: it holds from its reply's start.
+        getattr(session, "ignore_microphone", lambda **kw: None)(muted=False)
     progress_task = producer = None
     try:
         if not turn.tts_stop.is_set():
@@ -1645,85 +1838,98 @@ async def _run_turn(d: _Driver, turn: _Turn, tt: Any) -> str:
             turn_task.cancel()
             with contextlib.suppress(BaseException):
                 await turn_task
+        async with turn.transcript_lock:
+            if d.turn is turn:
+                d.turn = None
         raise
     finally:
         # Join before terminal frames, including cancellation/disconnect paths: no stale
         # keepalives may extend a client's next turn or outlive this driver. Nothing reads the
         # reply's audio any more, so its synthesis stops too.
         turn.settled.set()
-        d.turn = None
         tasks = [task for task in (progress_task, producer) if task is not None]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
-    if turn.output:
-        reply = turn.result.get("reply") or "".join(turn.reply_parts)
-    else:
-        reply = _record_history(d.history, turn)
-    barged = bool(session.take_interrupted() or turn.tts_stop.is_set()) and not turn.timed_out
-    turn_err = bool(turn.result.get("err"))
-    final = (turn.result.get("reply") or "").strip()
-    if barged and turn.released and not turn.pcm_chunks and final and final.upper() != "[SILENT]":
-        # The run had finished, but none of its reply had played: it is delivered, as a
-        # Telegram reply is, before the answer to what the person said.
-        turn.unheard = final
-    if barged:
-        await d.send_json({"type": "interrupted", "turn_id": turn.turn_id})
-    elif turn_err:
-        await d.send_json({"type": "error", "error": turn.result["err"], "turn_id": turn.turn_id})
-    # Only a completed turn may go to standby. Partial output from a failed or interrupted
-    # run is not a decision to put the client in standby.
-    completed = not (barged or turn_err or turn.timed_out)
-    next_action = (
-        "mute" if completed and d.mute is not None and d.mute()
-        else "standby" if completed and d.standby is not None and d.standby()
-        else "listen"
-    )
-    if completed and turn.output:
-        choose_output = getattr(session, "output_next_action", None)
-        next_action = (choose_output(turn.output.next_action) if choose_output is not None
-                       else turn.output.next_action or "standby")
-    if d.message_ids is not None and turn.shown and completed:
-        # A server-started reply is a message too: find it by what it said.
-        turn.assistant_id = await (d.message_ids.assistant_id(turn.turn_id) if turn.agent_started
-                                   else d.message_ids.output_id(" ".join(turn.spoken_parts)))
-    if d.transcripts and turn.shown and turn.assistant_id is not None:
-        # The reply went out a piece at a time before its audio; this completes it.
-        await d.send_json({"type": "transcript", "message_id": turn.assistant_id, "role": "assistant",
-                           "turn_id": turn.turn_id, "text": ""})
-    tt.set(**{"turn.attached": not d.gone()})  # a device was there when the reply was ready
-    # Arm before turn_done so an immediate state report cannot be lost.
-    if session.finish_turn(turn.turn_id, d.tail_fallback if turn.pcm_chunks else 0):
-        next_action = "listen"
-    record_action = getattr(session, "record_next_action", None)
-    if record_action is not None:
-        record_action(next_action)
-    action_source = ("server_output" if turn.output is not None else
-                     "standby_tool" if next_action == "standby" else
-                     "mute_tool" if next_action == "mute" else "user_turn")
-    # One line per turn that says which turn it was and why it was (or was not) heard. Lengths
-    # only: never the transcript or reply text. reply_chars counts streamed deltas, final_chars the
-    # run's final reply, spoken_chars what reached TTS.
-    outcome = ("cancelled" if cancelled_before_start else "timed_out" if turn.timed_out
-               else "barged" if barged else "error" if turn_err else "completed")
-    logger.info(
-        "converse timing: first_delta=%sms first_sentence=%sms first_pcm=%sms total=%sms "
-        "deltas=%d reply_chars=%d session=%s turn=%s outcome=%s final_chars=%d spoken_chars=%d "
-        "pcm_chunks=%d next_action=%s action_source=%s",
-        turn.ms("first_delta"), turn.ms("first_sentence"), turn.ms("first_pcm"),
-        turn.ms("pcm_done"), len(turn.reply_parts), sum(len(p) for p in turn.reply_parts),
-        getattr(session, "session_id", None), turn.turn_id, outcome, len(turn.result.get("reply") or ""),
-        sum(len(p) for p in turn.spoken_parts), turn.pcm_chunks, next_action, action_source)
-    # Ordinary completion preserves the device's interaction mode. An explicit output
-    # question can open listening; an ordinary or replayed reply never reopens a released PTT mic.
-    turn_done: dict[str, Any] = {"type": "turn_done", "turn_id": turn.turn_id}
-    if next_action in ("standby", "mute") or (
-            turn.output is not None and turn.output.next_action == "listen" and not turn.output.unheard):
-        turn_done["next_action"] = next_action
-    await d.send_json(turn_done)
-    _finish_trace(tt, turn, reply, err=turn_err, barged=barged, next_action=next_action)
-    return next_action
+    async with turn.transcript_lock:
+        d.turn = None
+        if turn.output:
+            reply = turn.result.get("reply") or "".join(turn.reply_parts)
+        else:
+            reply = _record_history(d.history, turn)
+        barged = bool(session.take_interrupted() or turn.tts_stop.is_set()) and not turn.timed_out
+        turn_err = bool(turn.result.get("err"))
+        final = (turn.result.get("reply") or "").strip()
+        if barged and turn.released and not turn.pcm_chunks and final and final.upper() != "[SILENT]":
+            # The run had finished, but none of its reply had played: it is delivered, as a
+            # Telegram reply is, before the answer to what the person said.
+            turn.unheard = final
+        if barged:
+            await d.send_json({"type": "interrupted", "turn_id": turn.turn_id})
+        elif turn_err:
+            await d.send_json({"type": "error", "error": turn.result["err"], "turn_id": turn.turn_id})
+        # Only a completed turn may go to standby. Partial output from a failed or interrupted
+        # run is not a decision to put the client in standby.
+        completed = not (barged or turn_err or turn.timed_out)
+        next_action = (
+            "standby" if completed and d.standby is not None and d.standby()
+            else "listen"
+        )
+        if completed and turn.output:
+            choose_output = getattr(session, "output_next_action", None)
+            next_action = (choose_output(turn.output.next_action) if choose_output is not None
+                           else turn.output.next_action or "standby")
+        if d.message_ids is not None and turn.shown and completed:
+            # A server-started reply is a message too: find it by what it said.
+            turn.assistant_id = await (d.message_ids.assistant_id(turn.turn_id) if turn.agent_started
+                                       else d.message_ids.output_id("".join(turn.shown)))
+        if d.transcripts and turn.shown and turn.assistant_id is not None:
+            # The reply went out a piece at a time before its audio; this completes it.
+            await d.send_json({"type": "transcript", "message_id": turn.assistant_id, "role": "assistant",
+                               "turn_id": turn.turn_id, "text": ""})
+        tt.set(**{"turn.attached": not d.gone()})  # a device was there when the reply was ready
+        # Arm before turn_done so an immediate state report cannot be lost.
+        if session.finish_turn(turn.turn_id, d.tail_fallback if turn.pcm_chunks else 0):
+            next_action = "listen"
+        # Read before the new action is recorded: whether the device was already listening.
+        already_listening = getattr(session, "exchange_listening", lambda: False)()
+        record_action = getattr(session, "record_next_action", None)
+        if record_action is not None:
+            record_action(next_action)
+        action_source = ("server_output" if turn.output is not None else
+                         "standby_tool" if next_action == "standby" else "user_turn")
+        # One line per turn that says which turn it was and why it was (or was not) heard. Lengths
+        # only: never the transcript or reply text. reply_chars counts streamed deltas, final_chars the
+        # run's final reply, spoken_chars what reached TTS.
+        outcome = ("cancelled" if cancelled_before_start else "timed_out" if turn.timed_out
+                   else "barged" if barged else "error" if turn_err else "completed")
+        logger.info(
+            "converse timing: first_delta=%sms first_sentence=%sms first_pcm=%sms total=%sms "
+            "deltas=%d reply_chars=%d session=%s turn=%s outcome=%s final_chars=%d spoken_chars=%d "
+            "pcm_chunks=%d next_action=%s action_source=%s",
+            turn.ms("first_delta"), turn.ms("first_sentence"), turn.ms("first_pcm"),
+            turn.ms("pcm_done"), len(turn.reply_parts), sum(len(p) for p in turn.reply_parts),
+            getattr(session, "session_id", None), turn.turn_id, outcome, len(turn.result.get("reply") or ""),
+            sum(len(p) for p in turn.spoken_parts), turn.pcm_chunks, next_action, action_source)
+        # Ordinary completion preserves the device's interaction mode. An explicit output question
+        # can open listening on a device that is not already listening; an ordinary or replayed reply
+        # never reopens a released PTT mic. An interrupted, cancelled or failed turn carries nothing:
+        # its ending leaves the microphone where it is.
+        turn_done: dict[str, Any] = {"type": "turn_done", "turn_id": turn.turn_id}
+        if next_action == "standby" or (
+                completed and not already_listening
+                and turn.output is not None and turn.output.next_action == "listen"
+                and not turn.output.unheard):
+            turn_done["next_action"] = next_action
+        await d.send_json(turn_done)
+        if d.record_transcript is not None:
+            d.record_transcript({'type': 'turn_finished', 'turn_id': turn.turn_id,
+                                 'outcome': outcome, 'next_action': next_action,
+                                 'playback_pending': bool(getattr(session, '_tail_active', False)
+                                                          and session._tail_turn_id == turn.turn_id)})
+        _finish_trace(tt, turn, reply, err=turn_err, barged=barged, next_action=next_action)
+        return next_action
 
 
 def _thinking_frame(d: _Driver, turn: _Turn) -> dict[str, Any]:
@@ -1787,28 +1993,49 @@ async def _reply_sentences(d: _Driver, turn: _Turn) -> AsyncIterator[str]:
     without a new delta (at once if it already ends a sentence), unless it is an open <think>."""
     chunker = speech.sentence_chunker()
     idle_polls = 0
+    epoch, taken = turn.speech_epoch, 0
     while not turn.tts_stop.is_set():
         try:
             delta = await turn.text_q.get_async(IDLE_POLL_SECONDS)
         except queue.Empty:
+            delta = queue.Empty
+        if epoch != turn.speech_epoch:  # replayed text is not spoken, but reasoning may span the reconnect
+            scrubber = getattr(chunker, "scrubber", None)
+            buffered = chunker.buf.strip().upper()
+            silent = chunker.buf if buffered and "[SILENT]".startswith(buffered) else ""
+            chunker, epoch = speech.sentence_chunker(), turn.speech_epoch
+            chunker.buf = silent
+            if scrubber is not None:
+                chunker.scrubber = scrubber
+        if delta is queue.Empty:
             idle_polls += 1
             if d.gone():
                 continue
             buffered = chunker.buf.strip()
-            if not buffered or ("<think" in chunker.buf and "</think>" not in chunker.buf):
+            if (not buffered or "[SILENT]".startswith(buffered.upper())
+                    or ("<think" in chunker.buf and "</think>" not in chunker.buf)):
                 continue
             if buffered.endswith((".", "!", "?", "…", ":")) or idle_polls >= IDLE_POLLS_TO_FLUSH:
-                for sentence in chunker.flush():
+                for sentence in speech.flush_sentences(chunker):
                     yield sentence
             continue
         idle_polls = 0
+        if isinstance(delta, str):
+            taken += 1
+            if taken <= turn.replayed_deltas:  # learn filtering state, but do not repeat replayed text
+                if not isinstance(delta, Aside):
+                    chunker.feed(delta)
+                    buffered = chunker.buf.strip().upper()
+                    if not buffered or not "[SILENT]".startswith(buffered):
+                        chunker.buf = ""
+                continue
         if isinstance(delta, Aside):
-            for sentence in chunker.flush():
+            for sentence in speech.flush_sentences(chunker):
                 yield sentence
             yield delta
             continue
         if delta is None:
-            for sentence in chunker.flush():
+            for sentence in speech.flush_sentences(chunker, final=True):
                 yield sentence
             return
         for sentence in chunker.feed(delta):
@@ -1819,44 +2046,61 @@ async def _produce_speech(d: _Driver, turn: _Turn) -> None:
     """The reply's TTS task: synthesize each sentence as it lands, so playback overlaps generation.
     Each chunk is a short blocking call; no thread is held between chunks."""
     spoken_chars = 0
+    # A tone waits for the speech after it and goes out joined to its first audio. Sent on its own
+    # it would play out while that speech is still being synthesized: a gap, and a client underrun.
+    tone = b""
     try:
         async for sentence in _reply_sentences(d, turn):
-            cleaned = speech.strip_markdown(sentence)
-            shown = not (turn.transient or isinstance(sentence, Aside))
-            if turn.tts_stop.is_set():
-                return
-            if shown:
-                text = speech.display_text(sentence)
-                if not turn.shown:
-                    text = text.lstrip()
-                if text:
-                    turn.shown.append(text)
-                    if d.transcripts and not d.gone():
-                        turn.pcm_q.put_nowait({"type": "transcript", "role": "assistant",
-                                               "turn_id": turn.turn_id, "text": text})
-            if not cleaned:
+            epoch = turn.speech_epoch  # a reconnect after this replays the sentence instead
+            if isinstance(sentence, Tone):
+                tone += tone_pcm(sentence.name, d.synth.sample_rate)
                 continue
+            text = str(sentence)
+            if text.strip().upper() in ("", "[SILENT]"):  # Hermes's say-nothing reply
+                continue
+            # The transcript carries the reply as written, links, line breaks and all (a client
+            # appends the pieces unchanged); only what goes to the synthesizer is cleaned, because a URL read aloud is noise.
+            frame = None
+            if not (turn.transient or isinstance(sentence, Aside)):
+                frame = {"type": "transcript", "role": "assistant", "turn_id": turn.turn_id,
+                         "text": speech.display_text(text)}
+                turn.shown.append(frame["text"])
             turn.ns.setdefault("first_sentence", time.time_ns())
+            cleaned = speech.strip_markdown(sentence)
+            if not cleaned:  # nothing sayable (a bare link, say) though the text still goes out
+                if frame is not None:
+                    turn.pcm_q.put_nowait(_Piece(epoch, frame))
+                continue
             for piece in split_text_for_tts_stream(cleaned, d.cap):
                 if turn.tts_stop.is_set():
                     return
-                if d.gone():
+                if d.gone() or epoch != turn.speech_epoch:
                     break
+                # A sentence's text goes out once, with its first piece, not once per piece.
+                turn.pcm_q.put_nowait(_Piece(epoch, frame))
+                frame = None
                 turn.spoken_parts.append(piece)
                 chunks = await asyncio.to_thread(lambda text=piece: iter(d.synth.synth(text)))
                 while (chunk := await asyncio.to_thread(next, chunks, None)) is not None:
                     if turn.tts_stop.is_set():
                         return
-                    if d.gone():
+                    if d.gone() or epoch != turn.speech_epoch:
                         break
                     turn.ns.setdefault("first_pcm", time.time_ns())
-                    turn.pcm_q.put_nowait(chunk)
+                    turn.pcm_q.put_nowait(tone + chunk)
+                    tone = b""
             spoken_chars += len(cleaned)
             if spoken_chars >= d.max_tts_chars:
                 logger.debug("converse: TTS output capped at %d chars", spoken_chars)
                 break
+        if tone and not turn.tts_stop.is_set() and not d.gone():  # no speech followed it
+            turn.pcm_q.put_nowait(_Piece(turn.speech_epoch, None))
+            turn.pcm_q.put_nowait(tone)
     except Exception as exc:
         logger.warning("converse synthesis failed: %s", exc, exc_info=True)
+        # Synthesis is part of the run: a silent or cut-off reply ends the turn as a failure,
+        # `error` then `turn_done`, never as an ordinary completion. The text is spoken-safe.
+        turn.result.setdefault("err", "the reply could not be spoken")
     finally:
         turn.pcm_q.put_nowait(None)
 
@@ -1899,12 +2143,23 @@ async def _stream_reply(d: _Driver, turn: _Turn, turn_task: asyncio.Future) -> N
         if chunk is None or turn.tts_stop.is_set():
             break
         await _flush_user_transcript(turn)
-        if isinstance(chunk, dict):  # a transcript frame, sent in order ahead of the PCM it speaks
-            await d.send_json(chunk)
+        if isinstance(chunk, _Piece):  # its transcript goes out in order ahead of the PCM it speaks
+            # The contract: after a reconnect, audio starts with text prepared after it.
+            turn.skipping = chunk.epoch != turn.speech_epoch
+            if not turn.skipping and chunk.frame is not None:
+                if d.record_transcript is not None:
+                    d.record_transcript(chunk.frame)
+                if d.transcripts:
+                    await d.send_json(chunk.frame)
             continue
+        if turn.skipping:
+            continue
+        chunk_epoch = turn.speech_epoch
         if speaking and turn.respeak:
             turn.respeak = False
             await _send_state(d, turn, "speaking")
+            if turn.skipping:  # resume() may have replayed this piece during the state send
+                continue
             await d.send_json({"type": "speaking", **turn.meta})
         if not speaking:
             turn.respeak = False
@@ -1913,27 +2168,37 @@ async def _stream_reply(d: _Driver, turn: _Turn, turn_task: asyncio.Future) -> N
                 d.session.set_playing(False)
                 break
             await _send_state(d, turn, "speaking")
+            if turn.skipping:  # resume() may have replayed this piece during the state send
+                d.session.set_playing(False)
+                continue
             await d.send_json({"type": "speaking", **turn.meta})
             speaking = True
         elif turn.state != "speaking":
             await _send_state(d, turn, "speaking")  # speech again after waiting on the person
         if turn.tts_stop.is_set():
             break
-        if rate:
-            # The first chunks go out at once; pacing starts only once the lead is reached.
-            paced = d.loop.time()
-            while play_end - d.loop.time() > MAX_AUDIO_LEAD_SECONDS and not turn.tts_stop.is_set():
-                await asyncio.sleep(min(AUDIO_PACE_STEP_SECONDS, play_end - d.loop.time() - MAX_AUDIO_LEAD_SECONDS))
-            if deadline is not None:
-                deadline += d.loop.time() - paced  # waiting on playback is not a stalled run
-            if turn.tts_stop.is_set():
+        # Provider chunks can be larger than the whole playback budget. Split on PCM16
+        # sample boundaries, then include the next packet in the lead before sending it.
+        packet_bytes = max(2, int(rate * MAX_AUDIO_LEAD_SECONDS) * 2) if rate else len(chunk)
+        for offset in range(0, len(chunk), packet_bytes):
+            packet = chunk[offset:offset + packet_bytes]
+            if rate:
+                duration = len(packet) / 2 / rate
+                paced = d.loop.time()
+                send_at = play_end + duration - MAX_AUDIO_LEAD_SECONDS
+                while d.loop.time() < send_at and not turn.tts_stop.is_set():
+                    await asyncio.sleep(min(AUDIO_PACE_STEP_SECONDS, send_at - d.loop.time()))
+                if deadline is not None:
+                    deadline += d.loop.time() - paced  # waiting on playback is not a stalled run
+            if turn.tts_stop.is_set() or turn.skipping or chunk_epoch != turn.speech_epoch:
                 break
-            play_end = max(play_end, d.loop.time()) + len(chunk) / 2 / rate
-            d.session.playback_until = play_end - d.loop.time() + time.monotonic()
-        else:
-            d.session.playback_until = math.inf
-        turn.pcm_chunks += 1
-        await d.send_bytes(chunk)
+            if rate:
+                play_end = max(play_end, d.loop.time()) + duration
+                d.session.playback_until = play_end - d.loop.time() + time.monotonic()
+            else:
+                d.session.playback_until = math.inf
+            turn.pcm_chunks += 1
+            await d.send_bytes(packet)
     turn.ns["pcm_done"] = time.time_ns()
     if turn.timed_out:
         turn.tts_stop.set()
@@ -2032,3 +2297,7 @@ def _discard_after_signoff(session: Any, outputs: deque[ConversationOutput]) -> 
         if recorder is not None:
             recorder.set(outcome="discarded_after_signoff")
             emit_turn_trace(recorder)
+            diagnostic = getattr(session, '_record_diagnostic', None)
+            if diagnostic is not None and getattr(recorder, 'capture_id', None):
+                diagnostic({'type': 'capture_finished', 'capture_id': recorder.capture_id,
+                            'outcome': 'abandoned', 'reason': 'discarded_after_signoff'})

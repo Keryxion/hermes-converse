@@ -3,6 +3,7 @@ shared turn driver (control-frame ordering, history cap, session mode, timeouts,
 
 from __future__ import annotations
 
+from array import array
 import asyncio
 import contextvars
 import json
@@ -18,8 +19,8 @@ from hermes_converse import loop as cl
 from hermes_converse import speech, vad
 from hermes_converse.loop import (
     AsyncQueue,
-    HISTORY_MAX_MESSAGES, ConverseSession, QuietTick, TailBarge, Utterance,
-    drive_converse_turns, parse_start_config)
+    HISTORY_MAX_MESSAGES, TONE_GAIN, ConverseSession, QuietTick, TailBarge, Tone, Utterance,
+    drive_converse_turns, parse_start_config, tone_pcm)
 from hermes_converse.synth import decode_audio_file_to_pcm16, resample_synth, resolve_synthesizer
 
 from tests.support.converse_audio import calibration, silence, speech_like
@@ -680,7 +681,7 @@ class _EchoSynth:
         yield text.encode("utf-8")
 
 
-def _run_driver(session, history, replies, quiet_interval=0.0, interrupt_turn=None, **kw):
+def _run_driver(session, history, replies, quiet_interval=0.0, interrupt_turn=None, synth=None, **kw):
     sent: list = []
 
     async def _send_json(obj):
@@ -693,12 +694,13 @@ def _run_driver(session, history, replies, quiet_interval=0.0, interrupt_turn=No
 
     async def _run_turn(transcript, on_delta, *, interrupted):
         reply = next(reply_iter)
-        on_delta(reply)
-        return reply, None
+        for delta in reply if isinstance(reply, list) else [reply]:
+            on_delta(delta)
+        return "".join(reply), None
 
     async def _main():
         await drive_converse_turns(
-            session=session, synth=_EchoSynth(), cap=4000, loop=asyncio.get_running_loop(),
+            session=session, synth=synth or _EchoSynth(), cap=4000, loop=asyncio.get_running_loop(),
             send_json=_send_json, send_bytes=_send_bytes, run_turn=_run_turn, history=history,
             quiet_interval=quiet_interval, interrupt_turn=interrupt_turn, **kw)
 
@@ -730,12 +732,41 @@ def _turn_done_frame(sent):
     frame = next(f for f in sent if isinstance(f, dict) and f.get("type") == "turn_done")
     assert set(frame) in ({"type", "turn_id"}, {"type", "turn_id", "next_action"})
     if "next_action" in frame:
-        assert frame["next_action"] in ("listen", "standby", "mute")
+        assert frame["next_action"] in ("listen", "standby")
     return frame
 
 
 def _spoken_bytes(sent):
     return b"".join(f[1] for f in sent if isinstance(f, tuple) and f[0] == "bytes")
+
+
+def test_a_tone_plays_in_the_reply_audio_between_the_speech_around_it():
+    sent = _run_driver(_FakeConverseSession(["turn it on"]), [],
+                       [["Done. ", Tone("confirm"), "Anything else?"]])
+    assert _spoken_bytes(sent) == b"Done." + tone_pcm("confirm", 24000) + b"Anything else?"
+    assert "tone" not in _types(sent)
+
+
+def test_a_tone_with_no_turn_running_plays_on_its_own():
+    # play_tone between turns publishes an output with no text, only the tone.
+    tone_only = cl.ConversationOutput("", "tone:1", transient=True, tones=("confirm",))
+    sent = _run_driver(_FakeConverseSession([tone_only]), [], [])
+    assert _spoken_bytes(sent) == tone_pcm("confirm", 24000)
+    assert "tone" not in _types(sent)
+
+
+def test_tone_notes_are_ramped_and_timed():
+    error = array("h", tone_pcm("error", 16000))
+    assert len(error) == 3 * 1120  # three 70 ms slots: note, rest, note
+    assert error[0] == 0 and error[1119] == 0 and set(error[1120:2240]) == {0}
+    assert max(error) <= round(32767 * TONE_GAIN)
+
+
+def test_a_tone_is_sent_joined_to_the_speech_after_it():
+    # Alone, it would play out before the speech after it is synthesized: a client underrun.
+    sent = _run_driver(_FakeConverseSession(["delete it"]), [], [[Tone("approval"), "Delete the file?"]])
+    assert [f[1] for f in sent if isinstance(f, tuple) and f[0] == "bytes"] == [
+        tone_pcm("approval", 24000) + b"Delete the file?"]
 
 
 def test_driver_barge_in_interrupts_the_in_flight_turn():
@@ -975,11 +1006,6 @@ def test_driver_tail_barge_emits_interrupted_not_a_turn():
 def test_drive_converse_turns_standby_tool_requests_standby():
     sent = _run_driver(_FakeConverseSession(["are we done?"]), [], ["All set."], quiet_interval=1.0, standby=lambda: True)
     assert _turn_done_frame(sent)["next_action"] == "standby"
-
-
-def test_drive_converse_turns_mute_tool_requests_mute():
-    sent = _run_driver(_FakeConverseSession(["stop listening"]), [], ["Muted."], quiet_interval=1.0, mute=lambda: True)
-    assert _turn_done_frame(sent)["next_action"] == "mute"
 
 
 def test_drive_converse_turns_question_preserves_client_mode():
@@ -1329,8 +1355,13 @@ def test_voice_transcripts_are_opt_in(monkeypatch, enabled):
             return []
     monkeypatch.setattr(speech, "sentence_chunker", Chunker)
     monkeypatch.setattr("hermes_converse.loop.split_text_for_tts_stream", lambda text, cap: [text])
-    sent = _run_driver(_FakeConverseSession(["Hello"]), [], ["Hello there."], transcripts=enabled,
-                       message_ids=_Ids())
+    recorded = []
+    session = _FakeConverseSession(["Hello"])
+    session.take_origin = lambda: ('wake-2', 'wake')
+    sent = _run_driver(session, [], ["Hello there."], transcripts=enabled,
+                       message_ids=_Ids(), record_transcript=recorded.append)
+    assert [(f['role'], f['text']) for f in recorded if f['type'] == 'transcript'] == [('user', 'Hello'), ('assistant', 'Hello there.')]
+    assert recorded[0]['activation'] == {'kind': 'wake', 'claim_id': 'wake-2'}
     records = [frame for frame in sent if isinstance(frame, dict) and frame.get("type") == "transcript"]
     if enabled:
         assert [(record["role"], record["text"], record.get("message_id")) for record in records] == [
@@ -1349,6 +1380,47 @@ def test_voice_transcripts_are_opt_in(monkeypatch, enabled):
     assert texts(ConversationOutput("Reminder.", "event-1")) == (
         [("Reminder.", None), ("", "m-3")] if enabled else [])
     assert texts(ConversationOutput("Help text.", "say-1", transient=True)) == []
+
+
+def test_the_transcript_carries_a_link_the_synthesizer_is_never_handed(monkeypatch):
+    """A URL is noise to say aloud, so the cleaner drops it — but the transcript is the reply as
+    written, so the client must get the link."""
+    from hermes_converse import speech
+
+    monkeypatch.setattr(speech, "strip_markdown", lambda text: "That is in the pull request.")
+    class Chunker:
+        buf = ""
+        def feed(self, text):
+            return [text]
+        def flush(self):
+            return []
+    monkeypatch.setattr(speech, "sentence_chunker", Chunker)
+    monkeypatch.setattr("hermes_converse.loop.split_text_for_tts_stream", lambda text, cap: [text])
+    reply = "It is https://github.com/Keryxion/arya-macos/pull/181 for that."
+    sent = _run_driver(_FakeConverseSession(["Which PR?"]), [], [reply], transcripts=True,
+                       message_ids=_Ids(), synth=_EchoSynth())
+    assert [f["text"] for f in sent if isinstance(f, dict) and f.get("type") == "transcript"
+            and f.get("role") == "assistant"] == [reply, ""]
+    spoken = b"".join(item[1] for item in sent if isinstance(item, tuple) and item[0] == "bytes")
+    assert spoken == b"That is in the pull request."
+
+
+def test_a_reply_that_is_only_a_link_is_shown_though_nothing_is_spoken(monkeypatch):
+    from hermes_converse import speech
+
+    monkeypatch.setattr(speech, "strip_markdown", lambda text: "")
+    class Chunker:
+        buf = ""
+        def feed(self, text):
+            return [text]
+        def flush(self):
+            return []
+    monkeypatch.setattr(speech, "sentence_chunker", Chunker)
+    reply = "https://sakura.z13.org/voice-debugger/"
+    sent = _run_driver(_FakeConverseSession(["Where?"]), [], [reply], transcripts=True,
+                       message_ids=_Ids(), synth=_EchoSynth())
+    assert reply in [f["text"] for f in sent if isinstance(f, dict)
+                     and f.get("type") == "transcript" and f.get("role") == "assistant"]
 
 
 def test_user_transcript_is_never_sent_without_a_stored_message():
@@ -1477,11 +1549,11 @@ def _pace_driver(sent, *, turn_timeout=0.0, rate=8000):
 
     return types.SimpleNamespace(loop=loop, synth=types.SimpleNamespace(sample_rate=rate),
                                  session=_PaceSession(), send_json=send_json, send_bytes=send_bytes,
-                                 turn_timeout=turn_timeout)
+                                 turn_timeout=turn_timeout, record_transcript=None)
 
 
 def _pace_turn():
-    return types.SimpleNamespace(pcm_q=asyncio.Queue(), tts_stop=threading.Event(), meta={}, pcm_chunks=0,
+    return types.SimpleNamespace(pcm_q=asyncio.Queue(), tts_stop=threading.Event(), meta={}, pcm_chunks=0, skipping=False, speech_epoch=0,
                                  ns={}, timed_out=False, result={}, state=None)
 
 
@@ -1504,9 +1576,9 @@ def test_reply_audio_is_sent_at_most_the_lead_ahead_of_playback(monkeypatch):
 
     start, sent = asyncio.run(main())
     assert len(sent) == 10
-    assert all(t - start < 0.05 for t, _ in sent[:3])  # time to first audio is not delayed
+    assert all(t - start < 0.05 for t, _ in sent[:2])  # time to first audio is not delayed
     for i, (t, _) in enumerate(sent):
-        assert i * 0.1 - (t - start) <= 0.2 + 0.02  # queued audio never exceeds the lead
+        assert (i + 1) * 0.1 - (t - start) <= 0.2 + 0.02  # queued audio never exceeds the lead
     assert sent[-1][0] - start >= 0.9 - 0.2 - 0.02
 
 
@@ -1681,6 +1753,166 @@ def test_outbound_question_explicitly_opens_listening():
     assert _turn_done_frame(sent)["next_action"] == "listen"
 
 
+def test_driver_does_not_speak_a_silent_reply():
+    assert _spoken_bytes(_run_driver(_FakeConverseSession(["hi"]), [], ["Hello."])) == b"Hello."
+    sent = _run_driver(_FakeConverseSession(["never mind"]), [], ["[SILENT]"])
+    assert _spoken_bytes(sent) == b""
+    assert not any(isinstance(f, dict) and f.get("type") == "transcript" and f.get("role") == "assistant"
+                   for f in sent)
+
+
+def test_a_synthesis_failure_ends_the_turn_as_a_failure():
+    """Synthesis is part of the run: a reply that cannot be spoken sends `error` and then a
+    `turn_done` with no `next_action`, never an ordinary completion after silence."""
+    class _BrokenSynth:
+        sample_rate = 24000
+
+        def synth(self, text):
+            raise RuntimeError("tts backend unreachable at 10.0.0.9")
+
+    sent = _run_driver(_FakeConverseSession(["what time is it"]), [], ["It's noon."],
+                       synth=_BrokenSynth())
+    assert _types(sent)[-2:] == ["error", "turn_done"]
+    assert "speaking" not in _types(sent) and _spoken_bytes(sent) == b""
+    error = next(f for f in sent if isinstance(f, dict) and f["type"] == "error")["error"]
+    assert "10.0.0.9" not in error and "RuntimeError" not in error  # spoken-safe, no internals
+    assert "next_action" not in _turn_done_frame(sent)
+
+
+def test_a_cancelled_outbound_question_does_not_open_the_microphone():
+    """An interrupted or cancelled turn carries no `next_action`, so a cancelled approval
+    question cannot tell an idle device to open its microphone."""
+    from hermes_converse.loop import ConversationOutput
+
+    class _CancellingSession(_FakeConverseSession):
+        def begin_turn(self, turn_id=None, *, tts_stop=None, on_interrupt=None):
+            super().begin_turn(turn_id)
+            tts_stop.set()  # `cancel` landed before the question was spoken
+
+    session = _CancellingSession([ConversationOutput("Okay?", "approval", next_action="listen")])
+    sent = _run_driver(session, [], [])
+    assert "interrupted" in _types(sent)
+    assert "next_action" not in _turn_done_frame(sent)
+
+
+def test_an_outbound_question_leaves_an_already_listening_device_alone():
+    """`listen` only switches a device that is not listening; one still listening is left as is."""
+    from hermes_converse.loop import ConversationOutput
+
+    class _ListeningSession(_FakeConverseSession):
+        def exchange_listening(self):
+            return True
+
+    session = _ListeningSession([ConversationOutput("Okay?", "approval", next_action="listen")])
+    assert "next_action" not in _turn_done_frame(_run_driver(session, [], []))
+
+
+def test_the_session_remembers_whether_it_left_the_device_listening():
+    session = ConverseSession(np)
+    assert not session.exchange_listening()
+    session.record_next_action("listen")
+    assert session.exchange_listening()
+    session.record_next_action("standby")
+    assert not session.exchange_listening()
+
+
+def test_a_silent_server_started_turn_still_sends_its_standby():
+    """A server-started turn kept silent by `speak_this("")` still ends: its `turn_done` carries
+    the standby it asked for, and nothing is spoken."""
+    from hermes_converse.loop import ConversationOutput
+
+    session = _FakeConverseSession([ConversationOutput("", "send:1", next_action="standby")])
+    sent = _run_driver(session, [], [])
+    assert _spoken_bytes(sent) == b"" and "speaking" not in _types(sent)
+    assert _turn_done_frame(sent)["next_action"] == "standby"
+
+
+def test_the_transcript_keeps_the_replys_line_breaks():
+    """Pieces appended unchanged rebuild the reply: lists and paragraphs are not flattened."""
+    reply = "Here is what I found today:\n\n- the first item on the list.\n- the second one"
+    sent = _run_driver(_FakeConverseSession(["go"]), [], [reply], transcripts=True)
+    pieces = [f["text"] for f in sent if isinstance(f, dict) and f.get("type") == "transcript"
+              and f.get("role") == "assistant"]
+    assert len(pieces) > 1 and "".join(pieces) == reply
+
+
+def test_reconnect_during_pacing_drops_audio_already_taken_from_queue(monkeypatch):
+    monkeypatch.setattr(cl, "MAX_AUDIO_LEAD_SECONDS", 0.15)
+
+    async def main():
+        sent = []
+        d, turn = _pace_driver(sent), _pace_turn()
+        turn.speech_epoch = 0
+        turn.pcm_q.put_nowait(_chunk(0.2))
+        turn.pcm_q.put_nowait(_chunk(0.2))
+        turn.pcm_q.put_nowait(None)
+        real_sleep = asyncio.sleep
+
+        async def reconnect_while_pacing(seconds):
+            # resume() changes these while the streamer holds its second old chunk.
+            turn.speech_epoch += 1
+            turn.skipping = True
+            await real_sleep(seconds)
+
+        monkeypatch.setattr(cl.asyncio, "sleep", reconnect_while_pacing)
+        await cl._stream_reply(d, turn, d.loop.create_future())
+        return sent
+
+    assert len(asyncio.run(main())) == 1
+
+
+@pytest.mark.parametrize("already_speaking", [False, True])
+@pytest.mark.parametrize("fresh_piece", [False, True])
+def test_reconnect_during_speaking_state_drops_stale_speaking_frame(monkeypatch, already_speaking, fresh_piece):
+    monkeypatch.setattr(cl, "MAX_AUDIO_LEAD_SECONDS", 1)
+
+    async def main():
+        sent, frames = [], []
+        d, turn = _pace_driver(sent), _pace_turn()
+        turn.speech_epoch, turn.respeak = 0, False
+        d.transcripts = True
+        playing = []
+        d.session.set_playing = lambda value, **kw: playing.append(value)
+        real_send_bytes = d.send_bytes
+        reconnect = not already_speaking
+
+        async def send_json(frame):
+            nonlocal reconnect
+            frames.append(frame)
+            if reconnect and frame.get("type") == "state" and frame.get("state") == "speaking":
+                reconnect = False
+                # resume() can run while the old socket's state send is suspended.
+                turn.speech_epoch += 1
+                turn.skipping, turn.respeak, turn.state = True, True, "thinking"
+                frames.append({"type": "replay"})
+                await asyncio.sleep(0)
+
+        async def send_bytes(chunk):
+            nonlocal reconnect
+            await real_send_bytes(chunk)
+            if already_speaking and len(sent) == 1:
+                turn.respeak, turn.state, reconnect = True, "thinking", True
+
+        d.send_json, d.send_bytes = send_json, send_bytes
+        if already_speaking:
+            turn.pcm_q.put_nowait(_chunk(0.1))
+        turn.pcm_q.put_nowait(_chunk(0.1))
+        # A fresh piece must still restore speaking and deliver its audio after the fence.
+        if fresh_piece:
+            turn.pcm_q.put_nowait(cl._Piece(1, {"type": "transcript", "text": "Fresh."}))
+            turn.pcm_q.put_nowait(_chunk(0.1))
+        turn.pcm_q.put_nowait(None)
+        await cl._stream_reply(d, turn, d.loop.create_future())
+        after_replay = frames[next(i for i, f in enumerate(frames) if f["type"] == "replay") + 1:]
+        if fresh_piece:
+            assert after_replay[0] == {"type": "transcript", "text": "Fresh."}
+        assert sum(frame["type"] == "speaking" for frame in after_replay) == fresh_piece
+        assert len(sent) == fresh_piece + already_speaking
+        assert playing[-1] is False
+
+    asyncio.run(main())
+
+
 def test_transcripts_preserve_structure_links_and_turn_ownership():
     reply = ('First paragraph with [details](https://example.org/details).\n\n'
              '- First item\n- Second item\n\nhttps://example.org/result')
@@ -1712,8 +1944,8 @@ async def test_transcript_chunking_hides_split_reasoning_and_private_asides(deta
     frames = []
     while not turn.pcm_q.empty():
         frame = turn.pcm_q.get_nowait()
-        if isinstance(frame, dict):
-            frames.append(frame)
+        if isinstance(frame, cl._Piece) and frame.frame is not None:
+            frames.append(frame.frame)
     assert ''.join(f['text'] for f in frames) == ('' if detached else ''.join(turn.shown))
 
 
@@ -1744,12 +1976,14 @@ async def test_reconnect_replays_formatted_prefix_then_appends_without_duplicate
         await control['resume'](True)
         replay = next(f for f in sent if f.get('replay'))
         live_prefix = ''.join(f['text'] for f in sent if f.get('role') == 'assistant' and not f.get('replay'))
-        assert replay['text'] == live_prefix
+        assert replay['text'] == prefix
         assert prefix.startswith(live_prefix) and 'https://example.org' in live_prefix
+        replay_at = sent.index(replay)
         release.set()
         await asyncio.wait_for(task, 5)
         records = [f for f in sent if f.get('role') == 'assistant' and not f.get('replay')]
-        assert ''.join(f['text'] for f in records) == prefix + suffix
+        after = [f for f in sent[replay_at + 1:] if f.get('role') == 'assistant']
+        assert replay['text'] + ''.join(f['text'] for f in after) == prefix + suffix
         assert len({f['turn_id'] for f in records + [replay]}) == 1
     finally:
         task.cancel()
@@ -1782,7 +2016,7 @@ async def test_interruption_does_not_publish_the_next_sentence_or_affect_the_nex
     records = []
     while not second.pcm_q.empty():
         frame = second.pcm_q.get_nowait()
-        if isinstance(frame, dict):
-            records.append(frame)
+        if isinstance(frame, cl._Piece) and frame.frame is not None:
+            records.append(frame.frame)
     assert {f['turn_id'] for f in records} == {'new-turn'}
     assert ''.join(f['text'] for f in records) == 'A separate **reply** with https://example.org.'

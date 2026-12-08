@@ -167,11 +167,13 @@ async def test_picker_confirm_refusal_reset_and_reconnect(monkeypatch):
         await replacement.send_json(start)
         state = (await receive(replacement, "ready"))["current_model"]
         assert state["model"] == "beta" and state["reasoning_override"] == "high" and not state["pending"]
+        assert state["model_override"] == "beta"
         await replacement.send_json({**select, "args": ["reset"]})
         state = (await receive(replacement, "command"))["current_model"]
         assert "error" not in state and state["reasoning_override"] is None and state["reasoning_level"] == "low"
         await replacement.send_json({"type": "command", "name": "model", "args": ["reset"]})
-        assert (await receive(replacement, "command"))["current_model"]["model"] == "example"
+        state = (await receive(replacement, "command"))["current_model"]
+        assert state["model"] == "example" and state["model_override"] is None
         await replacement.close()
         await ws.close()
 

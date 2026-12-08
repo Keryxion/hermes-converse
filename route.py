@@ -3,7 +3,7 @@
 Wired through ``ctx.register_platform_handler("api_server", ...)``: the factory receives the
 aiohttp application and the adapter and adds the route. The client's FIRST frame is a single
 ``{"type":"start", ...}`` frame carrying auth + all session config; the key is presented one of
-two ways (both verified against the API server itself, see :mod:`auth`):
+two ways (profile keys verified by the API server, voice JWTs by the plugin):
 
 (A) ``Sec-WebSocket-Protocol`` (browser clients): the client offers ``hermes-voice-v1`` plus
     ``hermes-key.<API_KEY>``. The key is verified BEFORE ``prepare`` and the socket is accepted
@@ -32,7 +32,9 @@ Protocol:
            ``{"type":"wake","claim_id":"...","wake_word":"...", ...}`` requests an
            advisory wake recommendation; see ``specs/client.md``. Accepted interruptions are captured as continuations.
            ``{"type":"wake_word_set","phrase":"...","status":"ok"}`` the result of a wake-word switch.
+           ``{"type":"controls","muted":...,"volume":...}`` the device's mute and volume.
   server → ``ready`` (rates, ``session_id``, ``wake_word``, clock-skew timestamps), ``set_wake_word``,
+           ``controls`` (set the device's mute and volume),
            ``transcript``, ``thinking``,
            ``speaking`` + binary PCM, ``interrupted``, ``turn_done`` (``next_action``), ``quiet``, ``error``.
 """
@@ -52,10 +54,13 @@ from typing import Any, Awaitable, Callable, Optional
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, web
 
+from . import _server_recording as diagnostic
 from . import command_catalog
+from .admin import ROUTE_PATH as ADMIN_ROUTE_PATH
+from .admin import Admin, client_address
 from .approvals import phrase, summary
 
-from .arbitrate import Arbitrator
+from .arbitrate import Arbitrator, WakeClaim, WakeDecision
 from .audio_transport import AudioTransport, audio_format
 from .opus import OpusError
 from .auth import offered_key_protocol, verify_api_key
@@ -66,9 +71,10 @@ from .named import DeviceStore, NamedError, parse_names
 from .platform_adapter import GatewayTurns
 from .model_selection import public_model_catalog
 from .instructions import load_voice_guidance, voice_system_prompt
-from .loop import (ConversationOutput, ConverseSession, drive_converse_turns,
+from .loop import (ConversationOutput, ConverseSession, TypedMessage, drive_converse_turns,
                    parse_start_config)
 from .settings import Settings, load_settings
+from .vad import voice_debug
 from .tracing import ConnectionTrace, emit_span, force_flush
 from .wake_words import ENGINES as WAKE_WORD_FORMATS
 from .wake_words import ROUTE_PREFIX as WAKE_ROUTE_PREFIX
@@ -122,7 +128,7 @@ class ConverseRoute:
                  hub: Optional[ConversationHub] = None,
                  device_store: Optional[DeviceStore] = None,
                  settings_setter: Optional[Callable[[str, Any], None]] = None,
-                 wake_words: Optional[WakeWords] = None) -> None:
+                 wake_words: Optional[WakeWords] = None, oauth=None) -> None:
         self._settings_getter = settings_getter
         self._settings_setter = settings_setter
         self._wake_words = wake_words or WakeWords()
@@ -134,6 +140,9 @@ class ConverseRoute:
         self._devices = device_store or DeviceStore()
         self._named_locks: dict[tuple[str, str], asyncio.Lock] = {}  # per device: one device's setup never waits on another's
         self._named_connections: dict[str, _NamedConnection] = {}
+        self.admin = Admin(self._devices, self.hub, base_url_resolver, _model_options)
+        from .device_oauth import DeviceOAuth
+        self._oauth = oauth or DeviceOAuth()
 
     async def _arbitrator_for_settings(self, settings: Settings) -> Optional[Arbitrator]:
         """Lazily create the shared arbitrator when arbitration is enabled."""
@@ -162,7 +171,12 @@ class ConverseRoute:
                            "register %s", ROUTE_PATH)
             return False
         app.router.add_get(ROUTE_PATH, self.handle)
+        app.router.add_get(ADMIN_ROUTE_PATH, self.admin.handle)
         app.router.add_get(WAKE_ROUTE_PREFIX + "/{slug}/{file}", self.wake_file)
+        app.cleanup_ctx.append(diagnostic.maintenance)
+        app.on_startup.append(self.admin.run_purge)
+        app.on_cleanup.append(self.admin.close)
+        self._oauth.wire(app)
         app.on_cleanup.append(_flush_tracing)
         async def close_devices(app):
             await asyncio.to_thread(self._devices.close)
@@ -184,7 +198,9 @@ class ConverseRoute:
         """``GET /v1/audio/wake/<slug>/<file>``: a cached wake-word model file, for the voice API key."""
         scheme, _, key = request.headers.get("Authorization", "").partition(" ")
         async with ClientSession(timeout=HTTP_TIMEOUT) as http:
-            if scheme.lower() != "bearer" or not await verify_api_key(self._base_url(), key.strip(), http=http):
+            if scheme.lower() != "bearer" or not (
+                    await self._oauth.validate(key.strip()) or
+                    await verify_api_key(self._base_url(), key.strip(), http=http)):
                 raise web.HTTPUnauthorized()
         path = await asyncio.to_thread(self._wake_words.file, request.match_info["slug"],
                                        request.match_info["file"])
@@ -217,10 +233,17 @@ class ConverseRoute:
     async def _handle(self, request: web.Request, conn: ConnectionTrace) -> web.StreamResponse:
         base_url = self._base_url()
         async with ClientSession(timeout=HTTP_TIMEOUT) as http:
+            voice_token = False
+
+            async def _verify(candidate: str) -> bool:
+                nonlocal voice_token
+                voice_token = bool(await self._oauth.validate(candidate))
+                return voice_token or await verify_api_key(base_url, candidate, http=http)
+
             # (A) Subprotocol key: verified pre-prepare so a bad key rejects the upgrade.
             offered = offered_key_protocol(request.headers.get("Sec-WebSocket-Protocol", ""))
             if offered is not None:
-                if not await verify_api_key(base_url, offered, http=http):
+                if not await _verify(offered):
                     raise web.HTTPUnauthorized()
                 ws = web.WebSocketResponse(heartbeat=30.0, protocols=(VOICE_WS_PROTOCOL,))
                 await ws.prepare(request)
@@ -232,9 +255,6 @@ class ConverseRoute:
                 await ws.prepare(request)
                 _attach_trace(ws, conn)
                 api_key = None
-
-            async def _verify(candidate: str) -> bool:
-                return await verify_api_key(base_url, candidate, http=http)
 
             frame = await _await_start_frame(ws, verify=None if api_key else _verify)
             if frame is None:
@@ -253,10 +273,29 @@ class ConverseRoute:
                 await _fail(ws, "bad_start", 4400)
                 return ws
             conn.set(device_name=names[1])
-            return await self._named_handle(ws, frame, names, api_key, http, base_url,
-                                            settings, server_recv_unix_ms)
+            identity = None
+            if voice_token:
+                # Recheck and register atomically with revocation before opening a conversation.
+                identity = await self._oauth.attach(ws, api_key)
+                if identity is None:
+                    await _fail(ws, "unauthorized", 4401)
+                    return ws
+                ws._voice_credential_id = identity
+            try:
+                return await self._named_handle(ws, frame, names, api_key, http, base_url,
+                                                settings, server_recv_unix_ms, client_address(request))
+            finally:
+                if identity is not None:
+                    self._oauth.detach(ws, identity)
+                    try:
+                        if ws._voice_revoked:
+                            with contextlib.suppress(TimeoutError):
+                                async with asyncio.timeout(1):
+                                    await _fail(ws, "unauthorized", 4401)
+                    finally:
+                        ws._voice_closed.set()
 
-    async def _named_handle(self, ws, frame, names, api_key, http, base_url, settings, recv_ms):
+    async def _named_handle(self, ws, frame, names, api_key, http, base_url, settings, recv_ms, address=None):
         connection = _NamedConnection()
         device = None
         attachment = None
@@ -269,8 +308,6 @@ class ConverseRoute:
                 if old is not None:
                     if not old.done.is_set():
                         # Fence before closing: no further PCM/control can enter the old session.
-                        if old.session is not None:
-                            old.session.stop()
                         old.replaced.set()
                         try:
                             await asyncio.wait_for(old.done.wait(), REPLACEMENT_TIMEOUT)
@@ -300,7 +337,7 @@ class ConverseRoute:
                                   named=(device, connection), transcripts=frame.get("transcripts") is True,
                                   models=frame.get("models") is True, turns=turns,
                                   wake_word_format=frame.get("wake_word_format"),
-                                  after=frame.get("after"), audio=audio)
+                                  after=frame.get("after"), audio=audio, address=address)
         except NamedError as exc:
             await _fail(ws, exc.error, exc.code)
         except (ClientError, TimeoutError, ValueError):
@@ -316,6 +353,7 @@ class ConverseRoute:
                 audio.close()
             if attachment is not None:
                 self.hub.detach(attachment.conversation_id, attachment)
+                self.admin.detach(device.device_name, attachment)
             if connection.session is not None:
                 connection.session.stop()
             connection.done.set()
@@ -326,9 +364,20 @@ class ConverseRoute:
     async def _connected(self, ws, session, api_key, http, base_url, synth, cap, name,
                          quiet_interval, settings, attachment, server_recv_unix_ms, input_rate, output_rate,
                          *, named, transcripts=False, models=False, turns=None, after=None, audio=None,
-                         wake_word_format=None):
+                         wake_word_format=None, address=None):
         client = turns
         device, connection = named
+        adopted = self.hub.detached.pop(attachment.conversation_id, None)
+        if adopted is not None and adopted.driver.done():
+            adopted.session.stop()
+            adopted = None
+        if adopted is not None:
+            session.stop()
+            session = adopted.session
+            adopted.control["detached"] = False
+            session.set_quiet_interval(quiet_interval)
+            connection.session = attachment.session = session
+            client = adopted.client
         # Only a device that names the model format it runs has a server-managed wake word.
         wake_word = WakeWordLink(ws, self._wake_words, device.device_name, wake_word_format,
                                  get=self._settings_getter, persist=self._set_device_wake_word
@@ -354,7 +403,8 @@ class ConverseRoute:
         catalog = {}
         if models:
             try:
-                catalog = public_model_catalog(await _model_options(base_url, api_key, http))
+                catalog = public_model_catalog(await _model_options(
+                    base_url, api_key, http, local=bool(getattr(ws, "_voice_credential_id", None))))
             except Exception:
                 logger.warning("converse model catalog unavailable", exc_info=True)
             ready["model_catalog"] = catalog or {"providers": []}
@@ -372,8 +422,7 @@ class ConverseRoute:
         ready["server_send_unix_ms"] = int(time.time() * 1000)
         await ws.send_json(ready)
         # Catch the client up before anything live, then hand it any turn still running.
-        relay = Relay(ws, audio=audio, source_rate=output_rate)
-        adopted = self.hub.detached.pop(attachment.conversation_id, None)
+        relay = adopted.relay if adopted is not None else Relay(ws, audio=audio, source_rate=output_rate)
         running = adopted.client.message_key if adopted is not None and not adopted.client.settled else None
         if rows is not None:
             for replay in replay_frames(rows or [], after if isinstance(after, str) else None):
@@ -382,10 +431,6 @@ class ConverseRoute:
                     await ws.send_json(replay)
         if adopted is not None:
             client = adopted.client
-            adopted.relay.attach(ws, audio=audio)
-            resume = (adopted.control or {}).get("resume")
-            if resume is not None:
-                await resume(transcripts)
         device_name = device.device_name
         session.device_name = device_name
         if hasattr(session, "attach_device"):
@@ -402,21 +447,33 @@ class ConverseRoute:
         # carry the session id, so this is what attributes them to a device.
         logger.info("converse session: session=%s device_id=%s name=%r arbitrated=%s",
                     getattr(session, "session_id", None), device_id, name, arbitrator is not None)
+        self.admin.attach(device_name, attachment, ws, address, ready["current_model"])
+        socket_loop = asyncio.get_running_loop()
+        attachment.controls = lambda wanted: asyncio.run_coroutine_threadsafe(
+            self.admin.controls(device_name, attachment, wanted), socket_loop)
         await _serve(ws, session=session, synth=synth, cap=cap, client=client, settings=settings,
+                     report=lambda frame: self.admin.reported(device_name, attachment, frame),
+                     report_model=lambda model: self.admin.model_reported(device_name, attachment, model),
                      name=name, guidance=guidance, quiet_interval=quiet_interval, arbitrator=arbitrator,
                      device_id=device_id, hub=self.hub, attachment=attachment,
                      named_device=device, named_connection=connection, transcripts=transcripts,
                      relay=relay, adopted=adopted, audio=audio, wake_word=wake_word,
-                     default_route=default_route)
+                     default_route=default_route, ready_frame=ready)
 
 
-async def _model_options(base_url: str, api_key: str, http: ClientSession) -> dict[str, Any]:
+async def _model_options(base_url: str, api_key: str, http: ClientSession, *, local=False) -> dict[str, Any]:
     """The API server's authenticated model inventory, for the opt-in catalog in ``ready``."""
     params = {"include_unconfigured": "false", "refresh": "false"}
     async with asyncio.timeout(8):
-        async with http.get(f"{base_url}/api/model/options", params=params, allow_redirects=False,
-                            headers={"Authorization": f"Bearer {api_key}"}) as response:
-            result = await response.json() if response.status == 200 else None
+        if local:
+            def inventory():
+                from hermes_cli.inventory import build_model_options_payload, load_picker_context
+                return build_model_options_payload(load_picker_context(), include_unconfigured=False, refresh=False)
+            result = await asyncio.to_thread(inventory)
+        else:
+            async with http.get(f"{base_url}/api/model/options", params=params, allow_redirects=False,
+                                headers={"Authorization": f"Bearer {api_key}"}) as response:
+                result = await response.json() if response.status == 200 else None
     if not isinstance(result, dict) or not isinstance(result.get("providers"), list):
         raise ValueError("model_catalog_unavailable")
     return result
@@ -475,18 +532,64 @@ async def _wake_response(frame: dict, *, arbitrator: Optional[Arbitrator], devic
     if (not isinstance(claim_id, str) or not claim_id.strip()
             or not isinstance(wake_word, str) or not wake_word.strip()):
         return {"type": "error", "error": "bad_wake"}
-    granted, winner = True, None
+    decision = WakeDecision(True, claim_id)
     if arbitrator is not None:
-        granted, winner, _ = await arbitrator.claim_wake(
+        decision = await arbitrator.decide_wake(
             device_id, claim_id=claim_id, wake_word=wake_word,
             confidence=_wake_number(frame.get("confidence"), maximum=1),
             heard_at=_wake_number(frame.get("heard_at")),
             volume=_wake_number(frame.get("volume"), maximum=1), track_sent=track_sent)
-    reply = {"type": "wake_grant" if granted else "wake_deny",
+    reply = {"type": "wake_grant" if decision.granted else "wake_deny",
              "claim_id": claim_id, "wake_word": wake_word}
-    if not granted and winner is not None:
-        reply["winner_device_id"] = winner
+    if not decision.granted and decision.winner is not None:
+        reply["winner_device_id"] = decision.winner.device_id
+    message = _wake_message(decision, debug=voice_debug())
+    if message:
+        reply["message"] = message
     return reply
+
+
+MAX_WAKE_MESSAGE_CHARS = 32
+
+
+def _wake_score(value: Optional[float]) -> str:
+    """A 0-1 signal in three or four characters: ``.97``, ``1.00``, or ``-`` when not reported."""
+    return "-" if value is None else f"{value:.2f}".removeprefix("0")
+
+
+def _wake_signals(claim: WakeClaim) -> str:
+    return f"c{_wake_score(claim.confidence)} v{_wake_score(claim.volume)}"
+
+
+def _wake_message(decision: WakeDecision, *, debug: bool) -> Optional[str]:
+    """The text a device shows with a wake decision, at most MAX_WAKE_MESSAGE_CHARS, or None.
+
+    A denial names the device that is answering. With voice debugging on, both decisions also
+    say what the election compared. Everything here comes from the claim's own election, so a
+    name or number only reaches a device that competed with its owner on this server.
+    """
+    claim, winner = decision.claim, decision.winner
+    if claim is None or winner is None:
+        return None  # no election: arbitration is off, or the device was not registered
+    name = " ".join((winner.device_name or "").split())
+    if decision.granted:
+        text = f"{_wake_signals(claim)} 1of{decision.claimants}" if debug else ""
+    elif not debug:
+        text = name
+    else:
+        decided_by = Arbitrator.deciding_input(winner, claim)
+        if decided_by in ("confidence", "volume"):
+            numbers = f"{_wake_signals(winner)} > {_wake_signals(claim)}"
+        elif decided_by == "detection_time" and claim.heard_at is not None:
+            numbers = f"t-{claim.heard_at - winner.heard_at:.0f}ms"
+        elif decided_by == "detection_time":
+            numbers = "t > t-"
+        else:
+            numbers = "first"
+        # The numbers are the point of debugging: shorten the name to make room for them.
+        room = MAX_WAKE_MESSAGE_CHARS - len(numbers) - 1
+        text = f"{name[:room].rstrip()} {numbers}".strip() if room > 0 else numbers
+    return text[:MAX_WAKE_MESSAGE_CHARS].rstrip() or None
 
 
 def _attach_trace(ws: web.WebSocketResponse, conn: ConnectionTrace) -> None:
@@ -566,16 +669,23 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
                  device_id: str = "", hub=None, attachment=None,
                  transcripts: bool = False, relay: Optional[Relay] = None,
                  adopted: Optional[Detached] = None, audio=None,
-                 wake_word: Optional[WakeWordLink] = None, default_route=(None, None)) -> None:
-    """Run the client pump and the turn driver until the socket ends; always stop the live turn."""
+                 wake_word: Optional[WakeWordLink] = None, default_route=(None, None),
+                 report: Callable[[dict], None] = lambda frame: None, ready_frame=None,
+                 report_model: Callable[[dict], None] = lambda model: None) -> None:
+    """Run socket input and its single driver; preserve an unfinished turn on disconnect."""
     loop = asyncio.get_running_loop()
+    async def _send_json(frame):
+        recording.frame(frame)
+        await ws.send_json(frame)
+
     session.enable_turn_control()
-    session.start()
+    if adopted is None:
+        session.start()
     history: list[dict[str, str]] = []
     diagnostics = ClientDiagnostics(ws)
     if attachment is not None:
         # Tools run on worker threads; frames go out through the socket's own loop.
-        attachment.send = lambda frame: asyncio.run_coroutine_threadsafe(ws.send_json(frame), loop)
+        attachment.send = lambda frame: asyncio.run_coroutine_threadsafe(_send_json(frame), loop)
         attachment.command = lambda command, args, timeout: asyncio.run_coroutine_threadsafe(
             _command_tool(command, args, timeout), loop)
         attachment.diagnostics = lambda: asyncio.run_coroutine_threadsafe(diagnostics.request(), loop)
@@ -606,11 +716,12 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
                 await asyncio.shield(done)
             await client.wait_for_voice_turn()
             if not ws.closed and not named_connection.replaced.is_set():
-                await _command(frame, approved=approved)
+                return await _command(frame, approved=approved)
         except Exception:
             logger.warning("converse: model command failed", exc_info=True)
             if not ws.closed:
-                await ws.send_json({"type": "command", "name": frame["name"], "args": frame["args"], "error": "failed"})
+                await _send_json({"type": "command", "name": frame["name"], "args": frame["args"], "error": "failed"})
+            return {"error": "failed"}
         finally:
             dispatched = False
             pending_state = None
@@ -624,10 +735,27 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
         model_change.add_done_callback(wake_tasks.discard)
         return True
 
+    def change_model(frame):
+        """An admin connection's change: the task answering it, or None while another is pending."""
+        return model_change if queue_model_change(frame) else None
+
+    if attachment is not None:
+        attachment.change_model = change_model
+
+    control = adopted.control if adopted is not None else {}
     wake_tasks: set[asyncio.Task] = set()
     if wake_word is not None:
         wake_tasks.add(asyncio.create_task(wake_word.watch()))
     relay = relay or Relay(ws)
+    if adopted is not None:
+        relay.attach(ws, audio=audio)
+    recording = diagnostic.ServerRecording(session, output_rate=relay.source_rate or 24000)
+    relay.recording = recording
+    if ready_frame is not None:
+        recording.frame(ready_frame)
+    if adopted is not None and session._active_turn_id is not None:
+        recording.frame({'type': 'turn_started', 'turn_id': session._active_turn_id,
+                         'source': 'resume'}, direction='diagnostic')
     explicit_stop = False
     after_reply = None  # only the final reply returned by _run_turn, never an approval output
     async def _reply_wake(frame: dict) -> None:
@@ -635,8 +763,8 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
         try:
             reply = await _wake_response(frame, arbitrator=arbitrator, device_id=device_id, track_sent=True)
             if reply["type"] == "wake_grant":
-                session.note_wake(reply["claim_id"])
-            await ws.send_json(reply)
+                session.note_wake(reply["claim_id"], reply["wake_word"])
+            await _send_json(reply)
             sent = True
         except Exception:
             logger.debug("converse wake reply failed", exc_info=True)
@@ -651,17 +779,22 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
         nonlocal explicit_stop
         try:
             async for msg in ws:
+                if named_connection.replaced.is_set() or getattr(ws, "_voice_revoked", False):
+                    break
                 if msg.type == web.WSMsgType.BINARY:
                     try:
-                        pcm = audio.decode(msg.data) if audio is not None else msg.data
+                        if audio is not None:
+                            session.feed_encoded_audio(audio, msg.data, recording.audio)
+                        else:
+                            session.feed_audio(msg.data, recording.audio)
                     except OpusError:
                         explicit_stop = True
                         await _fail(ws, "bad_audio", 4400)
                         break
-                    session.stream.feed(pcm)
                 elif msg.type == web.WSMsgType.TEXT:
                     try:
                         frame = json.loads(msg.data)
+                        recording.frame(frame, direction="client")
                     except (ValueError, TypeError):
                         continue
                     if not isinstance(frame, dict):
@@ -693,16 +826,21 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
                         gateway = getattr(hub, "gateway", None)
                         if gateway is not None:
                             gateway.approvals.respond(attachment, frame)
+                    if frame.get("type") == "controls":
+                        report(frame)  # the device's own mute and volume, for admin connections
                     if frame.get("type") == "cancel":
                         session.cancel(frame.get("turn_id"))
-                        if adopted is not None:  # a turn carried over from the previous connection
-                            adopted.session.cancel(frame.get("turn_id"))
                     if frame.get("type") == "heard":
                         # Neither cancel nor barge-in: the turn carries on unchanged, unless it
                         # called `no_barge_in`, where the wake word is how the person interrupts.
                         session.heard()
                         logger.info("converse heard: session=%s turn=%s wake_word=%r", session.session_id,
                                     getattr(session, "_active_turn_id", None), str(frame.get("wake_word"))[:80])
+                    if frame.get("type") == "typed":
+                        text = frame.get("text")
+                        if isinstance(text, str) and text.strip():
+                            session.transcripts.put(TypedMessage(text.strip()))
+                        continue
                     if frame.get("type") == "say":
                         text = _say_text(frame.get("text"))
                         if text:
@@ -712,14 +850,14 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
                                 text, f"say-{uuid.uuid4().hex}", next_action="standby", transient=True))
                     if frame.get("type") == "commands":
                         listing = getattr(client, "commands", None)  # reads config.yaml: off the loop
-                        await ws.send_json({"type": "commands", "commands": await asyncio.to_thread(listing)}
+                        await _send_json({"type": "commands", "commands": await asyncio.to_thread(listing)}
                                            if listing else {"type": "commands", "error": "failed"})
                     if frame.get("type") == "current_model":
-                        await ws.send_json({"type": "current_model", "current_model": await snapshot()})
+                        await _send_json({"type": "current_model", "current_model": await snapshot()})
                     if frame.get("type") == "command":
                         if frame.get("name") in ("model", "reasoning") and frame.get("args"):
                             if not queue_model_change(frame):
-                                await ws.send_json({"type": "command", "name": frame["name"], "args": frame["args"],
+                                await _send_json({"type": "command", "name": frame["name"], "args": frame["args"],
                                                     "error": "change_pending", "current_model": await snapshot()})
                         else:
                             task = asyncio.create_task(_command(frame))
@@ -745,7 +883,6 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
         diagnostics.close()
         if wake_word is not None:
             wake_word.close()
-        session.stop()
 
     async def _command(frame: dict, *, approved=False) -> None:
         nonlocal dispatched
@@ -777,7 +914,7 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
             try:
                 if asyncio.current_task() is model_change:
                     if ws.closed or named_connection.replaced.is_set():
-                        return
+                        return None
                     dispatched = True
                 result = await client.run_command(text, stop=command == "new", approved=approved)
             except Exception:
@@ -792,13 +929,16 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
                 await client.apply_voice_default(settings.model, settings.provider)
             reply["current_model"] = (await asyncio.to_thread(client.current_model, default_route)
                                       if asyncio.current_task() is model_change else await snapshot())
+            if not reply["current_model"].get("pending"):
+                report_model(reply["current_model"])
         if not ws.closed:
-            await ws.send_json(reply)
+            await _send_json(reply)
             if ("reply" in reply and command == "new"
                     and await asyncio.to_thread(client.session_id) != previous_session):
                 # The client reconnects and finds the fresh conversation with a normal start.
                 _mark_closed(ws, "server", 4410)
                 await ws.close(code=4410, message=b"conversation_changed")
+        return reply
 
     async def _command_tool(name: str, args: list[str], timeout: float) -> str:
         gateway = getattr(hub, "gateway", None)
@@ -902,11 +1042,25 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
             gateway.approvals.on_stop(attachment.conversation_id)
         loop.create_task(client.stop())
 
+    # A replacement socket keeps this driver, but its turns are its own: each connection
+    # publishes its runner, and a turn ends with the after-turn hook of the runner it used.
+    control["turn"] = (_run_turn, _after_turn)
+
+    async def _run_current_turn(*args, **kwargs):
+        control["running"] = control["turn"]
+        return await control["running"][0](*args, **kwargs)
+
+    async def _after_current_turn() -> None:
+        running = control.pop("running", None)
+        if running is not None:
+            await running[1]()
+
     async def _drive_turns() -> None:
         await drive_converse_turns(
             session=session, synth=synth, cap=cap, loop=loop,
-            send_json=relay.send_json, send_bytes=relay.send_bytes, run_turn=_run_turn, history=history,
+            send_json=relay.send_json, send_bytes=relay.send_bytes, run_turn=_run_current_turn, history=history,
             message_ids=MessageIds(client) if hasattr(client, "history") else None,
+            record_transcript=relay.record_transcript,
             present=lambda: relay.attached,
             quiet_interval=quiet_interval, interrupt_turn=_interrupt_turn,
             release_turn=getattr(client, "release", None), transcripts=transcripts,
@@ -915,20 +1069,23 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
             last_progress=lambda: client.last_progress,
             turn_timeout=settings.turn_timeout, tail_fallback=settings.tail_fallback,
             max_tts_chars=settings.max_tts_chars,
-            standby=lambda: client.standby, mute=lambda: client.mute, after_turn=_after_turn,
+            standby=lambda: client.standby, after_turn=_after_current_turn,
             control=control,
         )
 
     detached = False
-    control: dict[str, Any] = {}
-    pump = asyncio.ensure_future(_pump_client())
-    driver = asyncio.ensure_future(_drive_turns())
+    pump = None
+    driver = adopted.driver if adopted is not None else asyncio.ensure_future(_drive_turns())
     fence = asyncio.create_task(named_connection.replaced.wait())
     try:
+        if adopted is not None and (resume := control.get("resume")) is not None:
+            await resume(transcripts)
+        pump = asyncio.ensure_future(_pump_client())
         done, _ = await asyncio.wait({pump, driver, fence}, return_when=asyncio.FIRST_COMPLETED)
         if driver in done:
             driver.result()  # surface a crash
-        elif not explicit_stop and hub is not None and attachment is not None and not client.settled:
+        elif (not explicit_stop and hub is not None and attachment is not None
+              and (not client.settled or control.get("active", lambda: False)())):
             # The connection went away while the agent was working. The turn carries on; its reply
             # is not spoken (nobody is there), and a replacement connection picks up its frames.
             detached = True
@@ -940,26 +1097,34 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
         # aiohttp may cancel the request handler on disconnect before the pump returns.
         # Preserve the same running turn as on an ordinary socket close.
         detached = (not explicit_stop and hub is not None and attachment is not None
-                    and not client.settled and not driver.done())
+                    and (not client.settled or control.get("active", lambda: False)()) and not driver.done())
     except Exception:
         logger.exception("converse loop crashed")
     finally:
         diagnostics.close()
+        if relay.recording is recording:
+            relay.recording = None
+        recording.close()
         if wake_word is not None:
             wake_word.close()
-        session.stop()
         if detached:
             relay.ws = None
-        if adopted is not None:
-            adopted.relay.ws = None
-        pump.cancel()
+            control["detached"] = True
+            session.stream.discard()
+            # Keep detector, playback guard and turn driver together for a replacement socket.
+            named_connection.session = None
+        else:
+            session.stop()
+        if pump is not None:
+            pump.cancel()
         if not detached:
             driver.cancel()
         for task in wake_tasks:
             if task is not model_change or not dispatched:
                 task.cancel()
         fence.cancel()
-        await asyncio.gather(pump, *([] if detached else [driver]), *wake_tasks, fence,
+        await asyncio.gather(*([] if pump is None else [pump]), *([] if detached else [driver]),
+                             *wake_tasks, fence, recording.wait_closed(),
                              return_exceptions=True)
         if arbitrator is not None:
             with contextlib.suppress(Exception):
@@ -974,12 +1139,15 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
                     finished.exception()  # retrieved: a crash here has nobody to report to
                 if hub.detached.get(attachment.conversation_id) is entry:
                     hub.detached.pop(attachment.conversation_id, None)
+                    session.stop()
             driver.add_done_callback(forget)
         else:
             with contextlib.suppress(Exception):
                 await client.stop()  # `stop` and a turn nobody can finish end the run
         with contextlib.suppress(Exception):
-            if named_connection.replaced.is_set():
+            if getattr(ws, "_voice_revoked", False):
+                pass  # The connection owner sends unauthorized/4401 after this cleanup.
+            elif named_connection.replaced.is_set():
                 _mark_closed(ws, "server", 4409)
                 # Send the close frame, but a peer that is not reading cannot hold up admission.
                 await asyncio.wait_for(ws.close(code=4409, message=b'attachment_replaced'), timeout=1.0)
@@ -995,12 +1163,20 @@ async def _flush_tracing(app: web.Application) -> None:
 def make_platform_factory(ctx: Any, *, hub: Optional[ConversationHub] = None) -> Callable[[Any, Any], None]:
     """The ``register_platform_handler("api_server", ...)`` factory: ``factory(app, adapter)``."""
 
+    from .device_oauth import DeviceOAuth
+    if hasattr(ctx, "register_rpc"):
+        oauth = DeviceOAuth(settings=ctx.get_config)
+        ctx.register_rpc("devices.manage", oauth.management_rpc)
+    else:
+        oauth = DeviceOAuth(public_url=lambda: "")
+        logger.warning("converse: dashboard linking requires Hermes plugin RPC support")
+
     def factory(app: web.Application, adapter: Any) -> None:
         def _base_url() -> str:
             return loopback_base_url(adapter, str(ctx.get_config("api_base_url", "") or ""))
 
         route = ConverseRoute(settings_getter=ctx.get_config, base_url_resolver=_base_url, hub=hub,
-                              settings_setter=ctx.set_config)
+                              settings_setter=ctx.set_config, oauth=oauth)
         if route.wire(app):
             logger.info("converse: %s registered on the API server", ROUTE_PATH)
 

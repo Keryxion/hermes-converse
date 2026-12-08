@@ -1,181 +1,172 @@
 # Arya state animations
 
-Every Arya client shows the same voice states with the same meaning, so a
-person who knows one device can read any other. Devices differ in what they
-can draw: a menu-bar mark, a phone screen, an LED ring, a single LED. Each
-device renders a state in the way that suits its hardware.
-
-Consistent on every device:
-
-- The state being shown and what it means.
-- The state's color.
-- The character of its motion: steady, breathing, pulsing, or travelling.
-- Mute and faults are always visible.
-
-Free to differ per device:
-
-- Geometry, size, and the exact shape of the animation.
-- Exact timing. The durations below are the defaults; a device adapts them to
-  its frame rate and LED count while keeping the motion recognizable.
-- Extra channels such as text, icons, level meters, a face, or haptics.
+Every client shares voice-state meanings, colors, motion, and prominence.
+Geometry, exact timing, and extra text/icons/haptics may adapt to hardware.
+Timing below gives defaults. Mute and faults remain visible.
 
 ## States
 
-A device shows one state at a time.
+Show one voice state at a time. Microphone transport and turn transitions are
+specified in [client.md](client.md#the-turns-state).
 
-| State | Meaning | Color | Animation |
-|---|---|---|---|
-| `booting` | Starting up | Neutral | One 400 ms fade-in |
-| `unconfigured` | Connection or settings required | Blue | Travelling chase, 1.38 s per lap, until configured |
-| `connecting` | Opening the connection or awaiting `ready` | Blue | Smooth 1.6 s breath |
-| `reconnecting` | Connection lost; retrying | Orange | Two 180 ms pulses 180 ms apart, then a 1.46 s rest |
-| `idle` | No active session and no wake detector | Neutral | Small, gently breathing or twinkling mark |
-| `standby` | Connected; waiting for the wake word or manual Talk | Neutral | Small, gently breathing or twinkling mark |
-| `arbitrating` | Wake word heard; waiting for the grant | Orange | Smooth 1 s breath between 35% and 100% brightness |
-| `wake_denied` | Matching `wake_deny` received | Red | Steady for 1.5 s, then standby |
-| `listening` | Wake granted, manual Talk, follow-up listening, or waiting for an approval answer | Green | Steady, with a meter driven by the microphone level where the device can show one |
-| `thinking` | The agent turn has started | Orange | Clearly animated: an orbit on a ring or screen, a breath on a single LED |
-| `speaking` | Reply playing, including its local tail | Speaking blue | Large and prominent, driven by the reply audio level where the device can show it |
-| `error` | Connection, authentication, capture, or playback failure | Fault red | Persistent pulse, with error text or a warning symbol where available |
-| `ended` | Session explicitly ended | Neutral | 600 ms fade to idle |
+| State | Meaning | Color | Size | Motion |
+|---|---|---|---|---|
+| `booting` | Starting | Neutral | Full | 400 ms fade-in |
+| `unconfigured` | Settings/connection required | Blue | Full | Chase, 1.38 s/lap |
+| `connecting` | Opening socket/awaiting ready | Blue | Full | 1.6 s breath |
+| `reconnecting` | Lost connection; retrying | Orange | Full | Two 180 ms pulses, 180 ms apart, then 1.46 s rest |
+| `idle` | No session or wake detector | Neutral | Small | Gentle breath/twinkle |
+| `standby` | Connected, awaiting wake/Talk | Neutral | Small | Gentle breath/twinkle |
+| `arbitrating` | Awaiting matching wake decision | Orange | Small | 1 s breath, 35–100% brightness |
+| `wake_denied` | Timely matching denial | Red | Small | Steady 1.5 s, then standby |
+| `listening` | Activation open or approval answer awaited | Green | Full | Steady; microphone meter where available |
+| `thinking` | Agent working | Orange | Full | Clockwise 1.2 s chase; breath on single LED |
+| `speaking` | Reply playing, including local tail | Speaking blue | Full | Reply-level driven |
+| `error` | Connection/auth/capture/playback failure | Fault red | Full | Persistent pulse; text/warning where available |
+| `ended` | Session explicitly ended | Neutral | Full | 600 ms fade to idle |
 
-An orange travelling animation always means thinking. Faults pulse and never
-rotate: rotation means work is in progress. Idle and
-standby motion stays small and slow so it does not look like an input meter.
-A level meter always shows real audio: microphone input while listening, reply
-output while speaking.
+### Prominence
+
+Small states use one fixed part of the indicator. Full states occupy the whole
+indicator. Single LEDs distinguish them by brightness. Preserve state color and
+motion at either size; [device adaptations](#device-adaptations) define geometry.
+
+Orange travel means thinking; faults pulse and never rotate. Idle/standby motion
+stays small and slow. Real level meters show reply audio while speaking;
+otherwise unmuted microphone capture, including standby/thinking. Stopped or
+unavailable capture shows no microphone activity. Meter motion neither changes
+voice state nor implies upstream transport.
+
+### Wake decision text
+
+Show the server's message exactly as sent, subject to display fit:
+
+| Decision | Text and lifetime |
+|---|---|
+| Denial | Show message throughout wake_denied; absent message shows `Elsewhere`. |
+| Grant | Show message for the first 1.5 s of listening; absent message shows nothing. |
+
+Clear text at expiry or state change, whichever comes first. Preserve the
+state's color/size/motion. Do not replace a denial message with blame such as
+“Denied”; another device is answering.
 
 ### Colors
 
 | Token | sRGB |
 |---|---|
-| Neutral | `#FFFFFF` on dark surfaces, `#111111` on light surfaces |
+| Neutral | `#FFFFFF` on dark surfaces; `#111111` on light |
 | Orange | `#FF9500` |
 | Green | `#34C759` |
 | Speaking blue | `#32ADFF` |
 | Blue | `#3478F6` |
 | Fault red | `#FF3B30` |
-| Violet | `#AF52DE` |
 
-LED devices apply their own brightness and gamma calibration to reach these
-colors. Brightness, night mode, and ambient-light adjustment dim the output
-without changing the color's meaning.
+Calibrate LED brightness/gamma to these colors. Night mode and ambient dimming
+retain color meanings.
 
 ## Transitions
+
+Use the client's [voice/playback diagram](client.md#the-turns-state) and
+[microphone diagram](client.md#handling-turn_donenext_action). Connection/setup
+presentation follows its own lifecycle:
 
 ```mermaid
 stateDiagram-v2
     [*] --> booting
-    booting --> connecting
-    connecting --> standby: ready / wake mode
-    standby --> arbitrating: local wake claim
-    arbitrating --> listening: matching wake_grant
-    arbitrating --> wake_denied: matching wake_deny
-    arbitrating --> standby: timeout / abandon
-    wake_denied --> standby: 1.5 s, if no newer event
-    standby --> listening: manual Talk
-    listening --> thinking: state thinking
-    listening --> standby: quiet / no request
-    thinking --> speaking: state speaking
-    speaking --> listening: drained, hands-free, no next_action
-    speaking --> standby: drained + next_action standby
-    speaking --> standby: drained, PTT released, no next_action
-    speaking --> listening: drained, state listening
-    thinking --> listening: interrupted by speech, audio discarded
-    speaking --> listening: interrupted by speech, audio discarded
-    thinking --> standby: cancelled, in standby
-    speaking --> standby: cancelled, in standby
-    standby --> speaking: outbound reply
+    booting --> unconfigured: settings required
+    booting --> connecting: settings available
+    unconfigured --> connecting: configured
+    connecting --> connected: ready
     connecting --> error: terminal failure
-    listening --> reconnecting: transport lost
-    thinking --> reconnecting: transport lost
-    speaking --> reconnecting: transport lost
+    state "Connected (voice/playback and microphone diagrams)" as connected
+    connected --> reconnecting: transport lost / any connected state
     reconnecting --> connecting: retry
+    error --> connecting: retry
+    connected --> ended: session explicitly ended
+    ended --> idle: fade complete
 ```
 
-The frames named here are defined in [client.md](client.md).
+- A wake timeout enters listening without red, subject to the client's abandonment
+  guards. Late decisions do not change state or replay cues. Ready grants no wake.
+- Manual Talk enters listening directly; idle outbound speech can enter speaking.
+- Stay speaking through local drain, deferring later server state until then.
+  Approval questions therefore speak, then listen, then think after the answer.
+- Stay listening after the person stops until server state changes. Repeated
+  thinking frames carry liveness and never change the displayed state.
+- Interrupted playback is discarded; apply the client's turn-ending rules.
+- New states cancel old state timers, including denial; volume has its own timer.
+- Rendering reflects state without delaying audio or making wake/barge-in decisions.
 
-- A wake timeout is not a denial: return to standby without showing red.
-- `ready` alone does not grant a wake. Manual Talk enters listening without
-  arbitration. An outbound reply enters speaking directly from standby.
-- Listening that manual Talk or the action button opened waits four times the
-  quiet threshold for the person's first request, so they have time to compose
-  their thoughts; after that, `quiet` returns to standby as usual.
-- Stay in speaking until local playback has drained, even after `turn_done`.
-  Apply `next_action` after the drain; do not show green while reply audio is
-  still queued.
-- During a turn, show the state the server sends in its `state` frame. One that
-  arrives while reply audio is still playing applies once that audio has
-  drained. So an approval shows speaking while its question plays, listening
-  while the server waits for the answer, and thinking once it is answered.
-- Stay in listening after the user stops speaking, until a `state` of
-  `thinking` arrives. No frame marks the end of speech.
-- A `thinking` frame keeps thinking alive. It never changes the state.
-- `interrupted` discards queued audio. The state that follows is in the client
-  spec ("Handling `turn_done.next_action`"): speech that interrupted leads to
-  listening; the device's own `cancel` leaves it as it was. It is not an error.
-- A new state replaces the old one immediately and cancels its timers,
-  including the 1.5 s denial timer.
-- Animation only reflects state. It never delays audio, grants a wake, or
-  decides that speech is an interruption.
+## Animation priorities
 
-## Mute and overlays
+In shared main areas use **fault, volume, voice state, ambient effect**, in that
+order. Keep a separate mute area where possible. Each indication retains its
+own lifetime: state updates continue beneath overlays; expiry reveals the latest
+active indication.
 
-Mute and Do Not Disturb are shown alongside the state, not in place of it.
+| Indication | Presentation |
+|---|---|
+| Mute | Steady red, softer than fault red; microphone-off label where possible. No green listening or input meter; reply playback may continue. |
+| Unmute | Remove mute red when microphone becomes available; show current state. |
+| Volume | Neutral proportional bar for 1.5 s after every adjustment, even unchanged. Separate assistant volume uses speaking blue. |
+| Fault while muted | Fault text/symbol/pulse plus the mute indication. |
+| Countdown ringing | Persistent device alert style alongside voice state, distinct from listening, until stopped. |
 
-- **Muted:** steady red, softer than fault red, with a microphone-off label
-  where text is available. Never show green listening while muted, and stop the
-  input meter. Reply playback may continue, with the mute indication kept
-  visible. A single LED shows the mute red.
-- **Unmuted:** remove the red once the microphone is available and show the
-  current state.
-- **Error while muted:** keep the mute indication and show the error with text,
-  a symbol, or the fault pulse.
-- **Do Not Disturb:** violet badge, or a 1.76 s violet pulse on entry. This is
-  not microphone mute.
-- **Volume:** neutral proportional bar for 1.5 s. Assistant volume, where it is
-  a separate control, uses a speaking-blue bar.
+Mute uses a red display badge or steady ring/strip segment; remaining area can
+show thinking, reply level, or volume. Fault replaces the main area immediately,
+including during volume, retaining the mute marker.
 
-On a device with a single surface, the order of priority is mute and faults,
-then volume, then the voice state, then ambient effects. When an overlay ends,
-show the current state.
+On a single LED mute owns the pixel, with a fault pulse for faults. While volume
+has priority, show neutral brightness proportional to volume. State changes
+under volume are revealed when its 1.5 s timer ends. On Pyramid, both display
+and side LEDs keep volume visible for that interval.
 
-## Other indications
+Ambient effects, faces, and themes never cover voice state, mute, or faults.
+Themes can change geometry/style while retaining colors and meanings.
 
-A device shows these only if it has the feature.
+## Square status indicator
 
-| Indication | Color | Animation |
-|---|---|---|
-| Identify | Rainbow | 2 s color cycle |
-| Bluetooth pairing | Blue | Chase, about 1 s per lap |
-| Outgoing call | Green | 900 ms orbit |
-| Incoming call | Green | 1.3 s pulse |
-| Active call | Green | 2.4 s travelling wave |
-| Call ended | Green | 1.5 s fade, then the current state |
-| Countdown ringing | Device's alert style | Persistent until stopped; distinct from listening |
-| Factory reset confirmation | Orange | 830 ms pulse |
-| Sign-in pending | Blue | 1.8 s breath |
+Use one shared design on square displays, including the conversation's top-left
+indicator and Pyramid Atom S3R. Pin the compact conversation indicator while
+transcripts scroll; it shows state, activity, and mute without scrolling back.
 
-Ambient light effects, face blinks and glances, and user themes never cover a
-voice state, mute, or a fault. A theme may change geometry and style; it keeps
-the state colors and meanings.
+Use a central orb with rounded vertical bars tallest toward the middle, soft
+glow, and surrounding rings. Bars and background retain state color; bar height
+shows real level. Speaking uses audio actually playing, including its local
+tail and silence between words, never packet arrival or queued audio. Otherwise
+use unmuted microphone capture. Thinking keeps its chase around the microphone
+meter. Mute stops microphone movement immediately, allowing reply metering.
+
+In silence keep a small stationary bar pattern. A subtle slow orb/glow breath
+may show life, subordinate to state motion; never simulate audio or turn steady
+mute/denial into pulses or obscure reconnect/fault pulses.
+
+Travelling states use separated clockwise arcs around the orb, even on square
+screens. Thinking is orange at 1.2 s/lap. Other travelling states use their own
+colors/periods. Keep the center readable; breathing stays breathing, faults pulse.
+The microphone-off badge stays continuously visible alongside compatible motion.
+
+### Hero presentation
+
+Before conversation, an optional larger orb/bars/rings can accompany a configure,
+connect, or talk invitation. Use the compact indicator's rules. The hero can
+scroll away; the compact indicator stays visible.
 
 ## Device adaptations
 
 | Device | Rendering |
 |---|---|
-| macOS menu mark | The `)` arc stays visible in every state. The dot takes the state color and animation; larger animations such as thinking and mute also color and animate the arc. The level meter sits beside the dot. The mark stays legible on light and dark menu bars. |
-| iOS orb | The orb and rings take the state color. The waveform shows the microphone level while listening and the reply level while speaking. A label names the state and microphone status. |
-| LED ring (Voice PE, Echo) | Travelling states orbit the ring. Where the device knows the talker's direction, listening points toward the talker. |
-| LED groups (Echo Pyramid) | The four groups mirror the same state. Travelling states may breathe instead. |
-| Echo screen band | The ring unrolled into a band with the talker at the center, using the ring's colors and timing. |
-| Echo face | Eyes and mouth express the state: attentive while listening, searching while thinking, mouth moving with the reply while speaking. The face uses the state color and agrees with the band. |
-| Single LED (Echo Input) | Travelling states breathe or pulse instead. Color and brightness carry the state. |
+| macOS menu mark | Keep the `)` arc visible. Small states color/animate the dot; full states and mute also affect the arc. Meter sits beside the dot. Legible on light/dark menu bars. |
+| Square display | Shared compact indicator; state/microphone label where space allows. Small colors orb only; full also colors rings/glow/background. |
+| LED ring | Small occupies a fixed short arc, about a quarter ring; full uses all. Chase clockwise; level modulates extent/brightness retaining state motion/color. Listening indicates talker direction when known. |
+| Pyramid | Shared top display and all four side groups show matching state/activity. Small lights part of each group; level modulates extent/brightness. Adapt travel to layout, retaining direction/period. |
+| Echo screen band | Unrolled ring with talker centered, using ring colors/timing. |
+| Echo face | Attentive listening, searching thinking, mouth moving with reply; state color agrees with band. |
+| Single LED (Echo Input, Muse Luxe, Spotpear) | Travel becomes breath/pulse; small is dimmer than full. Connecting keeps the state's Blue breath independent of microphone activity; speaking brightness follows reply audio. |
 
-When Reduce Motion is enabled, show a static state color with text, an icon,
-or a shape, and a non-animated level where practical.
+Reduce Motion removes chase, decorative breath/pulse, and animated level
+transitions. Keep static state color with text/icon/shape, visible mute/faults,
+and real audio level updates. Use a monotonic clock for animation timing;
+rendering never blocks capture, network audio, or playback.
 
-Animations run from a monotonic clock so their periods do not depend on frame
-rate. Rendering never blocks audio capture, network audio, or playback.
-
-The tones that accompany these states are in [tones.md](tones.md).
+Accompanying sounds are defined in [tones.md](tones.md).

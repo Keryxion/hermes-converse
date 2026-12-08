@@ -12,7 +12,6 @@ class ServerTurn:
         self.spoken: list[str] = []
         self.exclusive = False
         self.standby = False
-        self.mute = False
         self.no_barge_in = False
         self.after_playback: Optional[Callable[[], Awaitable[None]]] = None
 
@@ -23,4 +22,4 @@ class ServerTurn:
 
     def reply(self, final: str) -> str:
         """What the device says: the reply, or only what speak_this gave once it was called."""
-        return "\n".join(self.spoken) if self.exclusive else final
+        return "\n\n".join(self.spoken) if self.exclusive else final
