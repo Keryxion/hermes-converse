@@ -177,7 +177,9 @@ async def test_finishing_turn_remains_owned_during_cursor_lookup():
         release.set();await asyncio.wait_for(task,2);await asyncio.wait_for(resume,2)
         closing=next(f for f in frames if f.get('message_id')=='stored-assistant')
         assert closing['text']=='' and frames[-1]['type']=='turn_done'
-        assert not any(f.get('replay') for f in frames)
+        replay=next(f for f in frames if f.get('replay'))
+        assert replay['text']=='Prepared prefix before terminal bookkeeping.'
+        assert frames.index(replay)<frames.index(closing)<len(frames)-1
         assert session.turns_ended==1
     finally:
         release.set();task.cancel()

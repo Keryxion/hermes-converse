@@ -888,6 +888,8 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
         while True:
             msg, size = await ordinary.get()
             try:
+                if named_connection.replaced.is_set() or getattr(ws, "_voice_revoked", False):
+                    return
                 if not await _process_client(msg):
                     return
             finally:
@@ -1144,6 +1146,10 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
     fence = asyncio.create_task(named_connection.replaced.wait())
     try:
         if adopted is not None and (resume := control.get("resume")) is not None:
+            def resume_failure():
+                if relay.ws is ws:
+                    relay.ws = None
+            control["resume_failure"] = resume_failure
             resume_waiter = resume(transcripts)  # admit synchronously before any old task can run
             resume_operation = control.get("resume_task")
             async def resume_connection():
