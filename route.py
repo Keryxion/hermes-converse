@@ -936,6 +936,10 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
                 pending_frames += 1
                 pending_bytes += size
                 ordinary.put_nowait((msg, size))
+                if ordinary_ready.is_set():
+                    # Buffered receives need not suspend: share service with a ready worker.
+                    # This never waits for queue space or releases the replay barrier.
+                    await asyncio.sleep(0)
             else:
                 code = ws.close_code
                 _mark_closed(ws, *(("lost", 1006) if code in (None, 1006) else ("client", code)))
