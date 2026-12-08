@@ -1,8 +1,5 @@
 # Arya audio
 
-Clients may adapt microphone gain while idle; the server normalizes its own
-processing copies for speech detection, endpointing, transcription, and barge-in.
-
 ## What the device sends
 
 Send captured mono audio at input_rate, as PCM16 or Opus according to
@@ -31,6 +28,9 @@ when audio is sent, buffered, and muted.
 - STT receives a separate utterance copy high-passed at 100 Hz and raised by
   one gain toward -3 dBFS, never attenuated and raised at most +40 dB.
   Keep the raw capture unchanged.
+- With denoise_model dtln, speech detection and STT get a DTLN-denoised copy of
+  16 kHz audio heard while listening; an active turn is interrupted on audio
+  without it. Restart DTLN with Silero.
 - Traces report received levels beside session input.gain_db.
 - Quiet uses received audio, including wake pre-roll: its wake word is speech
   and the silence after it counts.

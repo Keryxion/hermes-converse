@@ -216,6 +216,7 @@ plugin settings form):
 | `playback_tail_timeout_seconds` | `45` | how long to wait for the client's `drained` frame |
 | `max_tts_chars_per_turn` | `1500` | safety cap on how much of one reply is spoken |
 | `vad_model` | `silero` | speech detection with automatic energy fallback; set `energy` to use RMS detection only |
+| `denoise_model` | `none` | `dtln` suppresses noise before speech detection and transcription |
 | `smart_turn_enabled` | `true` | use Smart Turn v3 to keep listening through unfinished pauses; `false` uses the fixed silence endpoint |
 | `endpoint_threshold` | `0.5` | probability at which Smart Turn considers the utterance complete |
 | `endpoint_silence_ms` | `700` | silence that ends an utterance; with Smart Turn, the first completion check |
@@ -309,6 +310,13 @@ judges it unfinished; then it keeps listening, rechecking each window, for up to
 lasts at most 60 s; one that gets there ends at its last pause, and what followed
 begins the next capture.
 
+**Noise suppression** is off by default. `denoise_model: dtln` runs
+[DTLN](https://github.com/breizhn/DTLN) (MIT) on microphone audio while listening,
+before Silero and speech to text; a reply is still interrupted on the audio as
+received. It needs 16 kHz input and ONNX Runtime, adds 32 ms, and downloads about
+4 MB on first use into the same cache as Silero. If it cannot run, audio is used
+as received.
+
 **Smart Turn v3** is on by default: on each candidate pause the model estimates whether the
 utterance sounds finished and keeps listening when you trailed off. The plugin declares
 `onnxruntime`, `transformers` and `huggingface_hub` as runtime dependencies, so Hermes installs
@@ -385,7 +393,7 @@ API-server client.
 | `arbitrate.py` | advisory selection among wake claims; audio processing is independent |
 | `platform_adapter.py` | the `converse` gateway platform: voice turns as gateway messages, reply text from stream hooks, proactive output |
 | `auth.py` | key verification through the API server's own `/v1/capabilities` |
-| `vad.py`, `speech_detector.py`, `silero_vad.py` | energy/Silero speech detection, verified model cache, endpointing and WAV capture |
+| `vad.py`, `speech_detector.py`, `silero_vad.py`, `dtln.py` | energy/Silero speech detection, verified model cache, endpointing and WAV capture |
 | `synth.py` | one `text → int16 PCM` seam over streaming or one-shot TTS, plus resampling |
 | `speech.py` | the only module that imports Hermes core speech helpers |
 | `settings.py` | the settings schema |
