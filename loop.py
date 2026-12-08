@@ -1873,84 +1873,99 @@ async def _run_turn(d: _Driver, turn: _Turn, tt: Any) -> str:
                 if d.turn is turn:
                     d.turn = None
 
-    async with turn.transcript_lock:
-        d.turn = None
-        if turn.output:
-            reply = turn.result.get("reply") or "".join(turn.reply_parts)
-        else:
-            reply = _record_history(d.history, turn)
-        barged = bool(session.take_interrupted() or turn.tts_stop.is_set()) and not turn.timed_out
-        turn_err = bool(turn.result.get("err"))
-        final = (turn.result.get("reply") or "").strip()
-        if barged and turn.released and not turn.pcm_chunks and final and final.upper() != "[SILENT]":
-            # The run had finished, but none of its reply had played: it is delivered, as a
-            # Telegram reply is, before the answer to what the person said.
-            turn.unheard = final
-        if barged:
-            await d.send_json({"type": "interrupted", "turn_id": turn.turn_id})
-        elif turn_err:
-            await d.send_json({"type": "error", "error": turn.result["err"], "turn_id": turn.turn_id})
-        # Only a completed turn may go to standby. Partial output from a failed or interrupted
-        # run is not a decision to put the client in standby.
-        completed = not (barged or turn_err or turn.timed_out)
-        next_action = (
-            "standby" if completed and d.standby is not None and d.standby()
-            else "listen"
-        )
-        if completed and turn.output:
-            choose_output = getattr(session, "output_next_action", None)
-            next_action = (choose_output(turn.output.next_action) if choose_output is not None
-                           else turn.output.next_action or "standby")
-        if d.message_ids is not None and turn.shown and completed:
-            # A server-started reply is a message too: find it by what it said.
-            turn.assistant_id = await (d.message_ids.assistant_id(turn.turn_id) if turn.agent_started
-                                       else d.message_ids.output_id("".join(turn.shown)))
-        if d.transcripts and turn.shown and turn.assistant_id is not None:
-            # The reply went out a piece at a time before its audio; this completes it.
-            await d.send_json({"type": "transcript", "message_id": turn.assistant_id, "role": "assistant",
-                               "turn_id": turn.turn_id, "text": ""})
-        tt.set(**{"turn.attached": not d.gone()})  # a device was there when the reply was ready
-        # Arm before turn_done so an immediate state report cannot be lost.
-        if session.finish_turn(turn.turn_id, d.tail_fallback if turn.pcm_chunks else 0):
-            next_action = "listen"
-        # Read before the new action is recorded: whether the device was already listening.
-        already_listening = getattr(session, "exchange_listening", lambda: False)()
-        record_action = getattr(session, "record_next_action", None)
-        if record_action is not None:
-            record_action(next_action)
-        action_source = ("server_output" if turn.output is not None else
-                         "standby_tool" if next_action == "standby" else "user_turn")
-        # One line per turn that says which turn it was and why it was (or was not) heard. Lengths
-        # only: never the transcript or reply text. reply_chars counts streamed deltas, final_chars the
-        # run's final reply, spoken_chars what reached TTS.
-        outcome = ("cancelled" if cancelled_before_start else "timed_out" if turn.timed_out
-                   else "barged" if barged else "error" if turn_err else "completed")
-        logger.info(
-            "converse timing: first_delta=%sms first_sentence=%sms first_pcm=%sms total=%sms "
-            "deltas=%d reply_chars=%d session=%s turn=%s outcome=%s final_chars=%d spoken_chars=%d "
-            "pcm_chunks=%d next_action=%s action_source=%s",
-            turn.ms("first_delta"), turn.ms("first_sentence"), turn.ms("first_pcm"),
-            turn.ms("pcm_done"), len(turn.reply_parts), sum(len(p) for p in turn.reply_parts),
-            getattr(session, "session_id", None), turn.turn_id, outcome, len(turn.result.get("reply") or ""),
-            sum(len(p) for p in turn.spoken_parts), turn.pcm_chunks, next_action, action_source)
-        # Ordinary completion preserves the device's interaction mode. An explicit output question
-        # can open listening on a device that is not already listening; an ordinary or replayed reply
-        # never reopens a released PTT mic. An interrupted, cancelled or failed turn carries nothing:
-        # its ending leaves the microphone where it is.
-        turn_done: dict[str, Any] = {"type": "turn_done", "turn_id": turn.turn_id}
-        if next_action == "standby" or (
-                completed and not already_listening
-                and turn.output is not None and turn.output.next_action == "listen"
-                and not turn.output.unheard):
-            turn_done["next_action"] = next_action
-        await d.send_json(turn_done)
-        if d.record_transcript is not None:
-            d.record_transcript({'type': 'turn_finished', 'turn_id': turn.turn_id,
-                                 'outcome': outcome, 'next_action': next_action,
-                                 'playback_pending': bool(getattr(session, '_tail_active', False)
-                                                          and session._tail_turn_id == turn.turn_id)})
-        _finish_trace(tt, turn, reply, err=turn_err, barged=barged, next_action=next_action)
-        return next_action
+    try:
+        async with turn.transcript_lock:
+            try:
+                if turn.output:
+                    reply = turn.result.get("reply") or "".join(turn.reply_parts)
+                else:
+                    reply = _record_history(d.history, turn)
+                barged = bool(session.take_interrupted() or turn.tts_stop.is_set()) and not turn.timed_out
+                turn_err = bool(turn.result.get("err"))
+                final = (turn.result.get("reply") or "").strip()
+                if barged and turn.released and not turn.pcm_chunks and final and final.upper() != "[SILENT]":
+                    # The run had finished, but none of its reply had played: it is delivered, as a
+                    # Telegram reply is, before the answer to what the person said.
+                    turn.unheard = final
+                if barged:
+                    await d.send_json({"type": "interrupted", "turn_id": turn.turn_id})
+                elif turn_err:
+                    await d.send_json({"type": "error", "error": turn.result["err"], "turn_id": turn.turn_id})
+                # Only a completed turn may go to standby. Partial output from a failed or interrupted
+                # run is not a decision to put the client in standby.
+                completed = not (barged or turn_err or turn.timed_out)
+                next_action = (
+                    "standby" if completed and d.standby is not None and d.standby()
+                    else "listen"
+                )
+                if completed and turn.output:
+                    choose_output = getattr(session, "output_next_action", None)
+                    next_action = (choose_output(turn.output.next_action) if choose_output is not None
+                                   else turn.output.next_action or "standby")
+                if d.message_ids is not None and turn.shown and completed:
+                    # A server-started reply is a message too: find it by what it said.
+                    turn.assistant_id = await (d.message_ids.assistant_id(turn.turn_id) if turn.agent_started
+                                               else d.message_ids.output_id("".join(turn.shown)))
+                if d.transcripts and turn.shown and turn.assistant_id is not None:
+                    # The reply went out a piece at a time before its audio; this completes it.
+                    await d.send_json({"type": "transcript", "message_id": turn.assistant_id, "role": "assistant",
+                                       "turn_id": turn.turn_id, "text": ""})
+                tt.set(**{"turn.attached": not d.gone()})  # a device was there when the reply was ready
+                # Arm before turn_done so an immediate state report cannot be lost.
+                if session.finish_turn(turn.turn_id, d.tail_fallback if turn.pcm_chunks else 0):
+                    next_action = "listen"
+                # Read before the new action is recorded: whether the device was already listening.
+                already_listening = getattr(session, "exchange_listening", lambda: False)()
+                record_action = getattr(session, "record_next_action", None)
+                if record_action is not None:
+                    record_action(next_action)
+                action_source = ("server_output" if turn.output is not None else
+                                 "standby_tool" if next_action == "standby" else "user_turn")
+                # One line per turn that says which turn it was and why it was (or was not) heard. Lengths
+                # only: never the transcript or reply text. reply_chars counts streamed deltas, final_chars the
+                # run's final reply, spoken_chars what reached TTS.
+                outcome = ("cancelled" if cancelled_before_start else "timed_out" if turn.timed_out
+                           else "barged" if barged else "error" if turn_err else "completed")
+                logger.info(
+                    "converse timing: first_delta=%sms first_sentence=%sms first_pcm=%sms total=%sms "
+                    "deltas=%d reply_chars=%d session=%s turn=%s outcome=%s final_chars=%d spoken_chars=%d "
+                    "pcm_chunks=%d next_action=%s action_source=%s",
+                    turn.ms("first_delta"), turn.ms("first_sentence"), turn.ms("first_pcm"),
+                    turn.ms("pcm_done"), len(turn.reply_parts), sum(len(p) for p in turn.reply_parts),
+                    getattr(session, "session_id", None), turn.turn_id, outcome, len(turn.result.get("reply") or ""),
+                    sum(len(p) for p in turn.spoken_parts), turn.pcm_chunks, next_action, action_source)
+                # Ordinary completion preserves the device's interaction mode. An explicit output question
+                # can open listening on a device that is not already listening; an ordinary or replayed reply
+                # never reopens a released PTT mic. An interrupted, cancelled or failed turn carries nothing:
+                # its ending leaves the microphone where it is.
+                turn_done: dict[str, Any] = {"type": "turn_done", "turn_id": turn.turn_id}
+                if next_action == "standby" or (
+                        completed and not already_listening
+                        and turn.output is not None and turn.output.next_action == "listen"
+                        and not turn.output.unheard):
+                    turn_done["next_action"] = next_action
+                await d.send_json(turn_done)
+                if d.record_transcript is not None:
+                    d.record_transcript({'type': 'turn_finished', 'turn_id': turn.turn_id,
+                                         'outcome': outcome, 'next_action': next_action,
+                                         'playback_pending': bool(getattr(session, '_tail_active', False)
+                                                                  and session._tail_turn_id == turn.turn_id)})
+                _finish_trace(tt, turn, reply, err=turn_err, barged=barged, next_action=next_action)
+                return next_action
+            finally:
+                if d.turn is turn:
+                    d.turn = None
+    except (asyncio.CancelledError, Exception):
+        # Cancellation can also arrive after worker cleanup, while terminal lock admission
+        # waits behind a snapshot. Its owned send must still be joined before driver exit.
+        operation = turn.resume_task
+        if operation is not None:
+            operation.cancel()
+            await asyncio.gather(operation, return_exceptions=True)
+        async with turn.transcript_lock:
+            if d.turn is turn:
+                d.turn = None
+        raise
 
 
 def _thinking_frame(d: _Driver, turn: _Turn) -> dict[str, Any]:
