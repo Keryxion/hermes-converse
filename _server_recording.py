@@ -408,6 +408,8 @@ class _ConversationFiles(_Files):
                 (cid and cid in self.closed_captures and
                  not (direction == 'diagnostic' and kind == 'false_wake'))):
             return True  # a late report from an already-closed conversation
+        if direction == 'diagnostic' and kind == 'transcript':
+            self.log_turn_frame(frame, item.get('received_unix_ms') or int(time.time() * 1000))
         wake = direction == 'client' and kind in ('wake', 'heard')
         capture = direction == 'diagnostic' and kind == 'capture_started'
         turn = direction == 'diagnostic' and kind == 'turn_started'
@@ -438,7 +440,7 @@ class _ConversationFiles(_Files):
             self.output_turn_id = tid
         if not super().write(item):
             return False
-        if direction == 'diagnostic':
+        if direction == 'diagnostic' and kind != 'transcript':
             self.log_turn_frame(frame, item.get('received_unix_ms') or int(time.time() * 1000))
         reason = None
         if wake:

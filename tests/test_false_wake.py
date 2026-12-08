@@ -270,3 +270,19 @@ async def test_review_marker_after_standby_does_not_open_a_recording(den, tmp_pa
     rows = [json.loads(line) for line in (recording.ROOT / 'turns.jsonl').read_text().splitlines()]
     assert rows[-1]['event'] == 'review_requested'
     assert len(list(recording.ROOT.glob('input-*.jsonl'))) == 1
+
+
+async def test_turn_log_keeps_typed_transcript_before_recording_opens(den, tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    recorder = recording.ServerRecording(den.session)
+    recorder.diagnostic({'type': 'transcript', 'turn_id': 'typed', 'role': 'user', 'text': 'please review this'})
+    recorder.diagnostic({'type': 'turn_started', 'turn_id': 'typed', 'capture_id': None})
+    recorder.diagnostic({'type': 'transcript', 'turn_id': 'typed', 'role': 'assistant', 'text': 'Saved for review'})
+    recorder.diagnostic({'type': 'turn_finished', 'turn_id': 'typed', 'next_action': 'listen'})
+    recorder.close()
+    await recorder.wait_closed()
+    rows = [json.loads(line) for line in (recording.ROOT / 'turns.jsonl').read_text().splitlines()]
+    assert len(rows) == 1
+    assert rows[0]['transcript'] == 'please review this'
+    assert rows[0]['reply'] == 'Saved for review'
+    assert rows[0]['conversation_id'] == 'den'
