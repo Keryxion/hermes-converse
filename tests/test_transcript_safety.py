@@ -163,7 +163,12 @@ async def test_stale_resume_rechecks_turn_after_waiting_for_lock(monkeypatch):
         on_delta('Prepared reply long enough to show.')
         await finish.wait()
         return 'Prepared reply long enough to show.', None
-    async def send(frame): frames.append(frame)
+    terminal_entered, terminal_release = asyncio.Event(), asyncio.Event()
+    async def send(frame):
+        if frame.get('type')=='turn_done':
+            terminal_entered.set()
+            await terminal_release.wait()
+        frames.append(frame)
     task=asyncio.create_task(cl.drive_converse_turns(
         session=Session(['question']), synth=Synth(), cap=4000, loop=asyncio.get_running_loop(),
         send_json=send, send_bytes=lambda data: asyncio.sleep(0), run_turn=run,
@@ -172,12 +177,11 @@ async def test_stale_resume_rechecks_turn_after_waiting_for_lock(monkeypatch):
     try:
         await until(lambda: any(f.get('role')=='assistant' for f in frames))
         lock=turns[0].transcript_lock
-        await lock.acquire()
         finish.set()
-        await until(lambda: bool(lock._waiters))  # terminal transition queued first
+        await terminal_entered.wait()  # terminal owns the lock; queued resume will be stale
         resume=asyncio.create_task(control['resume'](True))
-        await asyncio.sleep(0)
-        lock.release()
+        await until(lambda: bool(lock._waiters))
+        terminal_release.set()
         await asyncio.wait_for(task,2)
         count=len(frames)
         await asyncio.wait_for(resume,2)
@@ -185,7 +189,7 @@ async def test_stale_resume_rechecks_turn_after_waiting_for_lock(monkeypatch):
         assert frames[-1]['type']=='turn_done'
         assert not any(f.get('replay') for f in frames)
     finally:
-        finish.set(); task.cancel()
+        terminal_release.set(); finish.set(); task.cancel()
         if resume is not None: resume.cancel()
         await asyncio.gather(task,*([resume] if resume else []),return_exceptions=True)
 
