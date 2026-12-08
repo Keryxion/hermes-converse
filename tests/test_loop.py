@@ -1683,7 +1683,8 @@ def test_turn_state_follows_an_approval_wait(monkeypatch):
 
         d = types.SimpleNamespace(session=types.SimpleNamespace(awaiting_answer=lambda: waiting["now"]),
                                   send_json=send_json, gone=lambda: False)
-        turn = types.SimpleNamespace(tts_stop=threading.Event(), meta={"turn_id": "t"}, state="speaking")
+        turn = cl._Turn("", "t", {"turn_id": "t"})
+        turn.state, d.turn = "speaking", turn
         task = asyncio.create_task(cl._report_thinking(d, turn))
         await asyncio.sleep(0.05)
         waiting["now"] = True
