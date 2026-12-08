@@ -1683,7 +1683,8 @@ def test_turn_state_follows_an_approval_wait(monkeypatch):
 
         d = types.SimpleNamespace(session=types.SimpleNamespace(awaiting_answer=lambda: waiting["now"]),
                                   send_json=send_json, gone=lambda: False)
-        turn = types.SimpleNamespace(tts_stop=threading.Event(), meta={"turn_id": "t"}, state="speaking")
+        turn = cl._Turn("", "t", {"turn_id": "t"})
+        turn.state, d.turn = "speaking", turn
         task = asyncio.create_task(cl._report_thinking(d, turn))
         await asyncio.sleep(0.05)
         waiting["now"] = True
@@ -1937,15 +1938,12 @@ async def test_transcript_chunking_hides_split_reasoning_and_private_asides(deta
     for text in ['<thi', 'nking>secret.\n\n', '</thinking>', 'Visible.\n\n',
                  cl.Aside('Permission?'), '- [Link](https://example.org).', None]:
         turn.text_q.put(text)
-    driver = SimpleNamespace(gone=lambda: detached, transcripts=True, synth=_EchoSynth(),
+    frames = []
+    async def send(frame): frames.append(frame)
+    driver = SimpleNamespace(record_transcript=None, send_json=send, gone=lambda: detached, transcripts=True, synth=_EchoSynth(),
                              cap=4000, max_tts_chars=10000)
     await cl._produce_speech(driver, turn)
     assert ''.join(turn.shown) == 'Visible.\n\n- [Link](https://example.org).'
-    frames = []
-    while not turn.pcm_q.empty():
-        frame = turn.pcm_q.get_nowait()
-        if isinstance(frame, cl._Piece) and frame.frame is not None:
-            frames.append(frame.frame)
     assert ''.join(f['text'] for f in frames) == ('' if detached else ''.join(turn.shown))
 
 
@@ -2003,7 +2001,9 @@ async def test_interruption_does_not_publish_the_next_sentence_or_affect_the_nex
             first.tts_stop.set()
             yield b'audio'
 
-    driver = SimpleNamespace(gone=lambda: False, transcripts=True, synth=InterruptSynth(),
+    frames = []
+    async def send(frame): frames.append(frame)
+    driver = SimpleNamespace(record_transcript=None, send_json=send, gone=lambda: False, transcripts=True, synth=InterruptSynth(),
                              cap=4000, max_tts_chars=10000)
     await cl._produce_speech(driver, first)
     assert 'Never display' not in ''.join(first.shown)
@@ -2012,11 +2012,8 @@ async def test_interruption_does_not_publish_the_next_sentence_or_affect_the_nex
     second.text_q.put('A separate **reply** with https://example.org.')
     second.text_q.put(None)
     driver.synth = _EchoSynth()
+    frames.clear()
     await cl._produce_speech(driver, second)
-    records = []
-    while not second.pcm_q.empty():
-        frame = second.pcm_q.get_nowait()
-        if isinstance(frame, cl._Piece) and frame.frame is not None:
-            records.append(frame.frame)
+    records = frames
     assert {f['turn_id'] for f in records} == {'new-turn'}
     assert ''.join(f['text'] for f in records) == 'A separate **reply** with https://example.org.'

@@ -1575,15 +1575,17 @@ async def drive_converse_turns(
                 message_ids=message_ids, present=present, record_transcript=record_transcript)
     session.enable_turn_control()
 
-    async def resume(transcripts: bool) -> None:
+    def resume(transcripts: bool):
         """A new connection took over: tell it where the turn in flight stands."""
         d.transcripts = transcripts
         turn = d.turn
         if turn is None:
-            return
+            async def no_resume():
+                return
+            return no_resume()
         async def _snapshot():
-            await _flush_user_transcript(turn, shield=True)
             async with turn.transcript_lock:
+                await _flush_user_transcript(turn, shield=True)
                 if d.turn is not turn:
                     return  # a captured resume outlived its turn
                 # Trailing whitespace stays: the pieces that follow are appended to this.
@@ -1601,12 +1603,21 @@ async def drive_converse_turns(
                 await _send_state(d, turn, state)
                 await send_json(_thinking_frame(d, turn))
         operation = asyncio.create_task(_snapshot())
-        turn.resume_task = operation
-        try:
-            await operation
-        finally:
-            if turn.resume_task is operation:
-                turn.resume_task = None
+        turn.resume_task = operation  # synchronous admission precedes any replacement output
+        if control is not None:
+            control["resume_task"] = operation
+        async def wait_snapshot():
+            try:
+                await operation
+            finally:
+                if not operation.done():
+                    operation.cancel()
+                    await asyncio.gather(operation, return_exceptions=True)
+                if turn.resume_task is operation:
+                    turn.resume_task = None
+                if control is not None and control.get("resume_task") is operation:
+                    control.pop("resume_task", None)
+        return wait_snapshot()
     if control is not None:
         control["resume"] = resume
         control["active"] = lambda: d.turn is not None or session._tail_active
@@ -1764,6 +1775,18 @@ async def _send_user_transcript(d: _Driver, turn: _Turn) -> None:
                            "text": text or str(turn.transcript), **turn.meta})
 
 
+async def _wait_for_resume(turn: _Turn) -> None:
+    """Ordinary turn output follows the admitted snapshot, including its user prerequisite."""
+    while (operation := turn.resume_task) is not None:
+        try:
+            await asyncio.shield(operation)
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling():
+                raise
+        if turn.resume_task is operation:
+            return
+
+
 async def _flush_user_transcript(turn: _Turn, *, shield: bool = False) -> None:
     frame = getattr(turn, "user_frame", None)
     if frame is not None:
@@ -1872,6 +1895,7 @@ async def _run_turn(d: _Driver, turn: _Turn, tt: Any) -> str:
                     d.turn = None
 
     try:
+        await _wait_for_resume(turn)
         async with turn.transcript_lock:
             try:
                 if turn.output:
@@ -1993,14 +2017,20 @@ async def _report_thinking(d: _Driver, turn: _Turn) -> None:
         if d.gone():  # nobody to tell; a new connection picks the turn up
             next_frame = max(next_frame, time.monotonic())
             continue
-        waiting = bool(awaiting_answer()) if awaiting_answer is not None else False
-        if waiting and turn.state != "listening":
-            await _send_state(d, turn, "listening")
-        elif not waiting and turn.state == "listening":
-            await _send_state(d, turn, "thinking")
-        if time.monotonic() >= next_frame:
-            next_frame += THINKING_FRAME_INTERVAL
-            await d.send_json(_thinking_frame(d, turn))
+        await _wait_for_resume(turn)
+        async with turn.transcript_lock:
+            if turn.tts_stop.is_set() or d.turn is not turn:
+                return
+            if d.gone():
+                continue
+            waiting = bool(awaiting_answer()) if awaiting_answer is not None else False
+            if waiting and turn.state != "listening":
+                await _send_state(d, turn, "listening")
+            elif not waiting and turn.state == "listening":
+                await _send_state(d, turn, "thinking")
+            if time.monotonic() >= next_frame:
+                next_frame += THINKING_FRAME_INTERVAL
+                await d.send_json(_thinking_frame(d, turn))
 
 
 async def _run_agent(d: _Driver, turn: _Turn, interrupted: bool) -> None:
@@ -2092,18 +2122,24 @@ async def _produce_speech(d: _Driver, turn: _Turn) -> None:
             text = str(sentence)
             if text.strip().upper() in ("", "[SILENT]"):  # Hermes's say-nothing reply
                 continue
-            # The transcript carries the reply as written, links, line breaks and all (a client
-            # appends the pieces unchanged); only what goes to the synthesizer is cleaned, because a URL read aloud is noise.
-            frame = None
-            if not (turn.transient or isinstance(sentence, Aside)):
-                frame = {"type": "transcript", "role": "assistant", "turn_id": turn.turn_id,
-                         "text": speech.display_text(text)}
-                turn.shown.append(frame["text"])
+            await _wait_for_resume(turn)
+            await _flush_user_transcript(turn)
+            async with turn.transcript_lock:
+                if turn.tts_stop.is_set():
+                    return
+                if epoch != turn.speech_epoch:
+                    continue
+                if not (turn.transient or isinstance(sentence, Aside)):
+                    frame = {"type": "transcript", "role": "assistant", "turn_id": turn.turn_id,
+                             "text": speech.display_text(text)}
+                    turn.shown.append(frame["text"])
+                    if d.record_transcript is not None:
+                        d.record_transcript(frame)
+                    if d.transcripts and not d.gone():
+                        await d.send_json(frame)
             turn.ns.setdefault("first_sentence", time.time_ns())
             cleaned = speech.strip_markdown(sentence)
-            if not cleaned:  # nothing sayable (a bare link, say) though the text still goes out
-                if frame is not None:
-                    turn.pcm_q.put_nowait(_Piece(epoch, frame))
+            if not cleaned:
                 continue
             submitted_chars = 0
             for piece in split_text_for_tts_stream(cleaned, d.cap):
@@ -2111,9 +2147,8 @@ async def _produce_speech(d: _Driver, turn: _Turn) -> None:
                     return
                 if d.gone() or epoch != turn.speech_epoch:
                     break
-                # A sentence's text goes out once, with its first piece, not once per piece.
-                turn.pcm_q.put_nowait(_Piece(epoch, frame))
-                frame = None
+                # Audio keeps the sentence's reconnect epoch; text was published above.
+                turn.pcm_q.put_nowait(_Piece(epoch, None))
                 turn.spoken_parts.append(piece)
                 submitted_chars += len(piece)
                 chunks = await asyncio.to_thread(lambda text=piece: iter(d.synth.synth(text)))
