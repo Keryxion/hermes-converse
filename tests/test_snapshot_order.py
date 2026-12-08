@@ -157,7 +157,14 @@ async def test_exception_or_cancel_during_terminal_releases_owner_and_queued_res
         assert not control['active']()
         assert not turns[0].transcript_lock.locked()
         assert turns[0].resume_task is None or turns[0].resume_task.done()
-        assert not any(f.get('replay') for f in frames)
+        if failure.startswith('lookup'):
+            replay=next(f for f in frames if f.get('replay'))
+            assert replay['text']=='Prepared terminal phase prefix.'
+            assert not any(f.get('message_id')=='assistant-1' for f in frames)
+        else:
+            assert not any(f.get('replay') for f in frames)
+        count=len(frames);gate.set();await asyncio.sleep(0)
+        assert len(frames)==count  # completed/abandoned owner cannot emit late replay
         before=len(frames);gate.set();await asyncio.sleep(0)
         assert len(frames)==before
     finally:
