@@ -77,8 +77,12 @@ async def test_stalled_reconnect_is_owned_while_input_and_fence_progress(tmp_pat
                 assert fake.turns[0]['status']=='completed'
                 assert not entry.driver.cancelled()
             else:
+                fake.hang=False  # normal completion reaches the held lock before snapshot abort
+                async with asyncio.timeout(.5):
+                    while fake.turns[0]['status']!='completed':
+                        await asyncio.sleep(.001)
+                assert not cancelled.is_set()
                 await asyncio.wait_for(cancelled.wait(),.5)
-                fake.hang=False
                 async with asyncio.timeout(2):
                     while entry.session._turn_active.is_set():
                         await asyncio.sleep(.001)
