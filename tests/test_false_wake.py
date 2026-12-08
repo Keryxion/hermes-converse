@@ -78,6 +78,7 @@ async def test_the_report_names_the_wake_capture_even_from_a_follow_up(den, tmp_
 async def test_without_a_recording_nothing_happens(den):
     wake(den.session)
     assert await den.report() == "recording_off"
+    assert den.session.request_review('den', '') == 'recording_off'
     assert not den.turn.standby and not den.turn.exclusive
 
 
@@ -106,15 +107,16 @@ async def test_other_platforms_cannot_report(den):
 
 
 @pytest.mark.parametrize('enabled', ['0', '1'])
-def test_offered_regardless_of_recording_and_silences_the_turn(monkeypatch, enabled):
+@pytest.mark.parametrize('tool', ['report_false_wake', 'request_review'])
+def test_offered_regardless_of_recording_and_silences_the_turn(monkeypatch, enabled, tool):
     monkeypatch.setenv('HERMES_VOICE_DEBUG', '1')
     monkeypatch.setenv('HERMES_CONVERSE_SERVER_RECORDING', enabled)
     tools, hooks = {}, {}
     register_tools(SimpleNamespace(register_tool=lambda *, name, **kw: tools.update({name: kw}),
                                    register_hook=hooks.__setitem__), None)
-    assert "check_fn" not in tools["report_false_wake"]
+    assert "check_fn" not in tools[tool]
     ids = dict(session_id="s", turn_id="t")
-    hooks["post_tool_call"](tool_name="report_false_wake", args={}, result='{"result": "ok"}', **ids)
+    hooks["post_tool_call"](tool_name=tool, args={}, result='{"result": "ok"}', **ids)
     assert hooks["transform_llm_output"](response_text="(empty)", platform="converse", **ids) == "[SILENT]"
 
 
@@ -196,3 +198,28 @@ async def test_quiet_end_starts_deadline_without_extending_it(den, tmp_path, mon
         den.session.stop()
         recorder.close()
         await recorder.wait_closed()
+
+
+async def test_review_request_preserves_manual_conversation(den, tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    recorder = recording.ServerRecording(den.session)
+    den.session.start()
+    try:
+        await heard(den.session, recorder.audio)  # no wake claim required
+        recorder.output_audio(bytes(3200))
+        handler = make_handlers(SimpleNamespace(
+            attachment=lambda conversation_id: SimpleNamespace(session=den.session, conversation_id='den'),
+            gateway=SimpleNamespace(_turns={'den': den.turn}, _server_turns={})))['request_review']
+        result = json.loads(await asyncio.to_thread(handler, {'reason': 'reply cut off'}))
+        assert result['result'] == 'ok'
+    finally:
+        den.session.stop()
+        recorder.close()
+        await recorder.wait_closed()
+    assert den.turn.standby and den.turn.exclusive
+    saved = next((recording.ROOT / 'to-review').iterdir())
+    assert (saved / 'microphone.wav').exists()
+    assert (saved / 'source.jsonl').exists()
+    assert (saved / 'reply.wav').exists()
+    assert json.loads((saved / 'report.json').read_text())['reason'] == 'reply cut off'
+    assert not (recording.ROOT / 'negative-samples').exists()

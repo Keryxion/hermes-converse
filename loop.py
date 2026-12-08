@@ -963,6 +963,19 @@ class ConverseSession:
         self._record_diagnostic(frame)
         return "ok"
 
+    def request_review(self, conversation_id: str, reason: str) -> str:
+        """Preserve the recorded conversation for a person to investigate."""
+        with self._state_lock:
+            if not any(r._queue is not None and not r._disarmed for r in self._diagnostic_recordings):
+                return "recording_off"
+            capture_id = getattr(self, '_diagnostic_capture_id', None)
+            if capture_id is None:
+                return "no_capture"
+            frame = {"type": "review_requested", "capture_id": capture_id, "turn_id": self._active_turn_id,
+                     "device_name": self.device_name, "conversation_id": conversation_id, "reason": reason}
+        self._record_diagnostic(frame)
+        return "ok"
+
     def _record_diagnostic(self, frame):
         if frame['type'].startswith(('capture_', 'stt_')) or frame['type'] == 'endpoint':
             frame = {'capture_id': getattr(self, '_diagnostic_capture_id', None), **frame}

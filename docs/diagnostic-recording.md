@@ -49,6 +49,10 @@ These saved files contain the source conversation context, including wake pre-ro
 until explicitly deleted; ordinary seven-day and count retention applies only to working recordings.
 The source can be an earlier recording than the report. Hard links avoid copying long recordings;
 an active source continues writing until it closes. Repeated reports keep the first saved sample.
+Say “please review this” to save a conversation for investigation instead: `request_review`
+preserves it in `to-review/<capture_id>/`, with the same microphone, timeline and report files.
+Both collections also preserve `reply.wav` when reply audio exists. Review requests do not label
+audio as negative training data. Both tools silence the successful reporting turn and return to standby.
 
 Recording is off by default. Enable it with the consent of people whose audio and text may
 be captured. Server mute closes and permanently disarms recording for the process; a restart

@@ -429,7 +429,9 @@ class _ConversationFiles(_Files):
         if not super().write(item):
             return False
         if direction == 'diagnostic' and kind == 'false_wake':
-            self.preserve_negative(frame)
+            self.preserve_sample(frame, 'negative-samples')
+        elif direction == 'diagnostic' and kind == 'review_requested':
+            self.preserve_sample(frame, 'to-review')
         reason = None
         if wake:
             self.claims.add(frame.get('claim_id'))
@@ -478,7 +480,7 @@ class _ConversationFiles(_Files):
                 self.finish(reason)
         return True
 
-    def preserve_negative(self, frame):
+    def preserve_sample(self, frame, folder):
         """Keep the original microphone and timeline before ordinary retention removes them."""
         cid = frame.get('capture_id')
         stem = self.capture_files.get(cid)
@@ -487,8 +489,8 @@ class _ConversationFiles(_Files):
         try:
             with _locked_directory() as directory:
                 with suppress(FileExistsError):
-                    os.mkdir('negative-samples', mode=0o700, dir_fd=directory)
-                archive = os.open('negative-samples', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                    os.mkdir(folder, mode=0o700, dir_fd=directory)
+                archive = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
                                   dir_fd=directory)
                 try:
                     with suppress(FileExistsError):
@@ -499,12 +501,15 @@ class _ConversationFiles(_Files):
                             os.stat('report.json', dir_fd=sample, follow_symlinks=False)
                             return
                         except FileNotFoundError:
-                            for name in ('microphone.wav', 'source.jsonl'):
+                            for name in ('microphone.wav', 'source.jsonl', 'reply.wav'):
                                 with suppress(FileNotFoundError):
                                     os.unlink(name, dir_fd=sample)
                         # A report is the completion marker. Incomplete copies are never listed.
-                        for suffix, name in (('.wav', 'microphone.wav'), ('.jsonl', 'source.jsonl')):
+                        for suffix, name in (('.wav', 'microphone.wav'), ('.jsonl', 'source.jsonl'),
+                                             ('-output.wav', 'reply.wav')):
                             source_name = stem + suffix
+                            if suffix == '-output.wav' and not os.path.exists(ROOT / source_name):
+                                continue
                             if not stat.S_ISREG(os.stat(source_name, dir_fd=directory, follow_symlinks=False).st_mode):
                                 raise OSError('recording is not a regular file')
                             # Same filesystem: preserve without copying hours of audio or blocking a worker.
@@ -520,7 +525,7 @@ class _ConversationFiles(_Files):
         except FileExistsError:
             pass  # Repeated reports preserve the first saved sample.
         except OSError:
-            log.warning('could not preserve negative wake sample: capture=%s', cid, exc_info=True)
+            log.warning('could not preserve voice sample: folder=%s capture=%s', folder, cid, exc_info=True)
 
 
 _mute_disarmed = False

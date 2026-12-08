@@ -98,6 +98,16 @@ SCHEMAS = {
         "parameters": {"type": "object", "properties": {
             "reason": {"type": "string", "description": "Why the wake was false, in a few words."}}},
     },
+    "request_review": {
+        "name": "request_review",
+        "description": (
+            "Voice devices only. Save this recorded conversation for investigation when the person says "
+            "'please review this', 'save this for review', or asks to flag a voice problem for review. "
+            "Preserves microphone audio, reply audio and diagnostics in the To review folder. "
+            "When the result is ok, say nothing and return to standby."),
+        "parameters": {"type": "object", "properties": {
+            "reason": {"type": "string", "description": "What the person wants investigated."}}},
+    },
     "no_barge_in": {
         "name": "no_barge_in",
         "description": ("Voice devices only. For this turn only, sound at the microphone does not interrupt "
@@ -219,6 +229,18 @@ def make_handlers(hub: Any) -> dict[str, Callable[..., Any]]:
             attachment.session.ignore_microphone(muted=False)
         return _result("ok")
 
+    def request_review(args: dict, **kw: Any) -> str:
+        error, attachment = device()
+        if attachment is None:
+            return _result(error)
+        reason = args.get("reason")
+        result = attachment.session.request_review(
+            attachment.conversation_id, reason if isinstance(reason, str) else "")
+        if result != "ok":
+            return _result(result)
+        speak_this({"text": ""})
+        return standby({})
+
     async def controls(args: dict, **kw: Any) -> str:
         from .admin import _is_level
 
@@ -272,7 +294,8 @@ def make_handlers(hub: Any) -> dict[str, Callable[..., Any]]:
 
     return {"announce": announce, "speak_this": speak_this, "play_tone": play_tone, "standby": standby,
             "no_barge_in": no_barge_in, "command": command, "client_diagnostics": client_diagnostics,
-            "set_wake_word": set_wake_word, "controls": controls, "report_false_wake": report_false_wake}
+            "set_wake_word": set_wake_word, "controls": controls, "report_false_wake": report_false_wake,
+            "request_review": request_review}
 
 
 def register_converse_tool(ctx: Any, **kw: Any) -> None:
@@ -304,7 +327,7 @@ def register_tools(ctx: Any, hub: Any) -> None:
     lock = threading.Lock()
 
     def post_tool_call(*, tool_name=None, args=None, result=None, session_id=None, turn_id=None, **kw):
-        if tool_name == "report_false_wake":
+        if tool_name in ("report_false_wake", "request_review"):
             args = {"text": ""}  # an accepted report silences the turn, as speak_this("") does
         elif tool_name != "speak_this":
             return

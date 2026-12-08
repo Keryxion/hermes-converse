@@ -59,6 +59,7 @@ Local diagnostic frames describe boundaries explicitly:
 | `capture_finished` | `capture_id`, `outcome`: `request`, `answer`, `empty`, or `abandoned`. A request awaits its owning turn. |
 | `capture_abandoned` | `capture_id`, `reason`: capture raised or was cancelled. |
 | `false_wake` | `capture_id`, `claim_id`, `wake_word`, `turn_id`, `device_name`, `conversation_id`, `reason`: that capture is a negative wake-word sample. Find its `capture_started` by `capture_id` across recording timelines; microphone audio and pre-roll are in the capture's set, which may precede the report's set. |
+| `review_requested` | `capture_id`, `turn_id`, `device_name`, `conversation_id`, `reason`: the recorded conversation was saved in `to-review/<capture_id>/` for investigation, with microphone/reply audio, source timeline and `report.json`. |
 | `turn_started` | `turn_id`, `capture_id` (nullable), `source`: `speech`, `server`, or `resume`. Join capture to turn by ID, never proximity. |
 | `turn_finished` | `turn_id`, `outcome`, `next_action`, `playback_pending`: generation/sending ended; playback may continue. |
 | `playback_ended` | `turn_id`, `reason`: `reported`, `timeout`, `interrupted`, or `disconnected`. |

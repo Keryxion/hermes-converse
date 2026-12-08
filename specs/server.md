@@ -668,6 +668,7 @@ Tools act on their calling turn, whether started by speech or server output.
 | `standby` | None | The device goes to standby when this turn's playback has drained: `turn_done` carries `next_action: "standby"`. It stops sending audio and waits for the wake word or Talk. |
 | `no_barge_in` | None | From the call until this turn's playback has ended, microphone audio does not interrupt the turn. |
 | `report_false_wake` | `reason` (optional) | Records a false wake in the diagnostic recording (`report_false_wake`). |
+| `request_review` | `reason` (optional) | On “please review this”, saves microphone/reply audio, timeline and request details in `to-review/<capture_id>/` until explicitly deleted, silences the turn and acts as `standby`. Results: ok, recording_off, no_capture, not_a_device, not_attached; only ok has effects. |
 | `command` | `name`: a gateway command without a leading slash; `args`: an array of strings, default `[]` | Runs the command in this conversation and returns its reply to the agent. |
 | `client_diagnostics` | None | Returns a fresh diagnostic snapshot from the attached client, as described above. |
 
@@ -710,9 +711,7 @@ and queue nothing.
 A debugging tool for [diagnostic recording](recordings.md). It records a
 `false_wake` event for the most recent granted wake's capture, including in a
 follow-up and for 30 seconds after the exchange ends, until another wake is
-granted. It silences the turn as an empty `speak_this` does and acts as `standby`.
-Results are ok, recording_off (nothing is recording this device), no_wake (no recent wake capture),
-not_a_device, or not_attached. Only ok has any effect.
+granted. It silences the turn as an empty `speak_this` does and acts as `standby`. Results are ok, recording_off (nothing is recording this device), no_wake (no recent wake capture), not_a_device, or not_attached. Only ok has any effect.
 
 ### `controls`
 
