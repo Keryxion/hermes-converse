@@ -174,7 +174,7 @@ async def test_recent_wake_expires(den, tmp_path, monkeypatch):
         await recorder.wait_closed()
 
 
-async def test_quiet_end_starts_deadline_without_extending_it(den, tmp_path, monkeypatch):
+async def test_quiet_ticks_do_not_start_the_standby_deadline(den, tmp_path, monkeypatch):
     configure(monkeypatch, tmp_path)
     recorder = recording.ServerRecording(den.session)
     den.session.start()
@@ -184,9 +184,12 @@ async def test_quiet_end_starts_deadline_without_extending_it(den, tmp_path, mon
         den.session.set_quiet_interval(.03)
         den.session._quiet_held = False
         den.session._account_received_silence()
+        assert den.session._wake_report_deadline is None
+        den.session.end_exchange()  # the client reports its actual standby transition
         deadline = den.session._wake_report_deadline
         assert deadline is not None
         den.session._account_received_silence()
+        den.session.end_exchange()
         assert den.session._wake_report_deadline == deadline
         den.session._wake_report_deadline = 0
         assert await den.report() == 'no_wake'
@@ -295,3 +298,30 @@ async def test_turn_log_keeps_typed_transcript_before_recording_opens(den, tmp_p
     assert rows[0]['transcript'] == 'please review this'
     assert rows[0]['reply'] == 'Saved for review'
     assert rows[0]['conversation_id'] == 'den'
+
+
+async def test_burst_spanning_endpoint_excludes_later_report_samples(den, tmp_path, monkeypatch):
+    import wave
+    configure(monkeypatch, tmp_path)
+    recorder = recording.ServerRecording(den.session)
+    den.session.start()
+    try:
+        wake(den.session)
+        # The input shim receives the entire original utterance and later report together.
+        burst = np.concatenate([pcm_block(level) for level in SPEECH + [60] * 200
+                                + [12000] * 60 + [60] * 200])
+        den.session.feed_audio(burst.tobytes(), recorder.audio)
+        async with asyncio.timeout(5):
+            while den.session.transcripts.empty():
+                await asyncio.sleep(.01)
+        den.session.transcripts.get_nowait()
+        cid = den.session._wake_capture['capture_id']
+        assert await den.report(reason='television') == 'ok'
+    finally:
+        den.session.stop()
+        recorder.close()
+        await recorder.wait_closed()
+    with wave.open(str(recording.ROOT / 'negative-samples' / cid / 'microphone.wav')) as wav:
+        samples = np.frombuffer(wav.readframes(wav.getnframes()), dtype='<i2')
+    assert 4500 in samples
+    assert 12000 not in samples

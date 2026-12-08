@@ -40,7 +40,7 @@ on the next event, with reason `files_replaced`; removed audio is never copied b
 Report markers carry diagnostic fields plus `unix_ms`, `session_id` and source `recording`.
 At 16 MiB, atomically keep the newest complete lines (about 8 MiB); there is no age expiry.
 False-wake reports immediately preserve the targeted wake and reply, excluding its report turn,
-in `negative-samples/<capture_id>/` as microphone/reply WAVs and `report.json`, until deleted.
+in `negative-samples/<capture_id>/` as microphone/reply WAVs and `report.json`, until deleted; input requires consumed sample boundaries.
 Review markers do not retain audio: export the preceding five minutes of conversation turns
 into `to-review/` as ZIPs of WAV clips and a manifest while source recordings remain available.
 
@@ -61,14 +61,14 @@ Local diagnostic frames describe boundaries explicitly:
 
 | `frame.type` | Fields and meaning |
 | --- | --- |
-| `capture_started` | `capture_id`, `wake`: accepted capture before transcription; `resumed: true` when files were replaced during capture. |
-| `endpoint` | `capture_id`, `reason`, `wake`, `pause_ms`, `speech_ms`: captured utterance endpoint. |
+| `capture_started` | `capture_id`, `wake`: accepted capture before transcription; `resumed: true` when files were replaced during capture. `input_start_sample` starts the consumed input range. |
+| `endpoint` | `capture_id`, `reason`, `wake`, `pause_ms`, `speech_ms`: captured utterance endpoint. `input_end_sample` ends the consumed input range (exclusive). |
 | `stt_started`, `stt_error` | `capture_id`: transcription attempted or failed. |
 | `stt_skipped` | `capture_id`, `reason`: transcription was skipped. |
 | `stt_completed` | `capture_id`, `text`, `text_chars`: transcription result, possibly empty. |
 | `capture_finished` | `capture_id`, `outcome`: `request`, `answer`, `empty`, or `abandoned`. A request awaits its owning turn. |
 | `capture_abandoned` | `capture_id`, `reason`: capture raised or was cancelled. |
-| `false_wake` | `capture_id`, `claim_id`, `wake_word`, `turn_id`, `device_name`, `conversation_id`, `reason`: marks and preserves the latest eligible wake, at most once per wake, until the next granted wake or 30 seconds after exchange end (whichever comes first). Find its capture/audio by `capture_id` across timelines; exclude the reporting `turn_id` from the saved capture. |
+| `false_wake` | `capture_id`, `claim_id`, `wake_word`, `turn_id`, `device_name`, `conversation_id`, `reason`: marks and preserves the latest eligible wake, at most once per wake, until the next granted wake or 30 seconds after exchange end, whichever comes first. Explicit sign-off or client-reported standby ends the exchange. Find its capture/audio by `capture_id` across timelines; exclude the reporting `turn_id` from the saved capture. |
 | `review_requested` | `capture_id`, `turn_id`, `device_name`, `conversation_id`, `reason`: marks a review request; `reason` is supplied inline, collected by one short question, or empty after no answer. A marker does not change standby or create exported files. |
 | `turn_started` | `turn_id`, `capture_id` (nullable), `source`: `speech`, `server`, or `resume`. Join capture to turn by ID, never proximity. |
 | `turn_finished` | `turn_id`, `outcome`, `next_action`, `playback_pending`, `end_ms`, `transcript`, `reply`: generation/sending ended; full normalized text finalizes the turn log even while detached. Playback may continue. |
@@ -90,7 +90,7 @@ Disabling the debug gates prevents further writes, including terminal metadata.
 ## Audio mapping
 
 `audio_file` records WAV `direction` (`input`/`output`), `file_dev` and `file_ino`; archives reject replacements.
-`audio` gives `direction`, `received_unix_ms`, zero-based `offset_samples` and sample count `samples`.
+`audio` gives `direction`, `received_unix_ms`, zero-based `offset_samples` and sample count `samples`, and input stream offset `input_start_sample`.
 Output events also have `turn_id`; select by this ID to separate adjacent replies,
 even when chunks have identical send times. Input is shared context and is not
 assigned exclusively to one turn.

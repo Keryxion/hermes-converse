@@ -268,8 +268,9 @@ def test_deletion_restarts_active_turn_without_copying_removed_audio(files):
     assert events(recording.ROOT)[-1]['reason'] == 'standby'
 
 
-@pytest.mark.parametrize('failure', [None, 'replaced', 'low_space'])
-async def test_negative_is_preserved_immediately_without_report_audio(files, monkeypatch, failure):
+@pytest.mark.parametrize('burst', [False, True])
+@pytest.mark.parametrize('failure', [None, 'replaced', 'low_space', 'mute_metadata', 'cancel_prepare'])
+async def test_negative_is_preserved_immediately_without_report_audio(files, monkeypatch, failure, burst):
     f = files
     base = int(time.time() * 1000)
     cid, report_cid = 'a' * 32, 'b' * 32
@@ -278,10 +279,18 @@ async def test_negative_is_preserved_immediately_without_report_audio(files, mon
     def mic(value, t):
         item = recording._Audio(value.to_bytes(2, 'little', signed=True) * 16000)
         item.timestamp = base+t
+        item.sample_end = 16000 if value == 1000 else 32000
         assert f.write(item)
-    send('capture_started', 100, capture_id=cid, wake=True)
-    mic(1000, 1000)
-    send('endpoint', 1000, capture_id=cid)
+    send('capture_started', 100, capture_id=cid, wake=True, input_start_sample=0)
+    if burst:
+        item = recording._Audio((1000).to_bytes(2, 'little', signed=True) * 16000
+                                + (3000).to_bytes(2, 'little', signed=True) * 16000)
+        item.timestamp, item.sample_end = base+1000, 32000
+        assert f.write(item)
+    else:
+        mic(1000, 1000)
+    # The endpoint is processed after the whole burst arrived, but owns only its first half.
+    send('endpoint', 2500, capture_id=cid, input_end_sample=16000)
     send('transcript', 1001, turn_id='original', role='user', text='Background television')
     send('turn_started', 1100, turn_id='original', capture_id=cid)
     send('transcript', 1101, turn_id='original', role='assistant', text='Original reply')
@@ -289,7 +298,8 @@ async def test_negative_is_preserved_immediately_without_report_audio(files, mon
     f.write(((2000).to_bytes(2, 'little', signed=True) * 2400, base+1200))
     send('turn_finished', 1300, turn_id='original', next_action='listen')
     send('capture_started', 1600, capture_id=report_cid, wake=False)
-    mic(3000, 2500)
+    if not burst:
+        mic(3000, 2500)
     send('turn_started', 2600, turn_id='report', capture_id=report_cid)
     f.write(frame('speaking', direction='server', turn_id='report'))
     f.write(((4000).to_bytes(2, 'little', signed=True) * 2400, base+2700))
@@ -305,10 +315,32 @@ async def test_negative_is_preserved_immediately_without_report_audio(files, mon
     elif failure == 'low_space':
         from types import SimpleNamespace
         monkeypatch.setattr(recording.os, 'statvfs', lambda path: SimpleNamespace(f_bavail=1, f_frsize=1))
+    elif failure == 'mute_metadata':
+        original = recording._negative_write
+        async def mute_after_report(armed, operation, *args, **kwargs):
+            result = await original(armed, operation, *args, **kwargs)
+            if operation.__name__ == 'write' and args[0].startswith(b'{'):
+                # Every report byte is already on disk before leaving the gated write.
+                report = next((recording.ROOT / 'negative-samples').glob('.sample-*/report.json'))
+                assert report.read_bytes() == args[0]
+                await recording._short_io(recording.disarm)
+            return result
+        monkeypatch.setattr(recording, '_negative_write', mute_after_report)
+    elif failure == 'cancel_prepare':
+        from pathlib import Path
+        mkdir = Path.mkdir
+        loop, task = asyncio.get_running_loop(), asyncio.current_task()
+        def cancel_after_create(path, *args, **kwargs):
+            result = mkdir(path, *args, **kwargs)
+            if path.name.startswith('.sample-'):
+                loop.call_soon_threadsafe(task.cancel)
+            return result
+        monkeypatch.setattr(Path, 'mkdir', cancel_after_create)
     if failure:
-        with pytest.raises(OSError):
+        with pytest.raises(asyncio.CancelledError if failure == 'cancel_prepare' else OSError):
             await recording.preserve_negative(*f.negative_jobs.pop(0))
         assert not saved.exists()
+        assert not list(saved.parent.glob('.sample-*'))
         return
     await recording.preserve_negative(*f.negative_jobs.pop(0))
     metadata = json.loads((saved / 'report.json').read_text())
@@ -413,3 +445,18 @@ async def test_close_drains_already_posted_diagnostic_marker(tmp_path, monkeypat
     await recorder.wait_closed()
     rows = [json.loads(line) for line in (recording.ROOT / 'turns.jsonl').read_text().splitlines()]
     assert rows[-1]['event'] == 'false_wake'
+
+
+def test_sample_preroll_trims_audio_even_with_setup_frames_first(files):
+    files.write(frame('ready', direction='server'))
+    for value in range(4):
+        item = recording._Audio(value.to_bytes(2, 'little') * 8000)
+        item.sample_end = (value + 1) * 8000
+        item.sample_keep_from = max(0, item.sample_end - 19200)
+        files.write(item)
+    assert files.pre_roll_bytes == 38400
+    files.write(frame('capture_started', capture_id='target', input_start_sample=16000))
+    with wave.open(str(recording.ROOT / (files._stem + '.wav'))) as wav:
+        assert wav.readframes(wav.getnframes()) == b'\x02\x00' * 8000 + b'\x03\x00' * 8000
+    audio = [e for e in events(recording.ROOT) if e.get('event') == 'audio']
+    assert audio[0]['input_start_sample'] == 16000

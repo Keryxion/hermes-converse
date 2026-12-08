@@ -101,6 +101,7 @@ class NetworkMicStream:
         self._feed_lock = threading.Lock()
         self._epoch = 0
         self._read_epoch = 0
+        self.received_samples = self.read_samples = 0
         self._last_feed = time.monotonic()
         self.no_data_return = False
         # A feed after this long without audio means the client stopped and resumed sending (for
@@ -129,6 +130,7 @@ class NetworkMicStream:
                 self._byte_carry = b""
             if not buf:
                 return
+            self.received_samples += len(buf) // 2
             self._chunks.append((self._epoch, self._np.frombuffer(buf, dtype=self._np.int16).copy(),
                                  self._pending_resume, commit))
             self._pending_resume = False
@@ -143,6 +145,7 @@ class NetworkMicStream:
         """Fence already received audio so control-phase samples cannot be replayed as input."""
         with self._feed_lock:
             self._epoch += 1
+            self.read_samples = self.received_samples
             self._byte_carry = b""
             self._pending_resume = False
             self.committed = False
@@ -178,6 +181,7 @@ class NetworkMicStream:
                 if len(self._carry) >= block:
                     break
                 if self._stop.is_set():
+                    self.read_samples += len(self._carry)
                     out = np.concatenate([self._carry, np.zeros(block - len(self._carry), dtype=np.int16)])
                     self._carry = np.zeros(0, dtype=np.int16)
                     return [out]
@@ -187,6 +191,7 @@ class NetworkMicStream:
                     if remaining <= 0:
                         self.no_data_return = True
                         self._byte_carry = b""  # an abandoned half-sample cannot prefix the next stream
+                        self.read_samples += len(self._carry)
                         out = np.pad(self._carry, (0, block - len(self._carry)))
                         self._carry = np.zeros(0, dtype=np.int16)
                         return [out]
@@ -198,6 +203,7 @@ class NetworkMicStream:
         count = len(self._carry) // block
         blocks = [self._carry[i * block:(i + 1) * block] for i in range(count)]
         self._carry = self._carry[count * block:]
+        self.read_samples += count * block
         if commit_at is not None:
             self.commit_from = commit_at // block
         return blocks
@@ -206,6 +212,7 @@ class NetworkMicStream:
         """Give back samples already read, so the next read returns them first."""
         if self._read_epoch == self._epoch:
             self._carry = self._np.concatenate([samples, self._carry])
+            self.read_samples -= len(samples)
 
     def ready_blocks(self, block: int) -> list[Any]:
         """Whole *block*-sample blocks already received, without waiting for more audio."""
@@ -218,6 +225,7 @@ class NetworkMicStream:
         while len(self._carry) >= block:
             out, self._carry = self._carry[:block], self._carry[block:]
             blocks.append(out)
+        self.read_samples += len(blocks) * block
         return blocks
 
     def _drain_pending(self, block: Optional[int] = None) -> Optional[int]:
@@ -948,7 +956,9 @@ class ConverseSession:
     def _start_capture_diagnostic(self, recorder, wake):
         recorder.capture_id = uuid.uuid4().hex
         self._diagnostic_capture_id = recorder.capture_id
-        self._record_diagnostic({'type': 'capture_started', 'wake': wake})
+        self._record_diagnostic({'type': 'capture_started', 'wake': wake,
+                                 'input_start_sample': max(0, self.stream.read_samples
+                                     - sum(len(block) for block in self._pre_roll))})
 
     def report_false_wake(self, conversation_id: str, reason: str) -> str:
         """Agent tool hook: record that the wake behind the current exchange was false.
@@ -1046,7 +1056,6 @@ class ConverseSession:
             return
         self._quiet_seconds += self._block / self._input_rate  # == 0.03 s per block
         if self._quiet_seconds + 1e-6 >= self._next_quiet_at:
-            self.end_exchange()
             self.transcripts.put(QuietTick(round(self._quiet_seconds, 1)))
             self._next_quiet_at += self._quiet_interval
 
@@ -1345,7 +1354,8 @@ class ConverseSession:
                     wake, reason, self._blocks_ms(c.quiet), self._blocks_ms(c.longest_pause),
                     self._blocks_ms(c.speech_blocks))
         self._record_diagnostic({'type': 'endpoint', 'reason': reason, 'wake': wake,
-                                 'pause_ms': self._blocks_ms(c.quiet), 'speech_ms': self._blocks_ms(c.speech_blocks)})
+                                 'pause_ms': self._blocks_ms(c.quiet), 'speech_ms': self._blocks_ms(c.speech_blocks),
+                                 'input_end_sample': self.stream.read_samples})
         wav_path, volume, samples = await on_audio_thread(self._write_capture, c.frames)
         if phase is not None:
             phase.set(**{"input.audio_ms": samples * 1000 / self._input_rate})

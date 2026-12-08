@@ -45,6 +45,8 @@ set, recreating the directory when needed. Deleted audio is not copied into the 
 To flag a false wake, tell the assistant it was not being called. `report_false_wake` appends
 one marker targeting the most recent wake; a wake can only be flagged once. It remains eligible
 until another wake is granted or 30 seconds after the exchange ends, whichever comes first.
+The client's existing `state: standby` report ends a quiet exchange; quiet ticks only report
+elapsed received silence. Explicit sign-off still ends the exchange.
 
 Say “please review this” to append a review marker. `request_review` asks “What should I look at?”
 when no reason was given inline, stores the answer as the reason, and saves an empty reason if
@@ -64,12 +66,16 @@ The source recordings still follow ordinary retention; review markers do not ret
 
 False-wake reports immediately preserve the targeted wake's pre-roll and microphone capture,
 plus only its assistant reply, in `negative-samples/<capture_id>/`. The report turn's audio is
-excluded. A report targeting its own turn does not create a negative sample. Each saved folder
+excluded. Clips use the capture's consumed input sample range, including its pre-roll, rather
+than endpoint receipt time, so a burst spanning captures cannot include the later report.
+Sources without sample boundaries are not archived. A report targeting its own turn does not
+create a negative sample. Each saved folder
 contains `microphone.wav`, available `reply-<part>.wav` files and `report.json` with original turn
 and marker details. A temporary folder is renamed only after all audio and metadata are complete.
 These saved captures survive source-recording retention until explicitly deleted. Preservation
 runs as a cooperative task: timelines stream in bounded read batches and audio is copied in
-bounded chunks outside the process-wide recorder write lock. Other sessions continue recording.
+bounded chunks outside the process-wide recorder write lock. Other sessions continue recording;
+reconnect settlement drains the source writer without waiting for sample preservation.
 Each source WAV must match its recorded device/inode identity; a replaced WAV is refused.
 Creation and each copy chunk respect the existing free-space reserve. Mute stops pending
 preservation before publication; incomplete temporary folders are removed.

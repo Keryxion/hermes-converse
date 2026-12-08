@@ -816,6 +816,8 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
                         session.set_endpointing(on if isinstance(on, bool) else None,
                                                 commit=frame.get("commit") is True)
                     if frame.get("type") == "state":
+                        if frame.get("state") == "standby":
+                            session.end_exchange()
                         # Leaving `speaking` for a turn: its audio has played or been discarded.
                         if isinstance(frame.get("turn_id"), str) and frame.get("state") != "speaking":
                             session.playback_ended(frame["turn_id"])
@@ -1124,7 +1126,7 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
                 task.cancel()
         fence.cancel()
         await asyncio.gather(*([] if pump is None else [pump]), *([] if detached else [driver]),
-                             *wake_tasks, fence, recording.wait_closed(),
+                             *wake_tasks, fence, recording.wait_closed(wait_for_samples=False),
                              return_exceptions=True)
         if arbitrator is not None:
             with contextlib.suppress(Exception):

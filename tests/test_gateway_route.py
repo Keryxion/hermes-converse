@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 
 import pytest
 
@@ -347,3 +348,73 @@ async def test_detached_completion_keeps_full_normalized_turn_log(tmp_path, monk
         assert rows[0]['reply'] == 'Before the client disconnects. buffered during detach. After.'
         assert rows[0]['capture_id']
         assert len(list(recording.ROOT.glob('input-*.jsonl'))) == 1
+
+
+async def test_client_standby_report_starts_wake_deadline(monkeypatch):
+    fake = _patch(monkeypatch)
+    harness = Harness(fake)
+    async with harness as client:
+        ws, _ = await _connect(client)
+        session = next(iter(harness.route.hub._attachments.values())).session
+        session._wake_capture = {'capture_id': 'a' * 32, 'claim_id': 'wake'}
+        session.set_quiet_interval(.03)
+        session._account_received_silence()
+        assert session._wake_report_deadline is None
+        reported = asyncio.Event()
+        end_exchange = session.end_exchange
+        def observe_standby():
+            end_exchange()
+            reported.set()
+        monkeypatch.setattr(session, 'end_exchange', observe_standby)
+        await ws.send_json({'type': 'state', 'state': 'standby'})
+        async with asyncio.timeout(3):
+            while session._wake_report_deadline is None:
+                await asyncio.sleep(.01)
+        deadline = session._wake_report_deadline
+        assert 29 < deadline - time.monotonic() <= 30
+        reported.clear()
+        await ws.send_json({'type': 'state', 'state': 'standby'})
+        await asyncio.wait_for(reported.wait(), 3)
+        assert session._wake_report_deadline == deadline
+        await ws.close()
+
+
+async def test_reconnect_does_not_wait_for_sample_preservation(tmp_path, monkeypatch):
+    from hermes_converse import _server_recording as recording
+    from tests.test_recording_privacy import configure
+    configure(monkeypatch, tmp_path)
+    fake = _patch(monkeypatch)
+    fake.hang = True
+    started, release = asyncio.Event(), asyncio.Event()
+    async def paused_preservation(self, *args):
+        started.set()
+        await release.wait()
+    monkeypatch.setattr(recording.ServerRecording, '_preserve', paused_preservation)
+    harness = Harness(fake, device_store=DeviceStore(tmp_path / 'devices.db'))
+    async with harness as client:
+        ws, _ = await _connect(client)
+        for chunk in _speech_then_silence_pcm():
+            await ws.send_bytes(chunk)
+        async with asyncio.timeout(5):
+            while not fake.turns:
+                await asyncio.sleep(.01)
+        session = next(iter(harness.route.hub._attachments.values())).session
+        recorder = next(iter(session._diagnostic_recordings))
+        recorder.diagnostic({'type': 'false_wake', 'capture_id': 'a' * 32,
+                             'claim_id': 'wake', 'turn_id': 'report'})
+        try:
+            await asyncio.wait_for(started.wait(), 3)
+            await ws.close()
+            async with asyncio.timeout(3):
+                while not harness.route.hub.detached:
+                    await asyncio.sleep(.01)
+            replacement, ready = await _connect(client)
+            assert ready['type'] == 'ready'
+            assert next(iter(harness.route.hub._attachments.values())).session is session
+            assert not release.is_set()
+        finally:
+            release.set()
+            fake.hang = False
+            await recorder.wait_closed()
+        await replacement.send_json({'stop': True})
+        await replacement.close()

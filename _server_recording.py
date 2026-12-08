@@ -277,7 +277,9 @@ class _Files:
         if not chunk:
             return True
         wav = self._audio_file('input')
+        sample_end = getattr(item, 'sample_end', None)
         self.event('audio', direction='input', received_unix_ms=getattr(item, 'timestamp', None),
+                   input_start_sample=sample_end - len(chunk) // 2 if sample_end is not None else None,
                    offset_samples=self.bytes // 2, samples=len(chunk) // 2)
         rate = self.session._input_rate
         # Bound each write and recheck the recording gate between chunks.
@@ -318,6 +320,7 @@ class _ConversationFiles(_Files):
         super().__init__(session)
         self.pre_roll = deque()
         self.pre_roll_bytes = 0
+        self.pre_roll_sample_from = None
         self.deadline = None
         self.captures = set()
         self.turns = set()
@@ -355,9 +358,42 @@ class _ConversationFiles(_Files):
         self.pre_roll.append((timestamp, item))
         if isinstance(item, bytes):
             self.pre_roll_bytes += len(item)
-        self._trim_pre_roll(now)
+        self._trim_pre_roll(now, getattr(item, 'sample_keep_from', None))
 
-    def _trim_pre_roll(self, now):
+    def _trim_pre_roll(self, now, sample_from=None):
+        if isinstance(sample_from, int):
+            self.pre_roll_sample_from = sample_from
+        if self.pre_roll_sample_from is not None:
+            # Unconsumed samples in a network burst may precede the delayed onset diagnostic.
+            # Keep that backlog (bounded by MAX_PCM_BYTES), plus the ordinary pre-roll.
+            retained = deque()
+            for timestamp, old in self.pre_roll:
+                end = getattr(old, 'sample_end', None)
+                if isinstance(end, int):
+                    trim = min(len(old), max(0, self.pre_roll_sample_from - (end - len(old) // 2)) * 2)
+                    if trim == len(old):
+                        continue
+                    if trim:
+                        keep = _Audio(old[trim:])
+                        keep.timestamp, keep.sample_end = timestamp, end
+                        old = keep
+                elif timestamp < now - PRE_ROLL_SECONDS * 1000:
+                    continue
+                retained.append((timestamp, old))
+            self.pre_roll = retained
+            self.pre_roll_bytes = sum(len(old) for _, old in retained if isinstance(old, bytes))
+            while self.pre_roll and (len(self.pre_roll) > QUEUE_SIZE or self.pre_roll_bytes > MAX_PCM_BYTES):
+                timestamp, old = self.pre_roll.popleft()
+                if isinstance(old, bytes):
+                    excess = self.pre_roll_bytes - MAX_PCM_BYTES
+                    self.pre_roll_bytes -= len(old)
+                    if 0 < excess < len(old) and len(self.pre_roll) < QUEUE_SIZE:
+                        keep = _Audio(old[(excess + 1) // 2 * 2:])
+                        keep.timestamp, keep.sample_end = timestamp, getattr(old, 'sample_end', None)
+                        self.pre_roll.appendleft((timestamp, keep))
+                        self.pre_roll_bytes += len(keep)
+            return
+
         limit = int(self.session._input_rate * 2 * PRE_ROLL_SECONDS)
         while self.pre_roll and (len(self.pre_roll) > QUEUE_SIZE
                                  or self.pre_roll[0][0] < now - PRE_ROLL_SECONDS * 1000
@@ -369,6 +405,7 @@ class _ConversationFiles(_Files):
                     # Trim by complete samples, keeping the packet's original receipt timestamp.
                     keep = _Audio(old[(excess + 1) // 2 * 2:])
                     keep.timestamp = old.timestamp
+                    keep.sample_end = getattr(old, 'sample_end', None)
                     self.pre_roll.appendleft((timestamp, keep))
                     self.pre_roll_bytes -= len(old) - len(keep)
                     break
@@ -387,6 +424,7 @@ class _ConversationFiles(_Files):
         _Files.__init__(self, self.session)
         self.pre_roll.clear()
         self.pre_roll_bytes = 0
+        self.pre_roll_sample_from = None
         self.captures.clear()
         self.turns.clear()
         self.draining.clear()
@@ -426,7 +464,7 @@ class _ConversationFiles(_Files):
                 if isinstance(item, bytes) or (isinstance(item, dict) and not tid):
                     self._buffer(item)
                 return True
-            self._trim_pre_roll(int(time.time() * 1000))
+            self._trim_pre_roll(int(time.time() * 1000), frame.get('input_start_sample'))
             self.start_ms = min([int(time.time() * 1000),
                                  *(t - len(data) * 500 // self.session._input_rate
                                    if isinstance(data, bytes) else t for t, data in self.pre_roll)])
@@ -443,6 +481,7 @@ class _ConversationFiles(_Files):
                     return False
             self.pre_roll.clear()
             self.pre_roll_bytes = 0
+        self.pre_roll_sample_from = None
         if kind == 'speaking' and tid:
             self.output_turn_id = tid
         if not super().write(item):
@@ -622,20 +661,21 @@ async def preserve_negative(marker, source_stem, pending, armed=lambda: True):
         return
     first = timestamp(claim or started) - 1200
     last = timestamp(endpoint) if endpoint else (target or {}).get('user_end_ms', timestamp(started))
+    capture_first = started['frame'].get('input_start_sample')
+    capture_last = endpoint['frame'].get('input_end_sample') if endpoint else None
+    if not isinstance(capture_first, int) or not isinstance(capture_last, int) or capture_last <= capture_first:
+        return  # Never infer capture ownership from receipt time of an entire network burst.
     directory = ROOT / 'negative-samples'
     destination = directory / cid
+    temp = directory / ('.sample-' + uuid.uuid4().hex)
     def prepare():
         directory.mkdir(mode=0o700, exist_ok=True)
         if directory.is_symlink():
             raise OSError('negative-samples is a symlink')
         if destination.exists():
-            return None
-        temp = directory / ('.sample-' + uuid.uuid4().hex)
+            return False
         temp.mkdir(mode=0o700)
-        return temp
-    temp = await _negative_write(armed, prepare)
-    if temp is None:
-        return
+        return True
     def open_input(name, direction, identity):
         fd = os.open(ROOT / (name + ('.wav' if direction == 'input' else '-output.wav')),
                      os.O_RDONLY | os.O_NOFOLLOW)
@@ -677,9 +717,13 @@ async def preserve_negative(marker, source_stem, pending, armed=lambda: True):
                 wav = incoming[1]
                 rate = wav.getframerate()
                 count, offset = event['samples'], event['offset_samples']
-                begin = timestamp(event) - count * 1000 / rate
-                lo = max(0, round((first - begin) * rate / 1000)) if direction == 'input' else 0
-                hi = min(count, round((last - begin) * rate / 1000)) if direction == 'input' else count
+                if direction == 'input':
+                    stream_start = event.get('input_start_sample')
+                    if not isinstance(stream_start, int):
+                        raise OSError('source audio has no recorded sample boundary')
+                    lo, hi = max(0, capture_first - stream_start), min(count, capture_last - stream_start)
+                else:
+                    lo, hi = 0, count
                 hi = min(hi, wav.getnframes() - offset)
                 while hi > lo:
                     amount = min(hi - lo, 32768)
@@ -698,6 +742,8 @@ async def preserve_negative(marker, source_stem, pending, armed=lambda: True):
             await _short_io(close_wave, outgoing)
             await _short_io(close_wave, incoming)
     try:
+        if not await _negative_write(armed, prepare):
+            return
         if not await audio(stem, 'input', 'microphone.wav'):
             return
         replies = []
@@ -707,16 +753,17 @@ async def preserve_negative(marker, source_stem, pending, armed=lambda: True):
                 replies.append(filename)
         report = {'marker': marker, 'turn': target, 'source_recording': stem,
                   'captured_unix_ms': timestamp(started), 'start_ms': first, 'end_ms': last,
+                  'input_start_sample': capture_first, 'input_end_sample': capture_last,
                   'microphone': 'microphone.wav', 'replies': replies}
         data = json.dumps(report).encode()
         fd = await _negative_write(armed, os.open, temp / 'report.json',
                                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        handle = os.fdopen(fd, 'wb')
+        handle = os.fdopen(fd, 'wb', buffering=0)
         try:
             for start in range(0, len(data), 65536):
                 chunk = data[start:start+65536]
-                await _negative_write(armed, handle.write, chunk, size=len(chunk))
-            await _short_io(handle.flush)
+                if await _negative_write(armed, handle.write, chunk, size=len(chunk)) != len(chunk):
+                    raise OSError('incomplete negative report write')
         finally:
             await _short_io(handle.close)
         await _negative_write(armed, os.rename, temp, destination)
@@ -911,7 +958,13 @@ class ServerRecording:
         self.frame(frame, direction='diagnostic')
 
     def audio(self, data):
-        self._record(_Audio(data[:MAX_PCM_BYTES]))
+        item = _Audio(data[:MAX_PCM_BYTES])
+        stream = getattr(self._session, 'stream', None)
+        item.sample_end = getattr(stream, 'received_samples', None)
+        if item.sample_end is not None:
+            item.sample_keep_from = max(0, stream.read_samples - int(self._session._input_rate * PRE_ROLL_SECONDS))
+            item.sample_end -= (len(data) - len(item)) // 2
+        self._record(item)
 
     def output_audio(self, data):
         self._record((data, int(time.time() * 1000)))
@@ -935,9 +988,11 @@ class ServerRecording:
         # Drain diagnostics already posted from tool/audio threads before the close sentinel.
         self._loop.call_soon_threadsafe(finish)
 
-    async def wait_closed(self):
+    async def wait_closed(self, *, wait_for_samples=True):
         if self._task is not None:
             await asyncio.shield(self._task)
+        if not wait_for_samples:
+            return
         while self._preservations:
             await asyncio.gather(*tuple(self._preservations), return_exceptions=True)
 
