@@ -52,18 +52,25 @@ there is no answer within 20 seconds. A review request does not request standby 
 
 `turns.jsonl` is the append-only index of completed turns and report markers. Each turn line
 includes its session, conversation and device, timestamps, transcript, reply text, recording name, capture/turn
-IDs and microphone/reply file pointers. Markers identify the target capture and reporting turn.
+IDs and microphone/reply file pointers. Pending summaries survive reconnects; `recordings` lists
+all source sets for a split reply. Markers identify the target capture and reporting turn.
 At 16 MiB the index is compacted atomically to its newest complete lines (about 8 MiB).
-The source recordings still follow ordinary retention; markers do not retain audio indefinitely.
+The turn log has no age-based expiry: its transcript and reply copies can outlive seven days
+even when no clips have been exported.
+The source recordings still follow ordinary retention; review markers do not retain audio.
 
-The debugger shows markers and creates files only when **Export audio** is selected.
-Negative exports in `negative-samples/` include only the targeted wake's pre-roll and microphone
-audio, plus that turn's reply. The report turn is excluded; if the report itself is the wake's
-only turn, there is no eligible negative audio. Review exports in `to-review/` include about
-the preceding five minutes of turns from the same conversation; the request turn may be included.
-Exports are ZIPs containing per-turn WAV clips and `manifest.json`, written by temporary file
-and atomic rename. They remain until explicitly deleted. Regrouping at export time does not
-change the original recordings or marker log.
+False-wake reports immediately preserve the targeted wake's pre-roll and microphone capture,
+plus only its assistant reply, in `negative-samples/<capture_id>/`. The report turn's audio is
+excluded. A report targeting its own turn does not create a negative sample. Each saved folder
+contains `microphone.wav`, available `reply-<part>.wav` files and `report.json` with original turn
+and marker details. A temporary folder is renamed only after all audio and metadata are complete.
+These saved captures survive source-recording retention until explicitly deleted.
+
+Review requests remain marker-only. The debugger's **Export audio** selects about the preceding
+five minutes of turns from the same conversation, including the request turn when present.
+It includes reply portions within the window from every reconnect source set. Review exports are
+ZIPs of per-turn WAV clips and `manifest.json`, published atomically in `to-review/` and retained
+until explicitly deleted. Changing export windows does not change the original recordings or log.
 
 Recording is off by default. Enable it with the consent of people whose audio and text may
 be captured. Server mute closes and permanently disarms recording for the process; a restart
@@ -73,9 +80,10 @@ Files are local, owned by the service user (directory 0700, files 0600). Retain 
 sets, kept for wake-word training; opening a new set replaces the oldest inactive set. If all
 sets are active, under 1 GiB of disk is free (nothing is evicted then), or the bounded writer
 queue fills, recording stops accepting data. Files older than 7 days are removed on startup,
-hourly and when opening a set, except while in use. Household audio and transcripts therefore
-stay in working recordings for up to a week; exported training/review clips remain until deleted. A set is typically 1-3 MB, so a full directory uses about
-1-3 GB. With the service stopped, remove retained files manually. Audio is not uploaded.
+hourly and when opening a set, except while in use. This seven-day limit applies to the source
+sets, including their transcripts. The separate turn log is size-bounded with no age expiry;
+exported training/review clips remain until deleted. A source set is typically 1-3 MB, so a full
+directory uses about 1-3 GB. With the service stopped, remove retained files manually. Audio is not uploaded.
 
 Diagnostics also include each wake election's candidates, reported confidence/volume/time,
 winner and deciding ranking input; per-block VAD probability, gain, energy threshold,

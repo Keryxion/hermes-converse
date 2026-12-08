@@ -258,7 +258,10 @@ def make_handlers(hub: Any) -> dict[str, Callable[..., Any]]:
                         session.playback_until = float('inf')
                         turn.on_delta(Aside("What should I look at?\n"))
                     else:
-                        return ""
+                        session.playback_until = float('inf')
+                        hub.publish(attachment.conversation_id, "What should I look at?",
+                                    f"review:{uuid.uuid4().hex}", expires_at=time.time() + REVIEW_REASON_TIMEOUT,
+                                    transient=True, next_action="listen")
                     async with asyncio.timeout(REVIEW_REASON_TIMEOUT):
                         return await answer
                 except TimeoutError:

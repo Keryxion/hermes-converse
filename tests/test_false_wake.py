@@ -154,7 +154,7 @@ async def test_report_after_exchange_ends_and_recording_closes(den, tmp_path, mo
     marker = next(row for row in rows if row['event'] == 'false_wake')
     assert marker['capture_id'] == report['capture_id']
     assert marker['recording'] in {path.stem for path in recording.ROOT.glob('input-*.jsonl')}
-    assert not (recording.ROOT / 'negative-samples').exists()
+    assert (recording.ROOT / 'negative-samples' / report['capture_id'] / 'microphone.wav').exists()
 
 
 
@@ -197,8 +197,9 @@ async def test_quiet_end_starts_deadline_without_extending_it(den, tmp_path, mon
         await recorder.wait_closed()
 
 
+@pytest.mark.parametrize('server_started', [False, True])
 @pytest.mark.parametrize('inline,answer', [('reply cut off', None), ('', 'it misheard me'), ('', None)])
-async def test_review_request_appends_marker_and_collects_reason(den, tmp_path, monkeypatch, inline, answer):
+async def test_review_request_appends_marker_and_collects_reason(den, tmp_path, monkeypatch, inline, answer, server_started):
     configure(monkeypatch, tmp_path)
     monkeypatch.setattr('hermes_converse.voice_tools.REVIEW_REASON_TIMEOUT', .01)
     recorder = recording.ServerRecording(den.session)
@@ -208,6 +209,14 @@ async def test_review_request_appends_marker_and_collects_reason(den, tmp_path, 
         if answer is not None:
             den.session.answer_hook(answer)
     den.turn.on_delta = question
+    if server_started:
+        den.hub.gateway._turns.clear()
+        den.hub.gateway._server_turns['den'] = den.turn
+        def publish(conversation_id, text, event_id, **kwargs):
+            assert kwargs['transient'] and kwargs['next_action'] == 'listen'
+            question(text)
+            return 'accepted'
+        monkeypatch.setattr(den.hub, 'publish', publish)
     den.session.start()
     try:
         await heard(den.session, recorder.audio)

@@ -266,3 +266,76 @@ def test_deletion_restarts_active_turn_without_copying_removed_audio(files):
         assert wav.readframes(1000) == b'\x02\x00' * 160
     finish(files, 't1')
     assert events(recording.ROOT)[-1]['reason'] == 'standby'
+
+
+def test_negative_is_preserved_immediately_without_report_audio(files, monkeypatch):
+    f = files
+    base = int(time.time() * 1000)
+    cid, report_cid = 'a' * 32, 'b' * 32
+    def send(kind, t, **fields):
+        assert f.write({'event': 'diagnostic', 'received_unix_ms': base+t, 'frame': {'type': kind, **fields}})
+    def mic(value, t):
+        item = recording._Audio(value.to_bytes(2, 'little', signed=True) * 16000)
+        item.timestamp = base+t
+        assert f.write(item)
+    send('capture_started', 100, capture_id=cid, wake=True)
+    mic(1000, 1000)
+    send('endpoint', 1000, capture_id=cid)
+    send('transcript', 1001, turn_id='original', role='user', text='Background television')
+    send('turn_started', 1100, turn_id='original', capture_id=cid)
+    send('transcript', 1101, turn_id='original', role='assistant', text='Original reply')
+    f.write(frame('speaking', direction='server', turn_id='original'))
+    f.write(((2000).to_bytes(2, 'little', signed=True) * 2400, base+1200))
+    send('turn_finished', 1300, turn_id='original', next_action='listen')
+    send('capture_started', 1600, capture_id=report_cid, wake=False)
+    mic(3000, 2500)
+    send('turn_started', 2600, turn_id='report', capture_id=report_cid)
+    f.write(frame('speaking', direction='server', turn_id='report'))
+    f.write(((4000).to_bytes(2, 'little', signed=True) * 2400, base+2700))
+    send('false_wake', 2800, capture_id=cid, turn_id='report', claim_id='w1', reason='television')
+    saved = recording.ROOT / 'negative-samples' / cid
+    metadata = json.loads((saved / 'report.json').read_text())
+    with wave.open(str(saved / 'microphone.wav'), 'rb') as wav:
+        assert wav.readframes(wav.getnframes()) == (1000).to_bytes(2, 'little', signed=True) * 16000
+    with wave.open(str(saved / metadata['replies'][0]), 'rb') as wav:
+        assert wav.readframes(wav.getnframes()) == (2000).to_bytes(2, 'little', signed=True) * 2400
+    assert metadata['turn']['transcript'] == 'Background television'
+    assert metadata['turn']['turn_id'] == 'original'
+    f.finish('disconnected')
+    monkeypatch.setattr(recording, 'MAX_AGE_SECONDS', -1)
+    recording._cleanup()
+    assert not list(recording.ROOT.glob('input-*.jsonl'))
+    assert (saved / 'microphone.wav').exists()
+
+
+def test_reconnect_preserves_pending_turn_summary(files):
+    first = files
+    cid = 'a' * 32
+    capture(first, cid)
+    first.write(frame('transcript', turn_id='ongoing', role='user', text='Keep this whole request'))
+    start(first, 'ongoing', cid)
+    first.write(frame('transcript', turn_id='ongoing', role='assistant', text='Before reconnect. '))
+    original_stem = first._stem
+    first.finish('disconnected')
+    resumed = recording._ConversationFiles(first.session)
+    try:
+        resumed.write(frame('turn_started', turn_id='ongoing', capture_id=None, source='resume'))
+        resumed.write(frame('transcript', turn_id='ongoing', role='assistant', text='After reconnect.'))
+        finish(resumed, 'ongoing')
+        rows = [json.loads(line) for line in (recording.ROOT / 'turns.jsonl').read_text().splitlines()]
+        turn = next(row for row in rows if row['event'] == 'turn')
+        assert turn['capture_id'] == cid
+        assert turn['transcript'] == 'Keep this whole request'
+        assert turn['reply'] == 'Before reconnect. After reconnect.'
+        assert turn['recording'] == original_stem
+        assert len(turn['recordings']) == 2
+    finally:
+        resumed.finish('shutdown')
+
+
+def test_reporting_turn_cannot_be_saved_as_its_own_negative(files):
+    cid = 'a' * 32
+    capture(files, cid)
+    start(files, 'report', cid)
+    files.write(frame('false_wake', capture_id=cid, turn_id='report', claim_id='w1'))
+    assert not (recording.ROOT / 'negative-samples' / cid).exists()

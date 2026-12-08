@@ -7,6 +7,8 @@ import json
 import logging
 import math
 import os
+import re
+import shutil
 from pathlib import Path
 import stat
 import struct
@@ -328,7 +330,8 @@ class _ConversationFiles(_Files):
         self.capture_files = {}  # bounded by the closed-capture history, plus active captures
         self.capture_times = {}
         self.capture_ends = {}
-        self.turn_rows = {}
+        # The session survives socket reconnects. Keep unfinished rows with it until completion.
+        self.turn_rows = session.__dict__.setdefault('_recording_turn_rows', {})
         self.wake_deadline = None
         self.capture_failure = None
         self.active = False
@@ -497,8 +500,14 @@ class _ConversationFiles(_Files):
             self.capture_ends[frame.get('capture_id')] = timestamp
         if kind in ('false_wake', 'review_requested'):
             cid = frame.get('capture_id')
-            append_turn_log({'event': kind, 'unix_ms': timestamp, 'session_id': self.session.session_id,
-                             'recording': self.capture_files.get(cid, self._stem), **frame})
+            marker = {'event': kind, 'unix_ms': timestamp, 'session_id': self.session.session_id,
+                      'recording': self.capture_files.get(cid, self._stem), **frame}
+            append_turn_log(marker)
+            if kind == 'false_wake':
+                try:
+                    preserve_negative(marker, self.capture_files.get(cid), self.turn_rows)
+                except OSError:
+                    log.warning('could not preserve negative capture=%s', cid, exc_info=True)
             return
         if tid is None or kind not in ('transcript', 'turn_started', 'turn_finished'):
             return
@@ -514,14 +523,130 @@ class _ConversationFiles(_Files):
                 row['reply'] += frame.get('text', '')
         elif kind == 'turn_started':
             cid = frame.get('capture_id')
-            row.update(capture_id=cid, recording=self._stem,
-                       start_ms=self.capture_times.get(cid, timestamp) - 1200,
-                       user_end_ms=self.capture_ends.get(cid, timestamp),
-                       microphone=self._stem + '.wav', reply_audio=self._stem + '-output.wav')
+            sources = row.setdefault('recordings', [])
+            if self._stem not in sources:
+                sources.append(self._stem)
+            if 'recording' not in row or (cid is not None and row.get('capture_id') is None):
+                # The old writer may drain its original start after the new writer's resume.
+                if cid is not None:
+                    sources.remove(self._stem)
+                    sources.insert(0, self._stem)
+                row.update(capture_id=cid, recording=self._stem,
+                           start_ms=self.capture_times.get(cid, timestamp) - 1200,
+                           user_end_ms=self.capture_ends.get(cid, timestamp),
+                           microphone=self._stem + '.wav', reply_audio=self._stem + '-output.wav')
         elif kind == 'turn_finished':
             row.update(end_ms=timestamp, outcome=frame.get('outcome'))
             append_turn_log(row)
             self.turn_rows.pop(tid, None)
+
+
+def preserve_negative(marker, source_stem, pending):
+    """Save only the target wake and its reply. Never retain the spoken report as a negative."""
+    cid = marker['capture_id']
+    if not re.fullmatch(r'[a-f0-9]{32}', cid):
+        return
+    rows = list(pending.values())
+    path = ROOT / 'turns.jsonl'
+    if not path.is_symlink() and path.exists():
+        for line in path.read_text().splitlines():
+            with suppress(ValueError):
+                row = json.loads(line)
+                if isinstance(row, dict) and row.get('event') == 'turn':
+                    rows.append(row)
+    target = next((r for r in reversed(rows) if r.get('capture_id') == cid), None)
+    if target is not None and target.get('turn_id') == marker.get('turn_id'):
+        return
+    stem = target['recording'] if target else source_stem
+    if not stem or not re.fullmatch(r'input-[a-f0-9]{32}', stem):
+        return
+    def events(name):
+        if not re.fullmatch(r'input-[a-f0-9]{32}', name):
+            raise OSError('invalid source recording')
+        fd = os.open(ROOT / (name + '.jsonl'), os.O_RDONLY | os.O_NOFOLLOW)
+        result = []
+        with os.fdopen(fd) as source:
+            for line in source:
+                with suppress(ValueError):
+                    value = json.loads(line)
+                    if isinstance(value, dict):
+                        result.append(value)
+        return result
+    source = events(stem)
+    def timestamp(e):
+        return e.get('received_unix_ms', e.get('unix_ms', 0))
+    captures = [e for e in source if e.get('event') == 'diagnostic'
+                and e.get('frame', {}).get('capture_id') == cid]
+    started = next((e for e in captures if e['frame'].get('type') == 'capture_started'), None)
+    if started is None:
+        return
+    target_turn = next((e['frame'].get('turn_id') for e in captures
+                        if e['frame'].get('type') == 'turn_started'), None)
+    if target_turn is not None and target_turn == marker.get('turn_id'):
+        return
+    claim = next((e for e in source if e.get('event') == 'client' and e.get('frame', {}).get('type') == 'wake'
+                  and e['frame'].get('claim_id') == marker.get('claim_id')), started)
+    endpoint = next((e for e in captures if e['frame'].get('type') == 'endpoint'), None)
+    first = timestamp(claim) - 1200
+    last = timestamp(endpoint) if endpoint else (target or {}).get('user_end_ms', timestamp(started))
+    directory = ROOT / 'negative-samples'
+    directory.mkdir(mode=0o700, exist_ok=True)
+    if directory.is_symlink():
+        raise OSError('negative-samples is a symlink')
+    destination = directory / cid
+    if destination.exists():
+        return
+    temp = directory / ('.sample-' + uuid.uuid4().hex)
+    temp.mkdir(mode=0o700)
+    def audio(name, timeline, direction, filename):
+        suffix = '.wav' if direction == 'input' else '-output.wav'
+        selected = [e for e in timeline if e.get('event') == 'audio' and e.get('direction') == direction
+                    and ((timestamp(e) >= first) if direction == 'input'
+                         else target_turn is not None and e.get('turn_id') == target_turn)]
+        if not selected:
+            return False
+        fd = os.open(ROOT / (name + suffix), os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, 'rb') as incoming, wave.open(incoming, 'rb') as wav:
+            rate = wav.getframerate()
+            output = bytearray()
+            for event in selected:
+                offset, count = event['offset_samples'], event['samples']
+                if direction == 'input':
+                    begin = timestamp(event) - count * 1000 / rate
+                    lo = max(0, round((first - begin) * rate / 1000))
+                    hi = min(count, round((last - begin) * rate / 1000))
+                else:
+                    lo, hi = 0, count
+                if hi <= lo or offset + lo >= wav.getnframes():
+                    continue
+                wav.setpos(offset + lo)
+                output.extend(wav.readframes(hi - lo))
+        if not output:
+            return False
+        with (temp / filename).open('xb') as handle:
+            os.chmod(temp / filename, 0o600)
+            with wave.open(handle, 'wb') as wav:
+                wav.setnchannels(1); wav.setsampwidth(2); wav.setframerate(rate)
+                wav.writeframes(output)
+        return True
+    try:
+        if not audio(stem, source, 'input', 'microphone.wav'):
+            return
+        replies = []
+        for i, name in enumerate((target or {}).get('recordings', [stem])):
+            filename = f'reply-{i}.wav'
+            if audio(name, source if name == stem else events(name), 'output', filename):
+                replies.append(filename)
+        report = {'marker': marker, 'turn': target, 'source_recording': stem,
+                  'captured_unix_ms': timestamp(started), 'start_ms': first, 'end_ms': last,
+                  'microphone': 'microphone.wav', 'replies': replies}
+        with (temp / 'report.json').open('x') as handle:
+            os.chmod(temp / 'report.json', 0o600)
+            json.dump(report, handle)
+        os.rename(temp, destination)  # Publish the complete capture, never partial metadata.
+    finally:
+        if temp.exists():
+            shutil.rmtree(temp)
 
 
 TURN_LOG_MAX_BYTES = 16 * 1024 * 1024

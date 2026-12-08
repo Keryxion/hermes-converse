@@ -36,12 +36,13 @@ on the next event, with reason `files_replaced`; removed audio is never copied b
 
 `turns.jsonl` appends one `event: "turn"` line per completed turn: session/conversation/device,
 `turn_id`, `capture_id`, `start_ms`, `user_end_ms`, `end_ms`, `transcript`, `reply`,
-`recording`, `microphone` and `reply_audio` file pointers. `false_wake` and
-`review_requested` markers carry their diagnostic fields plus `unix_ms`, `session_id`
-and source `recording`. At 16 MiB, atomically retain the newest complete lines
-(about 8 MiB). Markers do not extend source-audio retention. Export selects the targeted
-wake and reply (excluding its report turn) into `negative-samples/`, or the preceding
-five minutes of conversation turns into `to-review/`, as ZIPs of WAV clips and a manifest.
+`recording`, `recordings` (all reconnect sources), `microphone` and `reply_audio` pointers.
+Report markers carry diagnostic fields plus `unix_ms`, `session_id` and source `recording`.
+At 16 MiB, atomically keep the newest complete lines (about 8 MiB); there is no age expiry.
+False-wake reports immediately preserve the targeted wake and reply, excluding its report turn,
+in `negative-samples/<capture_id>/` as microphone/reply WAVs and `report.json`, until deleted.
+Review markers do not retain audio: export the preceding five minutes of conversation turns
+into `to-review/` as ZIPs of WAV clips and a manifest while source recordings remain available.
 
 ## Events and ownership
 
@@ -67,7 +68,7 @@ Local diagnostic frames describe boundaries explicitly:
 | `stt_completed` | `capture_id`, `text`, `text_chars`: transcription result, possibly empty. |
 | `capture_finished` | `capture_id`, `outcome`: `request`, `answer`, `empty`, or `abandoned`. A request awaits its owning turn. |
 | `capture_abandoned` | `capture_id`, `reason`: capture raised or was cancelled. |
-| `false_wake` | `capture_id`, `claim_id`, `wake_word`, `turn_id`, `device_name`, `conversation_id`, `reason`: marks the latest wake for negative export, at most once per wake, until the next granted wake or 30 seconds after exchange end (whichever comes first). Find its capture/audio by `capture_id` across timelines; exclude the reporting `turn_id` from negative exports. |
+| `false_wake` | `capture_id`, `claim_id`, `wake_word`, `turn_id`, `device_name`, `conversation_id`, `reason`: marks and preserves the latest eligible wake, at most once per wake, until the next granted wake or 30 seconds after exchange end (whichever comes first). Find its capture/audio by `capture_id` across timelines; exclude the reporting `turn_id` from the saved capture. |
 | `review_requested` | `capture_id`, `turn_id`, `device_name`, `conversation_id`, `reason`: marks a review request; `reason` is supplied inline, collected by one short question, or empty after no answer. A marker does not change standby or create exported files. |
 | `turn_started` | `turn_id`, `capture_id` (nullable), `source`: `speech`, `server`, or `resume`. Join capture to turn by ID, never proximity. |
 | `turn_finished` | `turn_id`, `outcome`, `next_action`, `playback_pending`: generation/sending ended; playback may continue. |
