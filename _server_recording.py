@@ -575,8 +575,11 @@ def preserve_negative(marker, source_stem, pending):
     source = events(stem)
     def timestamp(e):
         return e.get('received_unix_ms', e.get('unix_ms', 0))
+    def details(e):
+        value = e.get('frame')
+        return value if isinstance(value, dict) else {}
     captures = [e for e in source if e.get('event') == 'diagnostic'
-                and e.get('frame', {}).get('capture_id') == cid]
+                and details(e).get('capture_id') == cid]
     started = next((e for e in captures if e['frame'].get('type') == 'capture_started'), None)
     if started is None:
         return
@@ -584,7 +587,7 @@ def preserve_negative(marker, source_stem, pending):
                         if e['frame'].get('type') == 'turn_started'), None)
     if target_turn is not None and target_turn == marker.get('turn_id'):
         return
-    claim = next((e for e in source if e.get('event') == 'client' and e.get('frame', {}).get('type') == 'wake'
+    claim = next((e for e in source if e.get('event') == 'client' and details(e).get('type') == 'wake'
                   and e['frame'].get('claim_id') == marker.get('claim_id')), started)
     endpoint = next((e for e in captures if e['frame'].get('type') == 'endpoint'), None)
     first = timestamp(claim) - 1200
