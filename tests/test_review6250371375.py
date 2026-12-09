@@ -3,7 +3,7 @@ import asyncio
 from types import SimpleNamespace
 import pytest
 from aiohttp import web
-from hermes_converse import loop as cl
+from hermes_converse import loop as cl, route
 from hermes_converse.catchup import Relay
 from tests.test_loop import _Ids
 from tests.test_transcript_safety import Session, Synth
@@ -123,6 +123,17 @@ async def test_progress_state_await_cannot_publish_to_replacement_before_snapsho
 
 @pytest.mark.parametrize('authority',['replaced','revoked'])
 async def test_dequeued_ordinary_work_does_not_run_after_authority_loss(monkeypatch,authority):
+    admitted=asyncio.Event(); queued=set()
+    original_queue=asyncio.Queue
+    class AdmissionQueue(original_queue):
+        def put_nowait(self,item):
+            super().put_nowait(item)
+            if self.maxsize==route.MAX_PENDING_CLIENT_FRAMES and isinstance(item,tuple):
+                msg=item[0]
+                if msg.type==web.WSMsgType.BINARY: queued.add('pcm')
+                elif msg.type==web.WSMsgType.TEXT and 'queued' in msg.data: queued.add('typed')
+                if queued=={'typed','pcm'}: admitted.set()
+    monkeypatch.setattr(route.asyncio,'Queue',AdmissionQueue)
     env=await setup_route(monkeypatch)
     try:
         env.ws.gate.set()
@@ -138,12 +149,12 @@ async def test_dequeued_ordinary_work_does_not_run_after_authority_loss(monkeypa
         text(env.ws,{'type':'commands'});await asyncio.wait_for(entered.wait(),1)
         text(env.ws,{'type':'typed','text':'queued'})
         env.ws.inbox.put_nowait(SimpleNamespace(type=web.WSMsgType.BINARY,data=b'\x01\x02'))
-        # Yield enough for reader admission, while command write still holds worker.
-        await asyncio.sleep(.01)
+        # Both frames must have entered the ordinary queue before authority changes.
+        await asyncio.wait_for(admitted.wait(),2)
         if authority=='replaced':env.named.replaced.set()
         else:env.ws._voice_revoked=True
         release.set()  # work already queued is runnable before owner teardown necessarily executes
-        await asyncio.sleep(.02)
+        await asyncio.wait_for(env.task,2)
         assert env.events==['commands'],env.events
     finally:
         await cleanup(env)

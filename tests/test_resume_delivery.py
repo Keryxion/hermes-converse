@@ -25,7 +25,7 @@ async def test_delivery_failure_detaches_captured_socket_and_settles(monkeypatch
         env.new.send_json = send
         resume = asyncio.create_task(env.control['resume'](True))
         with pytest.raises(ConnectionResetError, match='reconnect delivery failed'):
-            await resume
+            await asyncio.wait_for(resume, 2)
         assert env.relay.ws is None
         before = list(env.new.frames)
         env.finish.set()
@@ -53,12 +53,12 @@ async def test_delivery_callback_is_captured_per_operation_and_socket(monkeypatc
             raise RuntimeError('old socket failed')
         env.new.send_json = send
         resume = asyncio.create_task(env.control['resume'](True))
-        await entered.wait()
+        await asyncio.wait_for(entered.wait(), 2)
         env.relay.attach(fresh)
         env.control['resume_failure'] = lambda: pytest.fail('new attachment callback used by old operation')
         release.set()
         with pytest.raises(ConnectionResetError):
-            await resume
+            await asyncio.wait_for(resume, 2)
         assert env.relay.ws is fresh
     finally:
         release.set(); await stop(env, *([resume] if resume else []))
@@ -79,11 +79,11 @@ async def test_non_delivery_failures_remain_failures(monkeypatch, source):
     resume = None
     try:
         if source == 'user':
-            await entered.wait()
+            await asyncio.wait_for(entered.wait(), 2)
         else:
             await until(lambda: any(f.get('role') == 'assistant' for f in env.old.frames))
         if source == 'storage':
-            env.finish.set(); await entered.wait()
+            env.finish.set(); await asyncio.wait_for(entered.wait(), 2)
         if source == 'filter':
             original = cl.speech.display_text
             def display(*args, **kwargs):
@@ -100,7 +100,7 @@ async def test_non_delivery_failures_remain_failures(monkeypatch, source):
             await asyncio.wait_for(asyncio.gather(env.driver, return_exceptions=True), 1)
         resume = asyncio.create_task(waiter)
         if source == 'storage':
-            await resume
+            await asyncio.wait_for(resume, 2)
         release.set(); env.finish.set()
         results = await asyncio.wait_for(asyncio.gather(env.driver, resume, return_exceptions=True), 1)
         assert any(type(result) is (ValueError if source == 'filter' else RuntimeError) for result in results)
@@ -118,10 +118,10 @@ async def test_terminal_lookup_waits_owned_replay_without_holding_its_lock(monke
     resume = None
     try:
         await until(lambda: any(f.get('role') == 'assistant' for f in env.old.frames))
-        env.finish.set(); await entered.wait()
+        env.finish.set(); await asyncio.wait_for(entered.wait(), 2)
         env.new.gate.clear(); env.relay.attach(env.new)
         resume = asyncio.create_task(env.control['resume'](True))
-        await env.new.entered.wait()  # replay starts even while storage is still suspended
+        await asyncio.wait_for(env.new.entered.wait(), 2)  # replay starts even while storage is still suspended
         release.set()
         await asyncio.sleep(.01)
         assert not env.driver.done() and env.session.turns_ended == 0

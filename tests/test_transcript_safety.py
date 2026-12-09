@@ -178,7 +178,7 @@ async def test_stale_resume_rechecks_turn_after_waiting_for_lock(monkeypatch):
         await until(lambda: any(f.get('role')=='assistant' for f in frames))
         lock=turns[0].transcript_lock
         finish.set()
-        await terminal_entered.wait()  # terminal owns the lock; queued resume will be stale
+        await asyncio.wait_for(terminal_entered.wait(), 2)  # terminal owns the lock; queued resume will be stale
         resume=asyncio.create_task(control['resume'](True))
         await until(lambda: bool(lock._waiters))
         terminal_release.set()
