@@ -122,25 +122,27 @@ def _prune_staging():
 
 
 def _cleanup():
-    if not _turn_log_lock.acquire(blocking=False):
-        return
     try:
         with _locked_directory() as directory:
             _prune(directory)
             _prune_staging()
             _prune_turn_log_temps(directory)
-            try:
-                size = os.stat('turns.jsonl', dir_fd=directory, follow_symlinks=False).st_size
-            except FileNotFoundError:
-                size = 0
-            if size > TURN_LOG_MAX_BYTES:
-                _compact_turn_log(directory, directory_locked=True)
+        if not _turn_log_lock.acquire(blocking=False):
+            return
+        try:
+            with _locked_directory() as directory:
+                try:
+                    size = os.stat('turns.jsonl', dir_fd=directory, follow_symlinks=False).st_size
+                except FileNotFoundError:
+                    size = 0
+                if size > TURN_LOG_MAX_BYTES:
+                    _compact_turn_log(directory, directory_locked=True)
+        finally:
+            _turn_log_lock.release()
     except (FileNotFoundError, BlockingIOError):
         pass
     except OSError:
         log.warning('diagnostic retention cleanup failed', exc_info=True)
-    finally:
-        _turn_log_lock.release()
 
 
 async def maintenance(app):
@@ -866,9 +868,9 @@ def _flush_completions(session):
     # Every caller holds _write_lock; pending ownership survives the source writer.
     pending = session.__dict__.setdefault('_recording_pending_completions', {})
     rows = session.__dict__.setdefault('_recording_turn_rows', {})
-    armed = (_enabled() and not _mute_disarmed
-             and not getattr(session, '_diagnostic_disarmed', False))
     for tid, deadline in tuple(pending.items()):
+        armed = (_enabled() and not _mute_disarmed
+                 and not getattr(session, '_diagnostic_disarmed', False))
         row = rows.get(tid)
         if armed and row is not None and time.monotonic() < deadline:
             try:

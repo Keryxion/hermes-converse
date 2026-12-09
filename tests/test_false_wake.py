@@ -1299,3 +1299,42 @@ def test_maintenance_compaction_repairs_crash_suffix(tmp_path, monkeypatch):
     path.write_bytes((json.dumps(row) + '\n').encode() + b'x' * 2000)
     recording._cleanup()
     assert [json.loads(line) for line in path.read_text().splitlines()] == [row]
+
+
+async def test_deferred_batch_rechecks_mute_before_each_row(den, tmp_path, monkeypatch):
+    import threading
+    configure(monkeypatch, tmp_path)
+    recorder = recording.ServerRecording(den.session)
+    recorder.close()
+    await recorder.wait_closed()
+    rows = den.session._recording_turn_rows
+    rows.update({tid: {'event': 'turn', 'turn_id': tid} for tid in ('first', 'second', 'third')})
+    den.session._recording_pending_completions = {tid: recording.time.monotonic() + 5 for tid in rows}
+    entered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    append = recording.append_turn_log
+    calls = []
+    def paused(row):
+        calls.append(row['turn_id'])
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(3)
+        return append(row)
+    monkeypatch.setattr(recording, 'append_turn_log', paused)
+    muted = None
+    try:
+        recorder._schedule_completions()
+        await asyncio.wait_for(entered.wait(), 3)
+        muted = asyncio.create_task(asyncio.to_thread(recording.disarm))
+        async with asyncio.timeout(3):
+            while not recording._mute_disarmed:
+                await asyncio.sleep(0)
+        release.set()
+        await asyncio.wait_for(muted, 3)
+        await asyncio.wait_for(recorder.wait_closed(), 3)
+        assert calls == ['first']
+        assert not rows and not den.session._recording_pending_completions
+    finally:
+        release.set()
+        if muted is not None:
+            await muted
+        await recorder.wait_closed()

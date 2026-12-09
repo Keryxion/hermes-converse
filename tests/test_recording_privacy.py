@@ -556,3 +556,22 @@ def test_compaction_protects_temp_during_creation_and_until_publish(tmp_path, mo
         assert recording._compact_turn_log(directory)
     assert observed == ['created', 'published']
     assert not list(recording.ROOT.glob('turns-*.tmp'))
+
+
+def test_busy_turn_index_does_not_skip_source_or_staging_cleanup(tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    recording.ROOT.mkdir()
+    expired = recording.ROOT / 'input-expired.jsonl'
+    expired.write_text('{}\n')
+    old = time.time() - recording.MAX_AGE_SECONDS - 1
+    os.utime(expired, (old, old))
+    staging = recording.ROOT / 'negative-samples' / ('.sample-' + 'a' * 32)
+    staging.mkdir(parents=True)
+    (staging / 'report.json').write_text('{}')
+    abandoned = recording.ROOT / ('turns-' + 'b' * 32 + '.tmp')
+    abandoned.write_text('{}\n')
+    with recording._turn_log_lock:
+        recording._cleanup()
+    assert not expired.exists()
+    assert not staging.exists()
+    assert not abandoned.exists()
