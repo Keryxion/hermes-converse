@@ -363,6 +363,7 @@ class _ConversationFiles(_Files):
         self.capture_ends = {}
         # The session survives socket reconnects. Keep unfinished rows with it until completion.
         self.turn_rows = session.__dict__.setdefault('_recording_turn_rows', {})
+        self.pending_completions = set()
         self.negative_jobs = []
         self.report_committed = False
         self.wake_deadline = None
@@ -622,8 +623,20 @@ class _ConversationFiles(_Files):
             for field in ('transcript', 'reply'):
                 if isinstance(frame.get(field), str):
                     row[field] = frame[field]
-            append_turn_log(row)
+            try:
+                append_turn_log(row)
+            except BlockingIOError:
+                self.pending_completions.add(tid)
+                return
             self.turn_rows.pop(tid, None)
+
+    def flush_completions(self):
+        for tid in tuple(self.pending_completions):
+            row = self.turn_rows.get(tid)
+            if row is not None:
+                append_turn_log(row)
+                self.turn_rows.pop(tid, None)
+            self.pending_completions.discard(tid)
 
 
 async def _short_io(operation, *args):
@@ -835,7 +848,8 @@ async def preserve_negative(marker, source_stem, pending, armed=lambda: True):
 def _finish_detached(session, frame):
     if not _enabled() or _mute_disarmed or getattr(session, '_diagnostic_disarmed', False):
         return
-    row = getattr(session, '_recording_turn_rows', {}).pop(frame.get('turn_id'), None)
+    rows = getattr(session, '_recording_turn_rows', {})
+    row = rows.get(frame.get('turn_id'))
     if row is None:
         return
     row.update(end_ms=frame.get('end_ms', int(time.time() * 1000)), outcome=frame.get('outcome'))
@@ -843,6 +857,7 @@ def _finish_detached(session, frame):
         if isinstance(frame.get(field), str):
             row[field] = frame[field]
     append_turn_log(row)
+    rows.pop(frame.get('turn_id'), None)
 
 
 TURN_LOG_MAX_BYTES = 16 * 1024 * 1024
@@ -908,10 +923,7 @@ def _compact_turn_log(directory):
         tail = window[min(cut, newest):]
         if not _turn_log_has_space(directory, len(tail)):
             return False
-        try:
-            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return False
+        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
             target = _open_private(directory, name, 'wb')
             try:
@@ -951,7 +963,12 @@ def append_turn_log(row):
         if end > TURN_LOG_MAX_BYTES:
             os.close(fd)
             # A previous append committed but retention failed. Recover before permitting growth.
-            if not _compact_turn_log(directory):
+            try:
+                if not _compact_turn_log(directory):
+                    return False
+            except BlockingIOError:
+                if row.get('event') == 'turn':
+                    raise
                 return False
             if not _turn_log_has_space(directory, len(data)):
                 return False
@@ -1028,6 +1045,13 @@ class ServerRecording:
                 return False
             return operation(*args)
 
+    async def _retry_index_io(self, operation, *args):
+        while _enabled() and not self._disarmed:
+            try:
+                return await _short_io(self._write_if_armed, operation, *args)
+            except BlockingIOError:
+                await asyncio.sleep(.025)
+
     async def _run(self, session, queue):
         files = _ConversationFiles(session)
         reason = 'disconnected'
@@ -1061,6 +1085,8 @@ class ServerRecording:
                             written = await asyncio.to_thread(self._write_if_armed, files.mirror_report, item)
                     else:
                         written = await asyncio.to_thread(self._write_if_armed, files.write, item)
+                        if files.pending_completions:
+                            await self._retry_index_io(files.flush_completions)
                 finally:
                     if ack is not None and not ack.done():
                         ack.set_result(files.report_committed)
@@ -1104,7 +1130,7 @@ class ServerRecording:
         try:
             if self._task is not None:
                 await asyncio.shield(self._task)
-            await _short_io(self._write_if_armed, _finish_detached, self._session, frame)
+            await self._retry_index_io(_finish_detached, self._session, frame)
         except Exception:
             log.warning('could not finalize detached turn=%s', frame.get('turn_id'), exc_info=True)
 

@@ -1118,3 +1118,59 @@ async def test_maintenance_lock_rejects_marker_without_stopping_source(den, tmp_
     finally:
         recorder.close()
         await recorder.wait_closed()
+
+
+@pytest.mark.parametrize('detached', [False, True])
+async def test_completed_summary_retries_maintenance_contention(den, tmp_path, monkeypatch, detached):
+    configure(monkeypatch, tmp_path)
+    recorder = recording.ServerRecording(den.session)
+    written, busy = asyncio.Event(), asyncio.Event()
+    loop = asyncio.get_running_loop()
+    write, compact = recording._ConversationFiles.write, recording._compact_turn_log
+    def observe(files, item):
+        result = write(files, item)
+        if isinstance(item, bytes):
+            loop.call_soon_threadsafe(written.set)
+        return result
+    def observe_contention(directory):
+        try:
+            return compact(directory)
+        except BlockingIOError:
+            loop.call_soon_threadsafe(busy.set)
+            raise
+    monkeypatch.setattr(recording._ConversationFiles, 'write', observe)
+    monkeypatch.setattr(recording, '_compact_turn_log', observe_contention)
+    task = None
+    try:
+        recorder.diagnostic({'type': 'turn_started', 'turn_id': 'completed', 'capture_id': 'a' * 32})
+        recorder.audio(bytes(320))
+        await asyncio.wait_for(written.wait(), 3)
+        if detached:
+            recorder.close()
+            await recorder.wait_closed()
+        monkeypatch.setattr(recording, 'TURN_LOG_MAX_BYTES', 1024)
+        path = recording.ROOT / 'turns.jsonl'
+        original = (json.dumps({'event': 'turn', 'text': 'x' * 1100}) + '\n').encode()
+        path.write_bytes(original)
+        frame = {'type': 'turn_finished', 'turn_id': 'completed', 'reply': 'synthetic reply', 'outcome': 'done'}
+        with recording._locked_directory():
+            if detached:
+                task = asyncio.create_task(recorder.finish_detached(frame))
+            else:
+                recorder.diagnostic(frame)
+            await asyncio.wait_for(busy.wait(), 3)
+            assert 'completed' in den.session._recording_turn_rows
+            assert path.read_bytes() == original
+        if task is not None:
+            await asyncio.wait_for(task, 3)
+        recorder.close()
+        await asyncio.wait_for(recorder.wait_closed(), 3)
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        matches = [row for row in rows if row.get('turn_id') == 'completed']
+        assert len(matches) == 1 and matches[0]['reply'] == 'synthetic reply'
+        assert 'completed' not in den.session._recording_turn_rows
+    finally:
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
+        recorder.close()
+        await recorder.wait_closed()
