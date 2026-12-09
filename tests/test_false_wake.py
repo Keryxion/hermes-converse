@@ -1230,3 +1230,72 @@ async def test_deferred_summary_retention_and_session_owner(den, tmp_path, monke
             replacement.close()
             await replacement.wait_closed()
         await recorder.wait_closed()
+
+
+async def test_deferred_summary_expires_without_holding_terminal_session(den, tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    recorder = recording.ServerRecording(den.session)
+    recorder.close()
+    await recorder.wait_closed()
+    monkeypatch.setattr(recording, 'append_turn_log', lambda row: False)
+    den.session._recording_turn_rows['expired'] = {'event': 'turn', 'turn_id': 'expired'}
+    await recorder.finish_detached({'type': 'turn_finished', 'turn_id': 'expired'})
+    assert 'expired' in den.session._recording_pending_completions
+    den.session._recording_pending_completions['expired'] = 0
+    await asyncio.wait_for(recorder.wait_closed(), 1)
+    assert not den.session._recording_pending_completions
+    assert not den.session._recording_turn_rows
+    assert den.session._recording_index_task.done()
+
+
+async def test_failed_summary_does_not_strand_other_rows(den, tmp_path, monkeypatch):
+    import errno
+    configure(monkeypatch, tmp_path)
+    recorder = recording.ServerRecording(den.session)
+    recorder.close()
+    await recorder.wait_closed()
+    monkeypatch.setattr(recording, 'TURN_LOG_MAX_BYTES', 256)
+    rows = den.session._recording_turn_rows
+    rows.update(oversize={'event': 'turn', 'turn_id': 'oversize', 'text': 'x' * 300},
+                transient={'event': 'turn', 'turn_id': 'transient'},
+                good={'event': 'turn', 'turn_id': 'good'})
+    den.session._recording_pending_completions = {tid: recording.time.monotonic() + 5 for tid in rows}
+    append = recording.append_turn_log
+    failures = []
+    def fail_once(row):
+        if row['turn_id'] == 'transient' and not failures:
+            failures.append(True)
+            raise OSError(errno.EIO, 'synthetic transient failure')
+        return append(row)
+    monkeypatch.setattr(recording, 'append_turn_log', fail_once)
+    recorder._schedule_completions()
+    await asyncio.wait_for(recorder.wait_closed(), 2)
+    saved = [json.loads(line)['turn_id'] for line in (recording.ROOT / 'turns.jsonl').read_text().splitlines()]
+    assert sorted(saved) == ['good', 'transient']
+    assert len(saved) == 2 and not rows and not den.session._recording_pending_completions
+
+
+def test_maintenance_compacts_over_cap_index_without_new_append(tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    monkeypatch.setattr(recording, 'TURN_LOG_MAX_BYTES', 256)
+    first = {'event': 'turn', 'turn_id': 'old', 'text': 'x' * 100}
+    newest = {'event': 'turn', 'turn_id': 'new', 'text': 'y' * 100}
+    assert recording.append_turn_log(first)
+    with recording._locked_directory():
+        assert recording.append_turn_log(newest)  # Primary append commits; compaction is deferred.
+    path = recording.ROOT / 'turns.jsonl'
+    assert path.stat().st_size > 256
+    recording._cleanup()
+    assert path.stat().st_size <= 256
+    assert [json.loads(line) for line in path.read_text().splitlines()][-1] == newest
+
+
+def test_maintenance_compaction_repairs_crash_suffix(tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    recording.ROOT.mkdir()
+    monkeypatch.setattr(recording, 'TURN_LOG_MAX_BYTES', 256)
+    row = {'event': 'turn', 'turn_id': 'complete'}
+    path = recording.ROOT / 'turns.jsonl'
+    path.write_bytes((json.dumps(row) + '\n').encode() + b'x' * 2000)
+    recording._cleanup()
+    assert [json.loads(line) for line in path.read_text().splitlines()] == [row]
