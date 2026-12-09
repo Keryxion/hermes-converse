@@ -1130,7 +1130,8 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
         # aiohttp marks the socket closed before its close frame has drained.
         # Let the close owner finish before cleanup cancels the command task.
         if close_task is not None:
-            await asyncio.shield(close_task)
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(asyncio.shield(close_task), timeout=1.0)
         for task in wake_tasks:
             if task is not model_change or not dispatched:
                 task.cancel()
