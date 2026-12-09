@@ -83,13 +83,12 @@ its newest complete lines (about 8 MiB), always retaining the latest row when it
 16 MiB cap. Oversized rows are rejected before append; a short compaction write keeps the original log.
 After a committed append leaves the index over cap, further appends require successful
 compaction first, limiting growth during repeated failures to at most twice the cap.
+A gateway that stops during compaction can leave its temporary copy of the index behind;
+startup and hourly cleanup delete it. Run one gateway process per recording root: the index
+is serialized inside that process.
 The turn log has no age-based expiry: its transcript and reply copies can outlive seven days
 even when no clips have been exported.
 The source recordings still follow ordinary retention; review markers do not retain audio.
-
-Run one gateway process per recording root. When upgrading, stop the old gateway before
-starting its replacement: older compactors do not hold the leases used by temporary-file
-cleanup. The alpha deployment uses `systemctl restart hermes-gateway` for this ordering.
 
 False-wake reports immediately preserve the targeted wake's pre-roll and microphone capture,
 plus only its assistant reply, in `negative-samples/<capture_id>/`. The report turn's audio is

@@ -1,9 +1,11 @@
 """Synthetic-only privacy and retention checks for the debug implementation."""
 import asyncio
 import fcntl
+import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from types import SimpleNamespace
 import wave
@@ -489,6 +491,42 @@ def test_retention_removes_only_abandoned_staging(tmp_path, monkeypatch):
     assert (published / 'microphone.wav').read_bytes() == b'synthetic data'
 
 
+def test_cleanup_removes_abandoned_turn_log_copies(tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    recording.ROOT.mkdir(parents=True)
+    abandoned = recording.ROOT / ('turns-' + 'a' * 32 + '.tmp')
+    kept = [recording.ROOT / name
+            for name in ('turns.jsonl', 'turns-notes.tmp', 'turns-' + 'A' * 32 + '.tmp')]
+    for path in (abandoned, *kept):
+        path.write_bytes(b'synthetic data\n')
+    monkeypatch.setenv('HERMES_CONVERSE_SERVER_RECORDING', '0')  # deletion needs no recording gate
+    recording._cleanup()
+    assert not abandoned.exists()
+    assert all(path.read_bytes() == b'synthetic data\n' for path in kept)
+
+
+def test_cleanup_waits_for_live_turn_log_compaction(tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    monkeypatch.setattr(recording, 'TURN_LOG_MAX_BYTES', 512)
+    rename, cleanup, seen = os.rename, threading.Thread(target=recording._cleanup), []
+
+    def publish(source, target, **kwargs):
+        # The compactor's copy is complete but not yet renamed: cleanup must leave it alone.
+        cleanup.start()
+        cleanup.join(.2)
+        seen.append(cleanup.is_alive() and (recording.ROOT / source).exists())
+        rename(source, target, **kwargs)
+
+    monkeypatch.setattr(recording.os, 'rename', publish)
+    rows = [{'event': 'turn', 'turn_id': str(index), 'reply': 'x' * 100} for index in range(6)]
+    assert all(recording.append_turn_log(row) for row in rows)
+    cleanup.join(5)
+    assert seen == [True] and not cleanup.is_alive()
+    lines = (recording.ROOT / 'turns.jsonl').read_text().splitlines()
+    assert json.loads(lines[-1]) == rows[-1] and len(lines) < len(rows)
+    assert not list(recording.ROOT.glob('turns-*.tmp'))
+
+
 @pytest.mark.parametrize('first_sample', [0, 1])
 async def test_preroll_trimming_keeps_split_packet_samples_aligned(tmp_path, monkeypatch, first_sample):
     import numpy as np
@@ -509,167 +547,3 @@ async def test_preroll_trimming_keeps_split_packet_samples_aligned(tmp_path, mon
     rows = [__import__('json').loads(line) for line in next(recording.ROOT.glob('*.jsonl')).read_text().splitlines()]
     audio = [row for row in rows if row.get('event') == 'audio' and row.get('direction') == 'input']
     assert audio[0]['input_start_sample'] == first_sample
-
-
-def test_cleanup_reclaims_abandoned_index_temps_but_keeps_live_writer(tmp_path, monkeypatch):
-    configure(monkeypatch, tmp_path)
-    recording.ROOT.mkdir()
-    abandoned = recording.ROOT / ('turns-' + 'a' * 32 + '.tmp')
-    active = recording.ROOT / ('turns-' + 'b' * 32 + '.tmp')
-    canonical = recording.ROOT / 'turns.jsonl'
-    unrelated = recording.ROOT / 'turns-other.tmp'
-    symlink = recording.ROOT / ('turns-' + 'c' * 32 + '.tmp')
-    for path in (abandoned, active, canonical, unrelated):
-        path.write_bytes(b'synthetic transcript')
-    symlink.symlink_to(canonical)
-    with active.open('rb') as lease:
-        fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        recording._cleanup()
-        assert not abandoned.exists()
-        assert active.exists()
-        assert canonical.exists() and unrelated.exists() and symlink.is_symlink()
-    recording._cleanup()
-    assert not active.exists()
-    assert canonical.read_bytes() == b'synthetic transcript'
-
-
-def test_compaction_protects_temp_during_creation_and_until_publish(tmp_path, monkeypatch):
-    configure(monkeypatch, tmp_path)
-    recording.append_turn_log({'event': 'turn', 'text': 'synthetic'})
-    open_private = recording._open_private
-    rename = recording.os.rename
-    observed = []
-    def create(directory, name, mode):
-        handle = open_private(directory, name, mode)
-        recording._cleanup()  # Directory lease protects the gap before the file lease.
-        assert (recording.ROOT / name).exists()
-        observed.append('created')
-        return handle
-    def publish(name, *args, **kwargs):
-        recording._cleanup()  # File lease protects the completed temporary copy.
-        assert (recording.ROOT / name).exists()
-        observed.append('published')
-        return rename(name, *args, **kwargs)
-    monkeypatch.setattr(recording, '_open_private', create)
-    monkeypatch.setattr(recording.os, 'rename', publish)
-    with recording._locked_directory(lock=False) as directory:
-        assert recording._compact_turn_log(directory)
-    assert observed == ['created', 'published']
-    assert not list(recording.ROOT.glob('turns-*.tmp'))
-
-
-def test_busy_turn_index_does_not_skip_source_or_staging_cleanup(tmp_path, monkeypatch):
-    configure(monkeypatch, tmp_path)
-    recording.ROOT.mkdir()
-    expired = recording.ROOT / 'input-expired.jsonl'
-    expired.write_text('{}\n')
-    old = time.time() - recording.MAX_AGE_SECONDS - 1
-    os.utime(expired, (old, old))
-    staging = recording.ROOT / 'negative-samples' / ('.sample-' + 'a' * 32)
-    staging.mkdir(parents=True)
-    (staging / 'report.json').write_text('{}')
-    abandoned = recording.ROOT / ('turns-' + 'b' * 32 + '.tmp')
-    abandoned.write_text('{}\n')
-    with recording._turn_log_lock:
-        recording._cleanup()
-    assert not expired.exists()
-    assert not staging.exists()
-    assert not abandoned.exists()
-
-
-async def test_source_recording_opens_while_maintenance_copies_index(tmp_path, monkeypatch):
-    import json
-    import threading
-    configure(monkeypatch, tmp_path)
-    recording.ROOT.mkdir()
-    monkeypatch.setattr(recording, 'TURN_LOG_MAX_BYTES', 1024)
-    path = recording.ROOT / 'turns.jsonl'
-    path.write_text(''.join(json.dumps({'event': 'turn', 'text': char * 600}) + '\n' for char in 'ab'))
-    copying, audio_written = asyncio.Event(), asyncio.Event()
-    release = threading.Event()
-    loop = asyncio.get_running_loop()
-    fdopen, write = recording.os.fdopen, recording._ConversationFiles.write
-    class PausedCopy:
-        def __init__(self, handle): self.handle = handle
-        def __getattr__(self, name): return getattr(self.handle, name)
-        def __enter__(self): return self
-        def __exit__(self, *args): self.handle.close()
-        def read(self, amount):
-            loop.call_soon_threadsafe(copying.set)
-            assert release.wait(3)
-            return self.handle.read(amount)
-    def pause_index(fd, mode, **kwargs):
-        handle = fdopen(fd, mode, **kwargs)
-        return PausedCopy(handle) if mode == 'rb' else handle
-    def observe(files, item):
-        result = write(files, item)
-        if isinstance(item, bytes) and files.bytes:
-            loop.call_soon_threadsafe(audio_written.set)
-        return result
-    monkeypatch.setattr(recording.os, 'fdopen', pause_index)
-    monkeypatch.setattr(recording._ConversationFiles, 'write', observe)
-    maintenance = asyncio.create_task(asyncio.to_thread(recording._cleanup))
-    recorder = None
-    try:
-        await asyncio.wait_for(copying.wait(), 3)
-        recorder = recording.ServerRecording(session())
-        recorder.diagnostic({'type': 'capture_started', 'capture_id': 'synthetic'})
-        recorder.diagnostic({'type': 'turn_started', 'turn_id': 'pending', 'capture_id': 'synthetic'})
-        recorder.diagnostic({'type': 'turn_finished', 'turn_id': 'pending', 'reply': 'synthetic'})
-        recorder.audio(bytes(320))
-        await asyncio.wait_for(audio_written.wait(), 3)
-        assert not recorder._task.done()
-        assert 'pending' in recorder._session._recording_pending_completions
-    finally:
-        release.set()
-        await maintenance
-        if recorder is not None:
-            recorder.close()
-            await recorder.wait_closed()
-    assert path.stat().st_size <= recording.TURN_LOG_MAX_BYTES
-
-
-@pytest.mark.parametrize('gate', ['debug', 'recording', 'mute'])
-def test_disabled_maintenance_only_deletes_without_rewriting_index(tmp_path, monkeypatch, gate):
-    configure(monkeypatch, tmp_path)
-    recording.ROOT.mkdir()
-    monkeypatch.setattr(recording, 'TURN_LOG_MAX_BYTES', 128)
-    index = recording.ROOT / 'turns.jsonl'
-    original = b'{"event":"turn"}\n' + b'x' * 300
-    index.write_bytes(original)
-    abandoned = recording.ROOT / ('turns-' + 'a' * 32 + '.tmp')
-    abandoned.write_bytes(b'synthetic abandoned transcript')
-    if gate == 'mute':
-        monkeypatch.setattr(recording, '_mute_disarmed', True)
-    else:
-        monkeypatch.setenv('HERMES_VOICE_DEBUG' if gate == 'debug' else 'HERMES_CONVERSE_SERVER_RECORDING', '0')
-    recording._cleanup()
-    assert index.read_bytes() == original
-    assert not abandoned.exists()
-    assert not list(recording.ROOT.glob('turns-*.tmp'))
-
-
-@pytest.mark.parametrize('retained_size', [100000, 60000])
-def test_mute_between_maintenance_chunks_prevents_copy_and_publish(tmp_path, monkeypatch, retained_size):
-    import json
-    configure(monkeypatch, tmp_path)
-    recording.ROOT.mkdir()
-    monkeypatch.setattr(recording, 'TURN_LOG_MAX_BYTES', 131072)
-    index = recording.ROOT / 'turns.jsonl'
-    original = ''.join(json.dumps({'event': 'turn', 'text': 'x' * size}) + '\n' for size in (160000 - retained_size, retained_size)).encode()
-    index.write_bytes(original)
-    mutate = recording._index_write
-    chunks, attempted = [], []
-    def disarm_after_chunk(operation, *args, **kwargs):
-        attempted.append(operation.__name__)
-        result = mutate(operation, *args, **kwargs)
-        if operation.__name__ == 'write':
-            chunks.append(len(args[0]))
-            recording.disarm()
-        return result
-    monkeypatch.setattr(recording, '_index_write', disarm_after_chunk)
-    recording._cleanup()
-    assert chunks == [min(65536, len(original.splitlines(keepends=True)[-1]))]
-    assert ('rename' in attempted) == (retained_size <= 65536)
-    assert index.read_bytes() == original
-    assert not list(recording.ROOT.glob('turns-*.tmp'))
