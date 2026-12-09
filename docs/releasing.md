@@ -68,7 +68,8 @@ an update: it replaces the plugin's code, never the user's state."`).
 1. Bump `version` in `plugin.yaml` if the previous version has already shipped, and add the entry to
    `CHANGELOG.md` — `tests/test_manifest.py` holds the two equal. Land the bump on `main` through a
    pull request before picking a SHA: the tagged commit must already declare the version it is
-   tagged with, or the release ships a manifest that contradicts its own tag.
+   tagged with, or the release ships a manifest that contradicts its own tag. The entry's tagged SHA
+   and suite results do not exist yet; step 4 fills them in after tagging.
 2. Pick the bump commit on `main` once its **Test** run is green. The tag must never point at a red
    commit: the published install command sends every new customer to exactly this one.
 
@@ -87,8 +88,13 @@ an update: it replaces the plugin's code, never the user's state."`).
    gh release create v<version> --verify-tag --title "hermes-converse <version>" --notes-file <notes>
    ```
 
-4. Update the pinned SHA in the three places a customer reads it: this file, `README.md`, and the
-   install command on <https://keryxion.dev/start/> (in `Keryxion/keryxion.dev`,
-   `site/start/index.html`). On that site the merge is the publication.
+   The release notes carry the install command with the new SHA
+   (`hermes plugins install Keryxion/hermes-converse --ref <sha>`). A commit cannot contain its own
+   SHA, so the tagged snapshot's README still names the previous pin — the release notes are the
+   authoritative install command for the version they name.
+4. Update the pinned SHA everywhere a customer reads it: this file, `README.md`, the install command
+   on <https://keryxion.dev/start/> (in `Keryxion/keryxion.dev`, `site/start/index.html`), and the
+   `CHANGELOG.md` entry — record the tagged SHA and which suites ran against it (step 2's Test run,
+   and the live suite only if it actually ran). On the site the merge is the publication.
 5. Check that the `requires_hermes` floor quoted on `/start/` still matches `plugin.yaml` at the new
    tag.
