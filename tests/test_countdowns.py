@@ -89,3 +89,14 @@ def test_a_stale_sequence_starts_no_turn():
     c.reported("chat", {"type": "countdown", "countdown_id": "countdown-1", "ended": True})
     hub.gateway = types.SimpleNamespace(handle_message=None)  # would fail if reached
     c._still_ringing("chat", stale)
+
+
+def test_forget_cancels_deadlines_and_ringing_callbacks():
+    c, device, _ = _rig(_item("countdown-1", rang=90))
+    c.reported("chat", {"type": "countdown", "countdown_id": "countdown-1", "ringing": True})
+    timers = list(device.ring_timers)
+    assert timers
+    c.forget("chat")
+    assert "chat" not in c._devices
+    assert all(timer.finished.is_set() for timer in timers)
+    c.forget("chat")

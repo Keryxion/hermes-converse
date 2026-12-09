@@ -107,6 +107,15 @@ class Countdowns:
             for item in device.countdowns.values():
                 self._send_countdown(attachment, item)
 
+    def forget(self, conversation_id: str) -> None:
+        with self._lock:
+            device = self._devices.pop(conversation_id, None)
+            if device is not None:
+                for timer in device.ring_timers:
+                    timer.cancel()
+                for item in device.countdowns.values():
+                    self._clear_timers(item)
+
     def reported(self, conversation_id: str, frame: dict) -> None:
         """The device sent ``countdown``: one of its countdowns is ringing, or has ended."""
         countdown_id = frame.get("countdown_id")

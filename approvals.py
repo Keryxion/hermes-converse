@@ -318,6 +318,11 @@ class Approvals:
             if task is not asyncio.current_task():
                 task.cancel()
 
+    def forget(self, chat_id: str) -> None:
+        p = self._pending.get(chat_id)
+        if p is not None and not p.settled:
+            self._settle(p, "deny", "cancelled")
+
     def on_stop(self, chat_id: str) -> bool:
         """The turn is being stopped. True when it must be left running: the device went away while a
         request is pending, so the request is held. Otherwise the stop is a cancellation and denies."""

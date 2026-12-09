@@ -185,6 +185,56 @@ class ConverseAdapter(BasePlatformAdapter):
         entry = await asyncio.to_thread(store.get_or_create_session, source, touch_activity=False)
         return entry.session_key
 
+    async def forget_chat(self, chat_id: str) -> None:
+        """Stop producers before deleting history, then verify the Hermes store is empty."""
+        source = self.source_for(chat_id=chat_id, title="", recipient_id="", device_name="")
+        key = self._source_session_key(source)
+        self.approvals.forget(chat_id)
+        await self.interrupt_session_activity(key, chat_id)
+        detached = self._hub.detached.pop(chat_id, None)
+        if detached is not None:
+            await detached.client.stop()
+            detached.session.stop()
+            detached.driver.cancel()
+            await asyncio.gather(detached.driver, return_exceptions=True)
+        # A non-cooperative tool must settle before its history can be removed.
+        async with asyncio.timeout(10):
+            while self._processing.get(chat_id) or key in self._active_sessions:
+                await asyncio.sleep(0.05)
+        await asyncio.to_thread(self._delete_chat_history, key)
+
+    def _delete_chat_history(self, key: str) -> None:
+        store = self._session_store
+        db = store._db_for_key(key)
+        if db is None:
+            raise RuntimeError("Hermes history unavailable")
+
+        def rows():
+            result, offset = [], 0
+            while True:
+                page = db.list_sessions_rich(
+                    source="converse", session_key=key, limit=100, offset=offset,
+                    include_children=True, include_archived=True, include_hidden=True,
+                    project_compression_tips=False)
+                result.extend(page)
+                if len(page) < 100:
+                    return result
+                offset += len(page)
+
+        ids = {row["id"] for row in rows()}
+        current = store.peek_session_id(key)
+        if current:
+            ids.add(current)
+        for sid in ids:
+            targets = db.get_session_delete_targets(sid)
+            db.delete_session(sid, sessions_dir=store.sessions_dir, exclude_active_write_guards=True)
+            for target in {*targets, sid}:
+                if db.get_session(target) is not None:
+                    raise RuntimeError("Hermes history deletion incomplete")
+                store.remove_by_session_id(target)
+        if rows() or store.peek_session_id(key):
+            raise RuntimeError("Hermes history deletion incomplete")
+
     async def run_command(self, source: Any, text: str, *, approved: bool = False) -> Optional[str]:
         """Run the gateway slash command *text* for the chat, as a chat user would. Its reply is
         returned, not spoken. None when no reply is available; an accepted queued command retains
