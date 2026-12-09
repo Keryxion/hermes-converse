@@ -4,7 +4,6 @@
 - Store optional device settings in the existing JSON column; preserve unknown keys for coexistence with older releases.
 - After editing `defaults/CONVERSE.md`, append its SHA-256 to `defaults/CONVERSE.md.sha256`, keeping old hashes. Only hosts matching a listed hash receive the new default.
   `sha256sum defaults/CONVERSE.md | cut -d' ' -f1 >> defaults/CONVERSE.md.sha256`
-- `specs/**/*.md` has a shared 2,500-line budget, excluding fenced Mermaid blocks. Run `python3 scripts/check_specs.py`.
 - Client JSON and observable behavior belong in `specs/client.md`; storage, Hermes integration, persistence and recovery belong in `specs/server.md`.
 - Use `countdown` for alarms and timers in specs and frame names.
 
