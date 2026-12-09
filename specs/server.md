@@ -242,7 +242,7 @@ Tail interruption replaces pending completion as specified in the client contrac
 
 Count tool starts and provider-reported reasoning tokens, not estimates or
 reasoning previews. Emit thinking every 5 s until terminal output/disconnect.
-Send transcript pieces on speech submission without delaying PCM. Generated
+Send prepared transcript pieces independently of synthesis and PCM pacing. Generated
 text, transmitted PCM, and client drain are distinct; never describe them to the
 agent as proof the person heard the reply.
 

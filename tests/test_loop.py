@@ -1989,7 +1989,7 @@ async def test_reconnect_replays_formatted_prefix_then_appends_without_duplicate
         await asyncio.gather(task, return_exceptions=True)
 
 
-async def test_interruption_does_not_publish_the_next_sentence_or_affect_the_next_turn():
+async def test_interruption_does_not_publish_the_next_sentence_or_affect_the_next_turn(monkeypatch):
     from types import SimpleNamespace
     from hermes_converse import loop as cl
 
@@ -2004,6 +2004,15 @@ async def test_interruption_does_not_publish_the_next_sentence_or_affect_the_nex
 
     frames = []
     async def send(frame): frames.append(frame)
+    original = cl._reply_sentences
+    async def sentences(d, turn):
+        async for item in original(d, turn):
+            yield item
+            if turn is first:
+                # The second sentence is generated after cancellation, not merely unspoken.
+                while not first.tts_stop.is_set():
+                    await asyncio.sleep(0)
+    monkeypatch.setattr(cl, '_reply_sentences', sentences)
     driver = SimpleNamespace(record_transcript=None, send_json=send, gone=lambda: False, transcripts=True, synth=InterruptSynth(),
                              cap=4000, max_tts_chars=10000)
     await cl._produce_speech(driver, first)
