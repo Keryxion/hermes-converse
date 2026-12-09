@@ -1917,6 +1917,8 @@ async def _run_turn(d: _Driver, turn: _Turn, tt: Any) -> str:
                     d.turn = None
 
     try:
+        # An admitted replay may supply the first visible text after the speech producer ended.
+        await _wait_for_resume(turn)
         if turn.output:
             reply = turn.result.get("reply") or "".join(turn.reply_parts)
         else:
