@@ -9,7 +9,7 @@ from tests.test_loop import _Ids
 from tests.test_snapshot_order import Socket, until
 from tests.test_transcript_safety import Session, Synth
 
-async def launch(monkeypatch, reply, *, actual_session=False):
+async def launch(monkeypatch, reply, *, actual_session=False, cut_delta=None):
     old, new = Socket(), Socket(); new.gate.set()
     relay = Relay(old)
     finish, ids_entered, ids_release, progress_waiting = (asyncio.Event() for _ in range(4))
@@ -36,7 +36,13 @@ async def launch(monkeypatch, reply, *, actual_session=False):
     if not actual_session:
         session.awaiting_answer = lambda: waiting["value"]
     async def run(text, on_delta, **kwargs):
-        on_delta(reply); await finish.wait(); return reply, None
+        on_delta(reply)
+        try:
+            await finish.wait()
+        except asyncio.CancelledError:
+            if cut_delta is not None: on_delta(cut_delta)
+            raise
+        return reply, None
     driver = asyncio.create_task(cl.drive_converse_turns(session=session, synth=Synth(), cap=4000,
         loop=asyncio.get_running_loop(), send_json=relay.send_json, send_bytes=relay.send_bytes,
         run_turn=run, history=[], transcripts=True, message_ids=Ids(), tail_fallback=0,
