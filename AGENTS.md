@@ -1,4 +1,17 @@
-# Repository-specific guidance
+# Repository guidance
+
+## Keep it simple
+
+- Implement only what the user requested. A possible future feature is not a requirement.
+- Do not invent extension negotiation, capability frameworks, modes, credentials,
+  identifiers, endpoints, or migration protocols to support a simple change.
+- Prefer ordinary JSON fields and existing authentication over new abstractions.
+- When asked to remove something, delete it and its scaffolding. Do not replace
+  it with an "out of scope," "unsupported," or "maybe later" paragraph.
+- Keep spec additions small. Do not turn a roughly 50-line request into a framework.
+- Inspect Hermes's existing APIs and behavior before duplicating its functionality.
+
+## Repository-specific guidance
 
 - Never use `to_thread`/`run_in_executor` for queue or event waits: all connections share Hermes's small thread pool. Short blocking database calls may use it.
 - Store optional device settings in the existing JSON column; preserve unknown keys for coexistence with older releases.
