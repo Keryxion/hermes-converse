@@ -65,8 +65,12 @@ an update: it replaces the plugin's code, never the user's state."`).
 
 ## Cutting a version
 
-1. Pick a commit on `main` whose **Test** run is green. The tag must never point at a red commit:
-   the published install command sends every new customer to exactly this one.
+1. Bump `version` in `plugin.yaml` if the previous version has already shipped, and add the entry to
+   `CHANGELOG.md` — `tests/test_manifest.py` holds the two equal. Land the bump on `main` through a
+   pull request before picking a SHA: the tagged commit must already declare the version it is
+   tagged with, or the release ships a manifest that contradicts its own tag.
+2. Pick the bump commit on `main` once its **Test** run is green. The tag must never point at a red
+   commit: the published install command sends every new customer to exactly this one.
 
    `Test` is the unit suite, and green there is not the whole story. The live client-contract suite
    (`.crow/arya-test.yaml`, `Keryxion/arya-test` against penny) runs only on a deployment, so a plain
@@ -75,9 +79,7 @@ an update: it replaces the plugin's code, never the user's state."`).
    claim a version is validated. Prefer a commit the live suite has actually run green against. When
    there is none, cut the tag anyway rather than leave `/start/` tracking `main`, but say in the
    changelog entry which suites did and did not run — that is what v0.1.0 does.
-2. Bump `version` in `plugin.yaml` if the previous version has already shipped, and add the entry to
-   `CHANGELOG.md` — `tests/test_manifest.py` holds the two equal.
-3. Tag and release:
+3. Tag and release that commit:
 
    ```bash
    git tag -a v<version> <sha> -m "hermes-converse <version>"

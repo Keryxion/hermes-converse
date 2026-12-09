@@ -28,6 +28,12 @@ characters and nothing else, there is no `owner/repo@tag` form, and `hermes plug
 neither tags nor GitHub Releases. Drop the `--ref` and it clones the tip of `main`, so you get
 whatever merged last. See [releasing](docs/releasing.md) for the current version and how to move a pin.
 
+The pin is a snapshot of `main` from 2026-11-28; the rest of this README tracks current `main`.
+v0.1.0 predates the OAuth device flow under [Talk to it](#talk-to-it): on the pin, a client
+authenticates with the profile `API_SERVER_KEY`, which is not a voice-only credential — the same key
+also opens the Converse admin socket. Install a newer commit to use device onboarding and
+individually revocable voice tokens.
+
 Requirements: Hermes **0.21.6 or newer** (`requires_hermes` in `plugin.yaml`; Hermes records a load
 error and never runs `register()` on an older release), the `api_server` platform enabled with an
 `API_SERVER_KEY`, an STT provider (`stt.provider`, local whisper works) and a TTS provider
