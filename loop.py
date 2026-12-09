@@ -1966,8 +1966,6 @@ async def _run_turn(d: _Driver, turn: _Turn, tt: Any) -> str:
                     # Arm before turn_done so an immediate state report cannot be lost.
                     if session.finish_turn(turn.turn_id, d.tail_fallback if turn.pcm_chunks else 0):
                         next_action = "listen"
-                    # Read before the new action is recorded: whether the device was already listening.
-                    already_listening = getattr(session, "exchange_listening", lambda: False)()
                     record_action = getattr(session, "record_next_action", None)
                     if record_action is not None:
                         record_action(next_action)
@@ -1987,13 +1985,12 @@ async def _run_turn(d: _Driver, turn: _Turn, tt: Any) -> str:
                         getattr(session, "session_id", None), turn.turn_id, outcome, len(turn.result.get("reply") or ""),
                         sum(len(p) for p in turn.spoken_parts), turn.pcm_chunks, next_action, action_source)
                     # Ordinary completion preserves the device's interaction mode. An explicit output question
-                    # can open listening on a device that is not already listening; an ordinary or replayed reply
-                    # never reopens a released PTT mic. An interrupted, cancelled or failed turn carries nothing:
+                    # asks for listening, whatever the server believes the device is doing; an ordinary or replayed
+                    # reply never reopens a released PTT mic. An interrupted, cancelled or failed turn carries nothing:
                     # its ending leaves the microphone where it is.
                     turn_done: dict[str, Any] = {"type": "turn_done", "turn_id": turn.turn_id}
                     if next_action == "standby" or (
-                            completed and not already_listening
-                            and turn.output is not None and turn.output.next_action == "listen"
+                            completed and turn.output is not None and turn.output.next_action == "listen"
                             and not turn.output.unheard):
                         turn_done["next_action"] = next_action
                     await d.send_json(turn_done)

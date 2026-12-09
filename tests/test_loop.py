@@ -1796,8 +1796,9 @@ def test_a_cancelled_outbound_question_does_not_open_the_microphone():
     assert "next_action" not in _turn_done_frame(sent)
 
 
-def test_an_outbound_question_leaves_an_already_listening_device_alone():
-    """`listen` only switches a device that is not listening; one still listening is left as is."""
+def test_an_outbound_question_asks_for_listening_whatever_the_server_believes():
+    """The server cannot know that the device's quiet threshold has not ended its exchange, so an
+    approval question always carries `listen`; a device still listening stays listening."""
     from hermes_converse.loop import ConversationOutput
 
     class _ListeningSession(_FakeConverseSession):
@@ -1805,7 +1806,7 @@ def test_an_outbound_question_leaves_an_already_listening_device_alone():
             return True
 
     session = _ListeningSession([ConversationOutput("Okay?", "approval", next_action="listen")])
-    assert "next_action" not in _turn_done_frame(_run_driver(session, [], []))
+    assert _turn_done_frame(_run_driver(session, [], []))["next_action"] == "listen"
 
 
 def test_the_session_remembers_whether_it_left_the_device_listening():
