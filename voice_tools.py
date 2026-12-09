@@ -442,7 +442,7 @@ def register_tools(ctx: Any, hub: Any) -> None:
         with lock:
             silent_turns[key] = silent_turns.get(key, True) and not args["text"].strip()
 
-    def allow_empty_response(*, session_id=None, turn_id=None, platform=None, **kw):
+    def accept_empty_reply(*, session_id=None, turn_id=None, platform=None, **kw):
         if platform != "converse" or not session_id or not turn_id:
             return None
         with lock:
@@ -464,6 +464,6 @@ def register_tools(ctx: Any, hub: Any) -> None:
     register_hook = getattr(ctx, "register_hook", None)
     if register_hook is not None:
         register_hook("post_tool_call", post_tool_call)
-        register_hook("allow_empty_response", allow_empty_response)
+        register_hook("accept_empty_reply", accept_empty_reply)
         register_hook("transform_llm_output", transform_llm_output)
         register_hook("on_session_end", on_session_end)

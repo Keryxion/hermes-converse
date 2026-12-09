@@ -456,19 +456,6 @@ for local mono PCM16 recordings at 16 kHz. They replay the recording quietly
 original volume to verify interruption still works. Quiet speech must also
 remain detectable as ordinary idle input. Private room audio is not committed.
 
-### Intentional silence
-
-Allow voice turns to finish silently with Hermes's gateway setting:
-
-```yaml
-platforms:
-  converse:
-    allow_silence: true
-```
-
-A successful `report_false_wake` or empty `speak_this` authorizes silent completion
-for that exact turn before empty-response retries. Failed reports do not authorize it.
-
 ## Disclosure
 
 The plugin opens one authenticated route on the API server you already run. Microphone audio is
