@@ -1347,3 +1347,115 @@ def test_index_admission_refuses_busy_mutex_and_expired_deadline(tmp_path, monke
         assert not recording.append_turn_log(row)
     assert not recording.append_turn_log(row, deadline=recording.time.monotonic() - 1)
     assert not (recording.ROOT / 'turns.jsonl').exists()
+
+
+def test_retry_interval_is_per_row_across_inline_and_background_attempts(monkeypatch):
+    clock, calls = [10.0], []
+    monkeypatch.setattr(recording, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(recording, '_mute_disarmed', False)
+    monkeypatch.setattr(recording, '_enabled', lambda: True)
+    monkeypatch.setattr(recording, 'append_turn_log', lambda row, **kwargs: calls.append(row['turn_id']) or False)
+    session = SimpleNamespace(_recording_turn_rows={tid: {'turn_id': tid} for tid in ('a', 'b')})
+    recording._complete_turn(session, 'a')
+    deadline = session._recording_pending_completions['a']
+    clock[0] = 10.01
+    recording._complete_turn(session, 'b')
+    recording._flush_completions(session)
+    assert calls == ['a', 'b']
+    clock[0] = 10.11
+    recording._flush_completions(session)
+    assert calls == ['a', 'b', 'a', 'b']
+    assert session._recording_pending_completions['a'] == deadline
+
+
+def test_maintenance_preserves_complete_rows_that_fit_after_repair(tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    recording.ROOT.mkdir()
+    monkeypatch.setattr(recording, 'TURN_LOG_MAX_BYTES', 256)
+    rows = [{'event': 'turn', 'text': char * 50} for char in 'ab']
+    complete = ''.join(json.dumps(row) + '\n' for row in rows).encode()
+    assert 128 < len(complete) <= 256
+    path = recording.ROOT / 'turns.jsonl'
+    path.write_bytes(complete + b'x' * 200)
+    recording._cleanup()
+    assert path.read_bytes() == complete
+
+
+def test_refused_write_does_not_attempt_rollback(tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    assert recording.append_turn_log({'event': 'turn', 'turn_id': 'old'})
+    path = recording.ROOT / 'turns.jsonl'
+    original = path.read_bytes()
+    fdopen, mutate = recording.os.fdopen, recording._index_write
+    class NoTruncate:
+        def __init__(self, handle): self.handle = handle
+        def __getattr__(self, name): return getattr(self.handle, name)
+        def __enter__(self): return self
+        def __exit__(self, *args): self.handle.close()
+        def truncate(self, *args): raise AssertionError('refused write attempted rollback')
+    monkeypatch.setattr(recording.os, 'fdopen', lambda fd, mode, **kwargs:
+                        NoTruncate(fdopen(fd, mode, **kwargs)) if mode == 'ab' else fdopen(fd, mode, **kwargs))
+    def refuse(operation, *args, **kwargs):
+        if operation.__name__ == 'write':
+            raise InterruptedError('synthetic admission refusal')
+        return mutate(operation, *args, **kwargs)
+    monkeypatch.setattr(recording, '_index_write', refuse)
+    assert not recording.append_turn_log({'event': 'turn', 'turn_id': 'refused'})
+    assert path.read_bytes() == original
+
+
+async def test_committed_summary_is_not_replayed_after_close_error(den, tmp_path, monkeypatch):
+    import errno
+    configure(monkeypatch, tmp_path)
+    recorder = recording.ServerRecording(den.session)
+    recorder.close()
+    await recorder.wait_closed()
+    den.session._recording_turn_rows['once'] = {'event': 'turn', 'turn_id': 'once'}
+    fdopen = recording.os.fdopen
+    class CloseError:
+        def __init__(self, handle): self.handle = handle
+        def __getattr__(self, name): return getattr(self.handle, name)
+        def __enter__(self): return self
+        def __exit__(self, *args):
+            self.handle.close()
+            raise OSError(errno.EIO, 'synthetic close error after committed append')
+    monkeypatch.setattr(recording.os, 'fdopen', lambda fd, mode, **kwargs:
+                        CloseError(fdopen(fd, mode, **kwargs)) if mode == 'ab' else fdopen(fd, mode, **kwargs))
+    await recorder.finish_detached({'type': 'turn_finished', 'turn_id': 'once'})
+    await recorder.wait_index()
+    rows = [json.loads(line) for line in (recording.ROOT / 'turns.jsonl').read_text().splitlines()]
+    assert len(rows) == 1 and rows[0]['turn_id'] == 'once'
+    assert not den.session._recording_pending_completions
+
+
+async def test_relay_wait_recordings_settles_deferred_index(den, tmp_path, monkeypatch):
+    from hermes_converse.catchup import Relay
+    configure(monkeypatch, tmp_path)
+    recorder = recording.ServerRecording(den.session)
+    recorder.close()
+    await recorder.wait_closed()
+    den.session._recording_turn_rows['settled'] = {'event': 'turn', 'turn_id': 'settled'}
+    relay = Relay(None)
+    relay.recording = recorder
+    relay.recording = None
+    refused = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    append = recording.append_turn_log
+    def refuse(row, **kwargs):
+        loop.call_soon_threadsafe(refused.set)
+        return False
+    monkeypatch.setattr(recording, 'append_turn_log', refuse)
+    relay.record_transcript({'type': 'turn_finished', 'turn_id': 'settled'})
+    waiter = asyncio.create_task(relay.wait_recordings())
+    try:
+        await asyncio.wait_for(refused.wait(), 3)
+        await asyncio.sleep(0)
+        assert not waiter.done()
+        await asyncio.wait_for(recorder.wait_closed(wait_for_samples=False), 3)
+        monkeypatch.setattr(recording, 'append_turn_log', append)
+        await asyncio.wait_for(waiter, 3)
+        assert json.loads((recording.ROOT / 'turns.jsonl').read_text())['turn_id'] == 'settled'
+    finally:
+        monkeypatch.setattr(recording, 'append_turn_log', append)
+        await waiter
+        await recorder.wait_closed()

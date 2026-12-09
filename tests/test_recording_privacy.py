@@ -649,17 +649,19 @@ def test_disabled_maintenance_only_deletes_without_rewriting_index(tmp_path, mon
     assert not list(recording.ROOT.glob('turns-*.tmp'))
 
 
-def test_mute_between_maintenance_chunks_prevents_copy_and_publish(tmp_path, monkeypatch):
+@pytest.mark.parametrize('retained_size', [100000, 60000])
+def test_mute_between_maintenance_chunks_prevents_copy_and_publish(tmp_path, monkeypatch, retained_size):
     import json
     configure(monkeypatch, tmp_path)
     recording.ROOT.mkdir()
     monkeypatch.setattr(recording, 'TURN_LOG_MAX_BYTES', 131072)
     index = recording.ROOT / 'turns.jsonl'
-    original = ''.join(json.dumps({'event': 'turn', 'text': 'x' * size}) + '\n' for size in (60000, 100000)).encode()
+    original = ''.join(json.dumps({'event': 'turn', 'text': 'x' * size}) + '\n' for size in (160000 - retained_size, retained_size)).encode()
     index.write_bytes(original)
     mutate = recording._index_write
-    chunks = []
+    chunks, attempted = [], []
     def disarm_after_chunk(operation, *args, **kwargs):
+        attempted.append(operation.__name__)
         result = mutate(operation, *args, **kwargs)
         if operation.__name__ == 'write':
             chunks.append(len(args[0]))
@@ -667,6 +669,7 @@ def test_mute_between_maintenance_chunks_prevents_copy_and_publish(tmp_path, mon
         return result
     monkeypatch.setattr(recording, '_index_write', disarm_after_chunk)
     recording._cleanup()
-    assert chunks == [65536]
+    assert chunks == [min(65536, len(original.splitlines(keepends=True)[-1]))]
+    assert ('rename' in attempted) == (retained_size <= 65536)
     assert index.read_bytes() == original
     assert not list(recording.ROOT.glob('turns-*.tmp'))

@@ -868,11 +868,16 @@ def _flush_completions(session):
     # Every caller holds _write_lock; pending ownership survives the source writer.
     pending = session.__dict__.setdefault('_recording_pending_completions', {})
     rows = session.__dict__.setdefault('_recording_turn_rows', {})
+    next_attempt = session.__dict__.setdefault('_recording_completion_next', {})
     for tid, deadline in tuple(pending.items()):
         armed = (_enabled() and not _mute_disarmed
                  and not getattr(session, '_diagnostic_disarmed', False))
         row = rows.get(tid)
-        if armed and row is not None and time.monotonic() < deadline:
+        now = time.monotonic()
+        if armed and row is not None and now < deadline:
+            if now < next_attempt.get(tid, 0):
+                continue
+            next_attempt[tid] = now + .1
             try:
                 if not append_turn_log(row, deadline=deadline):
                     continue
@@ -884,6 +889,7 @@ def _flush_completions(session):
             log.warning('turn index retry expired: %s', tid)
         rows.pop(tid, None)
         pending.pop(tid, None)
+        next_attempt.pop(tid, None)
 
 
 TURN_LOG_MAX_BYTES = 16 * 1024 * 1024
@@ -970,6 +976,8 @@ def _compact_turn_log(directory, *, maintenance=False, deadline=None):
         fd = os.open('turns.jsonl', os.O_RDWR | os.O_NOFOLLOW, dir_fd=directory)
         with os.fdopen(fd, 'rb') as source:
             end = _repair_turn_log(fd, mutate)
+            if maintenance and end <= TURN_LOG_MAX_BYTES:
+                return True
             source.seek(max(0, end - TURN_LOG_MAX_BYTES))
             window = source.read(TURN_LOG_MAX_BYTES)
         newest = window.rfind(b'\n', 0, len(window) - 1) + 1
@@ -1002,6 +1010,7 @@ def append_turn_log(row, *, deadline=None):
         raise OSError(errno.EFBIG, 'turn log row exceeds size cap')
     if not _turn_log_lock.acquire(blocking=False):
         return False
+    committed = False
     try:
         with _locked_directory(create=True, lock=False) as directory:
             if deadline is not None and time.monotonic() >= deadline:
@@ -1030,20 +1039,28 @@ def append_turn_log(row, *, deadline=None):
                 fd = os.open('turns.jsonl', os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW, dir_fd=directory)
             with os.fdopen(fd, 'ab', buffering=0) as log_file:
                 original_end = log_file.seek(0, os.SEEK_END)
-                try:
-                    if _index_write(log_file.write, data, deadline=deadline) != len(data):
-                        raise OSError('incomplete turn log write')
-                except BaseException:
-                    log_file.truncate(original_end)
-                    raise
+                def write():
+                    try:
+                        if log_file.write(data) != len(data):
+                            raise OSError('incomplete turn log write')
+                    except BaseException:
+                        log_file.truncate(original_end)
+                        raise
+                _index_write(write, deadline=deadline)
+                committed = True
                 try:
                     if os.fstat(log_file.fileno()).st_size > TURN_LOG_MAX_BYTES:
                         if not _compact_turn_log(directory):
                             log.warning('turn log compaction deferred: disk reserve or directory contention')
                 except OSError:
                     log.warning('turn log compaction failed after append', exc_info=True)
-    except InterruptedError:
-        return False
+    except OSError as exc:
+        if committed:
+            log.warning('turn index cleanup failed after committed append', exc_info=True)
+            return True
+        if isinstance(exc, InterruptedError):
+            return False
+        raise
     finally:
         _turn_log_lock.release()
     return True
@@ -1198,6 +1215,12 @@ class ServerRecording:
             self._preservations.add(task)
             task.add_done_callback(self._preservations.discard)
 
+    async def wait_index(self):
+        self._schedule_completions()
+        task = getattr(self._session, '_recording_index_task', None)
+        if task is not None:
+            await asyncio.shield(task)
+
     async def finish_detached(self, frame):
         """Drain old source events, then finalize text metadata without opening any audio files."""
         try:
@@ -1309,9 +1332,7 @@ class ServerRecording:
             await asyncio.shield(self._task)
         if not wait_for_samples:
             return
-        task = getattr(self._session, '_recording_index_task', None)
-        if task is not None:
-            await asyncio.shield(task)
+        await self.wait_index()
         while self._preservations:
             pending = tuple(self._preservations)
             await asyncio.gather(*pending, return_exceptions=True)
