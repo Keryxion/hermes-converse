@@ -1146,25 +1146,34 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
         )
 
     detached = False
-    pump = resuming = ordinary_worker = resume_operation = resume_waiter = None
+    pump = resuming = ordinary_worker = resume_operation = resume_waiter = resume_waiter_task = None
     driver = adopted.driver if adopted is not None else asyncio.ensure_future(_drive_turns())
     fence = asyncio.create_task(named_connection.replaced.wait())
     try:
         if adopted is not None and (resume := control.get("resume")) is not None:
             def resume_failure():
+                nonlocal detached
                 if relay.ws is ws:
                     relay.ws = None
+                    # Decide retention at attachment loss, before joining replay can settle the turn.
+                    detached = (not explicit_stop and hub is not None and attachment is not None
+                                and (not client.settled or control.get("active", lambda: False)())
+                                and not driver.done())
             control["resume_failure"] = resume_failure
             resume_waiter = resume(transcripts)  # admit synchronously before any old task can run
             resume_operation = control.get("resume_task")
+            resume_waiter_task = asyncio.create_task(resume_waiter)
             async def resume_connection():
                 try:
                     async with asyncio.timeout(REPLACEMENT_TIMEOUT):
-                        await resume_waiter
+                        await asyncio.shield(resume_waiter_task)
                 except TimeoutError:
-                    if relay.ws is ws:
-                        relay.ws = None
+                    resume_failure()  # detach before child cancellation can wake terminal output
                     raise ConnectionResetError("reconnect snapshot timed out") from None
+                finally:
+                    if not resume_waiter_task.done():
+                        resume_waiter_task.cancel()
+                        await asyncio.gather(resume_waiter_task, return_exceptions=True)
             resuming = asyncio.create_task(resume_connection())
         else:
             ordinary_ready.set()
@@ -1199,8 +1208,9 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
     except (asyncio.CancelledError, RuntimeError, ConnectionResetError):
         # aiohttp may cancel the request handler on disconnect before the pump returns.
         # Preserve the same running turn as on an ordinary socket close.
-        detached = (not explicit_stop and hub is not None and attachment is not None
-                    and (not client.settled or control.get("active", lambda: False)()) and not driver.done())
+        detached = (not explicit_stop and not driver.done()
+                    and (detached or (hub is not None and attachment is not None
+                         and (not client.settled or control.get("active", lambda: False)()))))
     except Exception:
         logger.exception("converse loop crashed")
     finally:
@@ -1223,6 +1233,8 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
             resuming.cancel()
         if resume_operation is not None:
             resume_operation.cancel()
+        if resume_waiter_task is not None:
+            resume_waiter_task.cancel()
         if ordinary_worker is not None:
             ordinary_worker.cancel()
         if pump is not None:
@@ -1235,6 +1247,7 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
         fence.cancel()
         await asyncio.gather(*([] if resuming is None else [resuming]),
                              *([] if resume_operation is None else [resume_operation]),
+                             *([] if resume_waiter_task is None else [resume_waiter_task]),
                              *([] if ordinary_worker is None else [ordinary_worker]),
                              *([] if pump is None else [pump]), *([] if detached else [driver]),
                              *wake_tasks, fence, recording.wait_closed(),
