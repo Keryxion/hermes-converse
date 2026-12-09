@@ -1064,3 +1064,19 @@ async def test_rejected_low_space_marker_keeps_source_recording(den, tmp_path, m
     finally:
         recorder.close()
         await recorder.wait_closed()
+
+
+def test_successful_report_authorizes_only_its_exact_empty_turn():
+    tools, hooks = {}, {}
+    register_tools(SimpleNamespace(register_tool=lambda *, name, **kw: tools.update({name: kw}),
+                                   register_hook=hooks.__setitem__), None)
+    origin = dict(session_id='s', turn_id='t', platform='converse')
+    assert hooks['allow_empty_response'](**origin) is None
+    hooks['post_tool_call'](tool_name='report_false_wake', args={}, result='{"result":"no_wake"}', **origin)
+    assert hooks['allow_empty_response'](**origin) is None
+    hooks['post_tool_call'](tool_name='report_false_wake', args={}, result='{"result":"ok"}', **origin)
+    assert hooks['allow_empty_response'](**origin) is True
+    assert hooks['allow_empty_response'](**{**origin, 'turn_id': 'later'}) is None
+    assert hooks['allow_empty_response'](**{**origin, 'platform': 'telegram'}) is None
+    hooks['on_session_end'](**origin)
+    assert hooks['allow_empty_response'](**origin) is None
