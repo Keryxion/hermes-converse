@@ -1081,3 +1081,40 @@ def test_successful_report_authorizes_only_its_exact_empty_turn():
     assert hooks['accept_empty_reply'](**{**origin, 'platform': 'telegram'}) is None
     hooks['on_session_end'](**origin)
     assert hooks['accept_empty_reply'](**origin) is None
+
+
+async def test_maintenance_lock_rejects_marker_without_stopping_source(den, tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    recorder = recording.ServerRecording(den.session)
+    written = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    write = recording._ConversationFiles.write
+    def observe(files, item):
+        result = write(files, item)
+        if isinstance(item, bytes):
+            loop.call_soon_threadsafe(written.set)
+        return result
+    monkeypatch.setattr(recording._ConversationFiles, 'write', observe)
+    try:
+        recorder.diagnostic({'type': 'capture_started', 'capture_id': 'a' * 32})
+        recorder.audio(bytes(320))
+        await asyncio.wait_for(written.wait(), 3)
+        written.clear()
+        monkeypatch.setattr(recording, 'TURN_LOG_MAX_BYTES', 512)
+        path = recording.ROOT / 'turns.jsonl'
+        original = (json.dumps({'event': 'turn', 'text': 'x' * 600}) + '\n').encode()
+        path.write_bytes(original)  # Previous committed append whose compaction was deferred.
+        marker = {'type': 'review_requested', 'capture_id': 'a' * 32}
+        with recording._locked_directory():
+            assert not await recorder.report(marker)
+            assert path.read_bytes() == original
+            recorder.audio(bytes(320))
+            await asyncio.wait_for(written.wait(), 3)
+            assert not recorder._task.done()
+        assert await recorder.report(marker)
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        assert rows[-1]['event'] == 'review_requested'
+        assert path.stat().st_size <= recording.TURN_LOG_MAX_BYTES
+    finally:
+        recorder.close()
+        await recorder.wait_closed()

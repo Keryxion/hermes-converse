@@ -908,7 +908,10 @@ def _compact_turn_log(directory):
         tail = window[min(cut, newest):]
         if not _turn_log_has_space(directory, len(tail)):
             return False
-        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
         try:
             target = _open_private(directory, name, 'wb')
             try:
@@ -964,7 +967,7 @@ def append_turn_log(row):
             try:
                 if os.fstat(log_file.fileno()).st_size > TURN_LOG_MAX_BYTES:
                     if not _compact_turn_log(directory):
-                        log.warning('turn log compaction skipped: insufficient disk reserve')
+                        log.warning('turn log compaction deferred: disk reserve or directory contention')
             except OSError:
                 log.warning('turn log compaction failed after append', exc_info=True)
     return True
