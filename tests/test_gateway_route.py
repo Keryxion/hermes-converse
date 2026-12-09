@@ -362,8 +362,8 @@ async def test_client_standby_report_starts_wake_deadline(monkeypatch):
         assert session._wake_report_deadline is None
         reported = asyncio.Event()
         end_exchange = session.end_exchange
-        def observe_standby():
-            end_exchange()
+        def observe_standby(turn_id=None):
+            end_exchange(turn_id)
             reported.set()
         monkeypatch.setattr(session, 'end_exchange', observe_standby)
         await ws.send_json({'type': 'state', 'state': 'standby'})
@@ -418,3 +418,40 @@ async def test_reconnect_does_not_wait_for_sample_preservation(tmp_path, monkeyp
             await recorder.wait_closed()
         await replacement.send_json({'stop': True})
         await replacement.close()
+
+
+@pytest.mark.parametrize('pending', [False, True])
+async def test_stale_standby_does_not_end_new_exchange(monkeypatch, pending):
+    fake = _patch(monkeypatch)
+    harness = Harness(fake)
+    async with harness as client:
+        ws, _ = await _connect(client)
+        session = next(iter(harness.route.hub._attachments.values())).session
+        session.begin_turn('old')
+        session.end_turn()
+        session.note_claim('new-wake')
+        session.note_wake('new-wake', 'Arya')
+        session._wake_capture = {'capture_id': 'a' * 32, 'claim_id': 'new-wake'}
+        if not pending:
+            session.begin_turn('new')
+        session.record_next_action('listen')
+        received = asyncio.Event()
+        end_exchange = session.end_exchange
+        def observe(turn_id=None):
+            end_exchange(turn_id)
+            received.set()
+        monkeypatch.setattr(session, 'end_exchange', observe)
+        await ws.send_json({'type': 'state', 'turn_id': 'old', 'state': 'standby'})
+        await asyncio.wait_for(received.wait(), 3)
+        assert session._wake_report_deadline is None
+        assert session.exchange_listening()
+        assert session._claim_id == 'new-wake'
+        received.clear()
+        frame = {'type': 'state', 'state': 'standby'}
+        if not pending:
+            frame['turn_id'] = 'new'
+        await ws.send_json(frame)
+        await asyncio.wait_for(received.wait(), 3)
+        assert session._wake_report_deadline is not None
+        assert not session.exchange_listening()
+        await ws.close()

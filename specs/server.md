@@ -710,7 +710,7 @@ and queue nothing.
 
 Marks a recent wake capture for export as described in [recordings.md](recordings.md).
 On ok, silences the turn as an empty `speak_this` does and acts as `standby`.
-Results: ok, recording_off, no_wake, already_reported, not_a_device, not_attached; only ok has effects.
+Results: ok, recording_off, no_wake, already_reported, not_a_device, not_attached; only ok has effects, after marker acknowledgement.
 
 ### `controls`
 

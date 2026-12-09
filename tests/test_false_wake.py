@@ -29,7 +29,7 @@ def den(monkeypatch):
 
     async def report(**args):
         # Hermes runs a plain tool handler on a worker thread.
-        return json.loads(await asyncio.to_thread(make_handlers(hub)["report_false_wake"], args))["result"]
+        return json.loads(await asyncio.to_thread(lambda: asyncio.run(make_handlers(hub)["report_false_wake"](args))))["result"]
 
     return SimpleNamespace(session=session, turn=turn, report=report, env=env, hub=hub)
 
@@ -78,7 +78,7 @@ async def test_the_report_names_the_wake_capture_even_from_a_follow_up(den, tmp_
 async def test_without_a_recording_nothing_happens(den):
     wake(den.session)
     assert await den.report() == "recording_off"
-    assert den.session.request_review('den', '') == 'recording_off'
+    assert await den.session.request_review('den', '') == 'recording_off'
     assert not den.turn.standby and not den.turn.exclusive
 
 
@@ -274,7 +274,7 @@ async def test_review_marker_after_standby_does_not_open_a_recording(den, tmp_pa
         async with asyncio.timeout(5):
             while not any('recording_ended' in p.read_text() for p in recording.ROOT.glob('input-*.jsonl')):
                 await asyncio.sleep(.01)
-        assert den.session.request_review('den', 'please inspect the last reply') == 'ok'
+        assert await den.session.request_review('den', 'please inspect the last reply') == 'ok'
     finally:
         den.session.stop()
         recorder.close()
@@ -325,3 +325,83 @@ async def test_burst_spanning_endpoint_excludes_later_report_samples(den, tmp_pa
         samples = np.frombuffer(wav.readframes(wav.getnframes()), dtype='<i2')
     assert 4500 in samples
     assert 12000 not in samples
+
+
+@pytest.mark.parametrize('kind', ['report_false_wake', 'request_review'])
+@pytest.mark.parametrize('failure', ['queue_full', 'disabled', 'write_error'])
+async def test_rejected_marker_can_be_retried_without_standby(den, tmp_path, monkeypatch, kind, failure):
+    configure(monkeypatch, tmp_path)
+    monkeypatch.setattr(recording, 'QUEUE_SIZE', 2)
+    recorder = recording.ServerRecording(den.session)
+    den.session._wake_capture = {'capture_id': 'a' * 32, 'claim_id': 'w1', 'wake_word': 'Arya'}
+    den.session._diagnostic_capture_id = 'a' * 32
+    recorder.diagnostic({'type': 'capture_started', 'capture_id': 'a' * 32, 'wake': True})
+    append = recording.append_turn_log
+    if failure == 'queue_full':
+        recorder.frame({'type': 'ready'})
+    elif failure == 'disabled':
+        monkeypatch.setenv('HERMES_CONVERSE_SERVER_RECORDING', '0')
+    else:
+        def fail(row):
+            raise OSError('synthetic marker write failure')
+        monkeypatch.setattr(recording, 'append_turn_log', fail)
+    handler = make_handlers(den.hub)[kind]
+    assert json.loads(await handler({'reason': 'synthetic test'}))['result'] == 'recording_off'
+    assert not den.session._wake_reported
+    assert not den.turn.standby and not den.turn.exclusive
+    recorder.close()
+    await recorder.wait_closed()
+    monkeypatch.setenv('HERMES_CONVERSE_SERVER_RECORDING', '1')
+    monkeypatch.setattr(recording, 'append_turn_log', append)
+    retry = recording.ServerRecording(den.session)
+    try:
+        assert json.loads(await handler({'reason': 'retry'}))['result'] == 'ok'
+        assert den.session._wake_reported is (kind == 'report_false_wake')
+        rows = [json.loads(line) for line in (recording.ROOT / 'turns.jsonl').read_text().splitlines()]
+        assert len(rows) == 1 and rows[0]['reason'] == 'retry'
+    finally:
+        retry.close()
+        await retry.wait_closed()
+
+
+async def test_concurrent_reports_commit_one_marker(den, tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    recorder = recording.ServerRecording(den.session)
+    den.session._wake_capture = {'capture_id': 'a' * 32, 'claim_id': 'w1', 'wake_word': 'Arya'}
+    try:
+        results = await asyncio.gather(den.report(reason='first'), den.report(reason='second'))
+        assert sorted(results) == ['already_reported', 'ok']
+        rows = [json.loads(line) for line in (recording.ROOT / 'turns.jsonl').read_text().splitlines()]
+        assert len(rows) == 1
+    finally:
+        recorder.close()
+        await recorder.wait_closed()
+
+
+async def test_standby_before_vad_keeps_committed_wake_and_deadline(den, tmp_path, monkeypatch):
+    import time
+    configure(monkeypatch, tmp_path)
+    recorder = recording.ServerRecording(den.session)
+    wake(den.session)
+    # Commit and standby arrive before the input worker has identified the capture.
+    den.session.feed_audio(np.concatenate([pcm_block(level) for level in SPEECH + [60] * 200]).tobytes(), recorder.audio)
+    den.session.commit()
+    den.session.end_exchange()
+    deadline = den.session._wake_report_deadline
+    assert deadline is not None
+    den.session.start()
+    try:
+        async with asyncio.timeout(5):
+            while den.session.transcripts.empty():
+                await asyncio.sleep(.01)
+        den.session.transcripts.get_nowait()
+        assert den.session._wake_capture['claim_id'] == 'w1'
+        assert den.session._wake_report_deadline == deadline
+        assert den.session.take_origin() == ('w1', 'wake')
+        assert den.session.take_origin() == (None, 'speech')
+        assert 29 < deadline - time.monotonic() <= 30
+        assert await den.report() == 'ok'
+    finally:
+        den.session.stop()
+        recorder.close()
+        await recorder.wait_closed()

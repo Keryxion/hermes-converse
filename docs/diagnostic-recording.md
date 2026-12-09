@@ -46,7 +46,11 @@ To flag a false wake, tell the assistant it was not being called. `report_false_
 one marker targeting the most recent wake; a wake can only be flagged once. It remains eligible
 until another wake is granted or 30 seconds after the exchange ends, whichever comes first.
 The client's existing `state: standby` report ends a quiet exchange; quiet ticks only report
-elapsed received silence. Explicit sign-off still ends the exchange.
+elapsed received silence. Standby applies only to its matching exchange and preserves the
+claim for speech already committed but awaiting VAD, keeping the original standby deadline.
+Explicit sign-off still ends the exchange. A successful false-wake
+report suppresses the spoken reply and requests standby, so the device goes quiet and stops
+listening; see [the tool behavior](../specs/server.md#report_false_wake).
 
 Say “please review this” to append a review marker. `request_review` asks “What should I look at?”
 when no reason was given inline, stores the answer as the reason, and saves an empty reason if
@@ -78,7 +82,10 @@ bounded chunks outside the process-wide recorder write lock. Other sessions cont
 reconnect settlement drains the source writer without waiting for sample preservation.
 Each source WAV must match its recorded device/inode identity; a replaced WAV is refused.
 Creation and each copy chunk respect the existing free-space reserve. Mute stops pending
-preservation before publication; incomplete temporary folders are removed.
+preservation before publication; incomplete temporary folders are removed. Startup and hourly
+maintenance also remove abandoned staging folders, skipping live builds by their file locks
+and retaining published negative samples. Reporting tools return success only after the marker
+is written; a rejected marker can be retried and does not request standby.
 
 Review requests remain marker-only. The debugger's **Export audio** selects about the preceding
 five minutes of turns from the same conversation, including the request turn when present.

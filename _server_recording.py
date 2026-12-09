@@ -101,10 +101,30 @@ def _prune(directory, *, reserve=False):
     return len(groups)
 
 
+def _prune_staging():
+    directory = ROOT / 'negative-samples'
+    if directory.is_symlink() or not directory.is_dir():
+        return
+    for entry in directory.iterdir():
+        if not re.fullmatch(r'\.sample-[a-f0-9]{32}', entry.name):
+            continue
+        fd = None
+        try:
+            fd = os.open(entry, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            shutil.rmtree(entry)
+        except (FileNotFoundError, BlockingIOError, NotADirectoryError):
+            pass
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+
 def _cleanup():
     try:
         with _locked_directory() as directory:
             _prune(directory)
+            _prune_staging()
     except (FileNotFoundError, BlockingIOError):
         pass
     except OSError:
@@ -146,6 +166,7 @@ class _Files:
         self.bytes = self.event_count = 0
         self._rms_sum = self._rms_count = 0
         self._carry = b''
+        self._pcm_epoch = None
         self._stem = None
         self._directory_identity = None
         self.start_ms = None
@@ -271,6 +292,9 @@ class _Files:
         if not item:  # mute boundary: never join a sample across it
             self._carry = b''
             return True
+        epoch = getattr(item, 'pcm_epoch', None)
+        if epoch != self._pcm_epoch:
+            self._carry, self._pcm_epoch = b'', epoch
         chunk = self._carry + item
         end = len(chunk) - len(chunk) % 2
         chunk, self._carry = chunk[:end], chunk[end:]
@@ -376,6 +400,7 @@ class _ConversationFiles(_Files):
                     if trim:
                         keep = _Audio(old[trim:])
                         keep.timestamp, keep.sample_end = timestamp, end
+                        keep.pcm_epoch = getattr(old, 'pcm_epoch', None)
                         old = keep
                 elif timestamp < now - PRE_ROLL_SECONDS * 1000:
                     continue
@@ -390,6 +415,7 @@ class _ConversationFiles(_Files):
                     if 0 < excess < len(old) and len(self.pre_roll) < QUEUE_SIZE:
                         keep = _Audio(old[(excess + 1) // 2 * 2:])
                         keep.timestamp, keep.sample_end = timestamp, getattr(old, 'sample_end', None)
+                        keep.pcm_epoch = getattr(old, 'pcm_epoch', None)
                         self.pre_roll.appendleft((timestamp, keep))
                         self.pre_roll_bytes += len(keep)
             return
@@ -406,6 +432,7 @@ class _ConversationFiles(_Files):
                     keep = _Audio(old[(excess + 1) // 2 * 2:])
                     keep.timestamp = old.timestamp
                     keep.sample_end = getattr(old, 'sample_end', None)
+                    keep.pcm_epoch = getattr(old, 'pcm_epoch', None)
                     self.pre_roll.appendleft((timestamp, keep))
                     self.pre_roll_bytes -= len(old) - len(keep)
                     break
@@ -668,14 +695,19 @@ async def preserve_negative(marker, source_stem, pending, armed=lambda: True):
     directory = ROOT / 'negative-samples'
     destination = directory / cid
     temp = directory / ('.sample-' + uuid.uuid4().hex)
+    lease = None
     def prepare():
-        directory.mkdir(mode=0o700, exist_ok=True)
-        if directory.is_symlink():
-            raise OSError('negative-samples is a symlink')
-        if destination.exists():
-            return False
-        temp.mkdir(mode=0o700)
-        return True
+        nonlocal lease
+        with _locked_directory():
+            directory.mkdir(mode=0o700, exist_ok=True)
+            if directory.is_symlink():
+                raise OSError('negative-samples is a symlink')
+            if destination.exists():
+                return False
+            temp.mkdir(mode=0o700)
+            lease = os.open(temp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
     def open_input(name, direction, identity):
         fd = os.open(ROOT / (name + ('.wav' if direction == 'input' else '-output.wav')),
                      os.O_RDONLY | os.O_NOFOLLOW)
@@ -768,8 +800,12 @@ async def preserve_negative(marker, source_stem, pending, armed=lambda: True):
             await _short_io(handle.close)
         await _negative_write(armed, os.rename, temp, destination)
     finally:
-        if await _short_io(temp.exists):
-            await _short_io(shutil.rmtree, temp)
+        try:
+            if await _short_io(temp.exists):
+                await _short_io(shutil.rmtree, temp)
+        finally:
+            if lease is not None:
+                await _short_io(os.close, lease)
 
 
 def _finish_detached(session, frame):
@@ -839,6 +875,7 @@ class ServerRecording:
         self._close_reason = 'disconnected'
         self._closing = False
         self._preservations = set()
+        self._reports = set()
         self._loop = asyncio.get_running_loop()
         self._session = session
         lock = getattr(session, '_state_lock', None)
@@ -884,7 +921,11 @@ class ServerRecording:
                     self._queued_bytes -= len(item)
                 elif isinstance(item, tuple):
                     self._queued_bytes -= len(item[0])
-                if not await asyncio.to_thread(self._write_if_armed, files.write, item):
+                ack = item.pop('_ack', None) if isinstance(item, dict) else None
+                written = await asyncio.to_thread(self._write_if_armed, files.write, item)
+                if ack is not None and not ack.done():
+                    ack.set_result(bool(written))
+                if not written:
                     reason = 'recording_unavailable'
                     break
                 while files.negative_jobs:
@@ -899,6 +940,9 @@ class ServerRecording:
             log.warning('diagnostic recording failed', exc_info=True)
         finally:
             self._queue = None
+            for ack in tuple(self._reports):
+                if not ack.done():
+                    ack.set_result(False)
             lock = getattr(session, '_state_lock', None)
             if lock is not None:
                 with lock:
@@ -930,20 +974,32 @@ class ServerRecording:
     def _record(self, item):
         queue = self._queue
         if queue is None or self._disarmed:
-            return
+            return False
         if not _enabled():
             self.close()
-            return
+            return False
         if queue.qsize() >= QUEUE_SIZE:
             self._overflow('queue_full')
-            return
+            return False
         size = len(item) if isinstance(item, bytes) else len(item[0]) if isinstance(item, tuple) else 0
         if size:
             if self._queued_bytes + size > MAX_PCM_BYTES:
                 self._overflow('queued_audio_limit')
-                return
+                return False
             self._queued_bytes += size
         queue.put_nowait(item)
+        return True
+
+    async def report(self, frame):
+        if self._closing:
+            return False
+        ack = self._loop.create_future()
+        self._reports.add(ack)
+        ack.add_done_callback(self._reports.discard)
+        if not self._record({'event': 'diagnostic', 'frame': frame, '_ack': ack,
+                             'received_unix_ms': int(time.time() * 1000)}):
+            ack.set_result(False)
+        return await asyncio.shield(ack)
 
     def _overflow(self, reason):
         if self._closing:
@@ -961,6 +1017,7 @@ class ServerRecording:
         item = _Audio(data[:MAX_PCM_BYTES])
         stream = getattr(self._session, 'stream', None)
         item.sample_end = getattr(stream, 'received_samples', None)
+        item.pcm_epoch = getattr(stream, 'pcm_epoch', None)
         if item.sample_end is not None:
             item.sample_keep_from = max(0, stream.read_samples - int(self._session._input_rate * PRE_ROLL_SECONDS))
             item.sample_end -= (len(data) - len(item)) // 2

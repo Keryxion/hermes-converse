@@ -40,7 +40,7 @@ on the next event, with reason `files_replaced`; removed audio is never copied b
 Report markers carry diagnostic fields plus `unix_ms`, `session_id` and source `recording`.
 At 16 MiB, atomically keep the newest complete lines (about 8 MiB); there is no age expiry.
 False-wake reports immediately preserve the targeted wake and reply, excluding its report turn,
-in `negative-samples/<capture_id>/` as microphone/reply WAVs and `report.json`, until deleted; input requires consumed sample boundaries.
+in `negative-samples/<capture_id>/` as microphone/reply WAVs and `report.json`, until deleted; input requires consumed sample boundaries. Maintenance prunes unlocked staging only.
 Review markers do not retain audio: export the preceding five minutes of conversation turns
 into `to-review/` as ZIPs of WAV clips and a manifest while source recordings remain available.
 

@@ -817,7 +817,7 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
                                                 commit=frame.get("commit") is True)
                     if frame.get("type") == "state":
                         if frame.get("state") == "standby":
-                            session.end_exchange()
+                            session.end_exchange(frame.get("turn_id"))
                         # Leaving `speaking` for a turn: its audio has played or been discarded.
                         if isinstance(frame.get("turn_id"), str) and frame.get("state") != "speaking":
                             session.playback_ended(frame["turn_id"])

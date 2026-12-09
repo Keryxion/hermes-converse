@@ -207,12 +207,12 @@ def make_handlers(hub: Any) -> dict[str, Callable[..., Any]]:
             attachment.session.unmute()
         return _result("ok")
 
-    def report_false_wake(args: dict, **kw: Any) -> str:
+    async def report_false_wake(args: dict, **kw: Any) -> str:
         error, attachment = device()
         if attachment is None:
             return _result(error)
         reason = args.get("reason")
-        result = attachment.session.report_false_wake(
+        result = await attachment.session.report_false_wake(
             attachment.conversation_id, reason if isinstance(reason, str) else "")
         if result != "ok":
             return _result(result)
@@ -270,8 +270,8 @@ def make_handlers(hub: Any) -> dict[str, Callable[..., Any]]:
                     if session.answer_hook is take:
                         session.answer_hook = None
             reason = await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(ask(), session._worker.get_loop()))
-        return _result(session.request_review(attachment.conversation_id, reason,
-                                             capture_id=capture_id, turn_id=turn_id))
+        return _result(await session.request_review(
+            attachment.conversation_id, reason, capture_id=capture_id, turn_id=turn_id))
 
     async def controls(args: dict, **kw: Any) -> str:
         from .admin import _is_level

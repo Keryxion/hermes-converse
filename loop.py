@@ -102,6 +102,7 @@ class NetworkMicStream:
         self._epoch = 0
         self._read_epoch = 0
         self.received_samples = self.read_samples = 0
+        self.pcm_epoch = 0
         self._last_feed = time.monotonic()
         self.no_data_return = False
         # A feed after this long without audio means the client stopped and resumed sending (for
@@ -146,6 +147,7 @@ class NetworkMicStream:
         with self._feed_lock:
             self._epoch += 1
             self.read_samples = self.received_samples
+            self.pcm_epoch += 1
             self._byte_carry = b""
             self._pending_resume = False
             self.committed = False
@@ -190,6 +192,7 @@ class NetworkMicStream:
                     remaining = self._last_feed + timeout - time.monotonic()
                     if remaining <= 0:
                         self.no_data_return = True
+                        self.pcm_epoch += 1
                         self._byte_carry = b""  # an abandoned half-sample cannot prefix the next stream
                         self.read_samples += len(self._carry)
                         out = np.pad(self._carry, (0, block - len(self._carry)))
@@ -497,6 +500,9 @@ class ConverseSession:
         self._wake_capture: Optional[dict] = None  # the latest capture a wake opened
         self._wake_report_deadline: Optional[float] = None
         self._wake_reported = False
+        self._wake_standby_sample_end = None
+        self._report_lock = asyncio.Lock()
+        self._exchange_turn_id = None
         self.session_id = uuid.uuid4().hex  # echoed in `ready`, joinable across client/server traces
         self.device_name: Optional[str] = None  # trace only; set by the route
         # Trace bookkeeping: the wake claim the current exchange belongs to, the live turn trace,
@@ -652,13 +658,22 @@ class ConverseSession:
             return None, "speech"
         source = "wake" if self._claim_granted and not self._claim_used else "speech"
         self._claim_used = self._claim_used or self._claim_granted
-        return self._claim_id, source
+        claim_id = self._claim_id
+        if self._wake_report_deadline is not None:
+            self._claim_id, self._claim_granted, self._claim_used = None, False, False
+        return claim_id, source
 
     @_session_state
-    def end_exchange(self) -> None:
-        if self._wake_capture is not None and self._wake_report_deadline is None:
+    def end_exchange(self, turn_id=None) -> None:
+        if turn_id is not None and turn_id != self._exchange_turn_id:
+            return
+        if (self._wake_capture is not None or self._wake_pending) and self._wake_report_deadline is None:
             self._wake_report_deadline = time.monotonic() + 30
-        self._claim_id, self._claim_granted, self._claim_used = None, False, False
+        if self._wake_pending:
+            if self._wake_standby_sample_end is None:
+                self._wake_standby_sample_end = self.stream.received_samples
+        else:
+            self._claim_id, self._claim_granted, self._claim_used = None, False, False
         self._exchange_listening = False
 
     @_session_state
@@ -779,6 +794,8 @@ class ConverseSession:
         if claim_id is not None and claim_id == self._claim_id:
             self._wake_capture = None
             self._wake_report_deadline = None
+            self._exchange_turn_id = None
+            self._wake_standby_sample_end = None
             self._wake_reported = False
             self._claim_granted, self._wake_word = True, wake_word
 
@@ -929,6 +946,10 @@ class ConverseSession:
                         logger.debug("converse on_trip callback failed", exc_info=True)
                 self._continuation_capture = busy
                 wake, self._wake_pending = self._wake_pending, False
+                if (wake and self._wake_standby_sample_end is not None
+                        and self.stream.read_samples > self._wake_standby_sample_end):
+                    wake = False
+                    self._claim_id, self._claim_granted, self._claim_used = None, False, False
                 for utterance in (self._queued_utterance, self._active_utterance):
                     if utterance is not None:
                         utterance.superseded = True
@@ -943,7 +964,6 @@ class ConverseSession:
                 if wake:
                     self._wake_capture = {"capture_id": recorder.capture_id, "claim_id": self._claim_id,
                                           "wake_word": self._wake_word}
-                    self._wake_report_deadline = None
                 # Latch capture ownership BEFORE cancellation can finalize the old turn.
                 if self._tail_active:
                     self._interrupt_tail()
@@ -960,38 +980,46 @@ class ConverseSession:
                                  'input_start_sample': max(0, self.stream.read_samples
                                      - sum(len(block) for block in self._pre_roll))})
 
-    def report_false_wake(self, conversation_id: str, reason: str) -> str:
-        """Agent tool hook: record that the wake behind the current exchange was false.
-        Returns ``ok``, ``recording_off`` or ``no_wake``; only ``ok`` wrote anything."""
-        with self._state_lock:
-            if not any(r._queue is not None and not r._disarmed for r in self._diagnostic_recordings):
-                return "recording_off"
-            wake = self._wake_capture
-            if (wake is None or wake["claim_id"] is None or
-                    (self._wake_report_deadline is not None and time.monotonic() >= self._wake_report_deadline)):
-                return "no_wake"
-            if self._wake_reported:
-                return "already_reported"
-            self._wake_reported = True
-            frame = {"type": "false_wake", **wake, "turn_id": self._active_turn_id,
-                     "device_name": self.device_name, "conversation_id": conversation_id, "reason": reason}
-        self._record_diagnostic(frame)
-        return "ok"
+    async def report_false_wake(self, conversation_id: str, reason: str) -> str:
+        return await self._report_marker('false_wake', conversation_id, reason)
 
-    def request_review(self, conversation_id: str, reason: str, *, capture_id=None, turn_id=None) -> str:
-        """Preserve the recorded conversation for a person to investigate."""
+    async def request_review(self, conversation_id: str, reason: str, *, capture_id=None, turn_id=None) -> str:
+        return await self._report_marker('review_requested', conversation_id, reason,
+                                         capture_id=capture_id, turn_id=turn_id)
+
+    async def _report_marker(self, kind, conversation_id, reason, *, capture_id=None, turn_id=None):
         with self._state_lock:
-            if not any(r._queue is not None and not r._disarmed for r in self._diagnostic_recordings):
-                return "recording_off"
-            capture_id = capture_id or getattr(self, '_diagnostic_capture_id', None)
-            turn_id = turn_id or self._active_turn_id
-            if capture_id is None and turn_id is None:
-                return "no_capture"
-            frame = {"type": "review_requested", "capture_id": capture_id,
-                     "turn_id": turn_id,
-                     "device_name": self.device_name, "conversation_id": conversation_id, "reason": reason}
-        self._record_diagnostic(frame)
-        return "ok"
+            recorder = next((r for r in self._diagnostic_recordings
+                             if r._queue is not None and not r._disarmed and not r._closing), None)
+        if recorder is None:
+            return 'recording_off'
+        if asyncio.get_running_loop() is not recorder._loop:
+            return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(
+                self._report_marker(kind, conversation_id, reason, capture_id=capture_id, turn_id=turn_id),
+                recorder._loop))
+        async with self._report_lock:
+            with self._state_lock:
+                wake = self._wake_capture
+                if kind == 'false_wake':
+                    if (wake is None or wake['claim_id'] is None or
+                            (self._wake_report_deadline is not None and time.monotonic() >= self._wake_report_deadline)):
+                        return 'no_wake'
+                    if self._wake_reported:
+                        return 'already_reported'
+                    frame = {'type': kind, **wake, 'turn_id': self._active_turn_id}
+                else:
+                    capture_id = capture_id or getattr(self, '_diagnostic_capture_id', None)
+                    turn_id = turn_id or self._active_turn_id
+                    if capture_id is None and turn_id is None:
+                        return 'no_capture'
+                    frame = {'type': kind, 'capture_id': capture_id, 'turn_id': turn_id}
+                frame.update(device_name=self.device_name, conversation_id=conversation_id, reason=reason)
+            if not await recorder.report(frame):
+                return 'recording_off'
+            with self._state_lock:
+                if kind == 'false_wake' and self._wake_capture is wake:
+                    self._wake_reported = True
+            return 'ok'
 
     def _record_diagnostic(self, frame):
         if frame['type'].startswith(('capture_', 'stt_')) or frame['type'] == 'endpoint':
@@ -1101,6 +1129,7 @@ class ConverseSession:
         if self._active_turn_id != turn_id or not self._turn_active.is_set():
             self._generation += 1
         self._active_turn_id = turn_id
+        self._exchange_turn_id = turn_id
         self._tts_stop = tts_stop
         self._interrupt_callback = on_interrupt
         self._turn_active.set()

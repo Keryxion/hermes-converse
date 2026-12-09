@@ -414,8 +414,10 @@ async def test_negative_scan_yields_to_other_recorders(tmp_path, monkeypatch, mu
     first, second = recording.ServerRecording(owner), recording.ServerRecording(other)
     try:
         cid = 'a' * 32
-        first.diagnostic({'type': 'capture_started', 'capture_id': cid, 'wake': True})
+        owner.stream = __import__('types').SimpleNamespace(received_samples=16000, read_samples=0, pcm_epoch=0)
+        first.diagnostic({'type': 'capture_started', 'capture_id': cid, 'wake': True, 'input_start_sample': 0})
         first.audio(b'\x01\x00' * 16000)
+        first.diagnostic({'type': 'endpoint', 'capture_id': cid, 'input_end_sample': 16000})
         first.diagnostic({'type': 'turn_started', 'capture_id': cid, 'turn_id': 'target'})
         first.diagnostic({'type': 'turn_finished', 'turn_id': 'target', 'next_action': 'listen'})
         first.diagnostic({'type': 'false_wake', 'capture_id': cid, 'turn_id': 'report', 'claim_id': 'w1'})
@@ -430,8 +432,7 @@ async def test_negative_scan_yields_to_other_recorders(tmp_path, monkeypatch, mu
         release.set()
         first.close(); second.close()
         await asyncio.gather(first.wait_closed(), second.wait_closed())
-    if mute:
-        assert not (recording.ROOT / 'negative-samples' / ('a' * 32)).exists()
+    assert (recording.ROOT / 'negative-samples' / ('a' * 32) / 'microphone.wav').exists() is (not mute)
 
 
 async def test_close_drains_already_posted_diagnostic_marker(tmp_path, monkeypatch):
