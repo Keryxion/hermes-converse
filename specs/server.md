@@ -230,8 +230,8 @@ listening. Later speech still works as continuation after a premature endpoint.
 
 Follow [client lifecycle ordering](client.md#the-turns-state), including explicit
 state changes, terminal frames, optional next_action, and transcript timing.
-Send mute immediately through controls. Send listen only when requesting an
-answer from a device not already listening. Never infer these actions from reply text.
+Send mute immediately through controls. Send listen when requesting an
+answer. Never infer these actions from reply text.
 
 Pace PCM against the implied playback clock: send first audio immediately; wait
 before further chunks when the queue end is over 1.5 s ahead of now. If TTS falls
