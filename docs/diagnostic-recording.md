@@ -87,6 +87,10 @@ The turn log has no age-based expiry: its transcript and reply copies can outliv
 even when no clips have been exported.
 The source recordings still follow ordinary retention; review markers do not retain audio.
 
+Run one gateway process per recording root. When upgrading, stop the old gateway before
+starting its replacement: older compactors do not hold the leases used by temporary-file
+cleanup. The alpha deployment uses `systemctl restart hermes-gateway` for this ordering.
+
 False-wake reports immediately preserve the targeted wake's pre-roll and microphone capture,
 plus only its assistant reply, in `negative-samples/<capture_id>/`. The report turn's audio is
 excluded. Clips use the capture's consumed input sample range, including its pre-roll, rather
