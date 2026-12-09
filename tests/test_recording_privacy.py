@@ -47,7 +47,7 @@ async def test_disabled_gate_stops_existing_stream_and_rms_timeline(tmp_path, mo
     await r.wait_closed()
     with wave.open(str(next(p for p in recording.ROOT.glob('*.wav') if not p.stem.endswith('-output'))), 'rb') as wav:
         assert wav.getnframes() == 1600
-    assert '"rms": 1000.0' in next(recording.ROOT.glob('*.jsonl')).read_text()
+    assert '"rms": 1000.0' in next(recording.ROOT.glob('input-*.jsonl')).read_text()
     assert recording.ROOT.stat().st_mode & 0o777 == 0o700
     assert all(p.stat().st_mode & 0o777 == 0o600 for p in recording.ROOT.iterdir())
 
@@ -445,3 +445,67 @@ async def test_running_recorder_recovers_without_reconnect(tmp_path, monkeypatch
     paths = list(recording.ROOT.glob('*.wav'))
     with wave.open(str(next(p for p in paths if not p.stem.endswith('-output')))) as wav:
         assert wav.readframes(1000) == b'\x02\x00' * 160
+
+
+@pytest.mark.parametrize('split', [False, True])
+async def test_recorder_discards_half_sample_with_stream_timeout(tmp_path, monkeypatch, split):
+    import numpy as np
+    from hermes_converse.loop import ConverseSession
+    configure(monkeypatch, tmp_path)
+    owner = ConverseSession(np, vad_model='energy')
+    recorder = recording.ServerRecording(owner)
+    recorder.diagnostic({'type': 'capture_started', 'capture_id': 'test'})
+    owner.feed_audio(b'\x7f', recorder.audio)
+    await owner.stream.read_blocks(1, no_data_seconds=.01)
+    assert owner.stream.no_data_return
+    packets = (b'\x34', b'\x12\x78\x56') if split else (b'\x34\x12\x78\x56',)
+    for packet in packets:
+        owner.feed_audio(packet, recorder.audio)
+    heard = np.concatenate(await owner.stream.read_blocks(1)).tobytes()
+    recorder.close()
+    await recorder.wait_closed()
+    with wave.open(str(next(recording.ROOT.glob('*.wav')))) as wav:
+        assert wav.readframes(wav.getnframes()) == heard == b'\x34\x12\x78\x56'
+
+
+def test_retention_removes_only_abandoned_staging(tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    root = recording.ROOT / 'negative-samples'
+    root.mkdir(parents=True)
+    abandoned, active, published = root / ('.sample-' + 'a' * 32), root / ('.sample-' + 'b' * 32), root / ('c' * 32)
+    for directory in (abandoned, active, published):
+        directory.mkdir()
+        (directory / 'microphone.wav').write_bytes(b'synthetic data')
+    fd = os.open(active, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        recording._cleanup()
+        assert not abandoned.exists()
+        assert active.exists() and published.exists()
+    finally:
+        os.close(fd)
+    recording._cleanup()
+    assert not active.exists()
+    assert (published / 'microphone.wav').read_bytes() == b'synthetic data'
+
+
+@pytest.mark.parametrize('first_sample', [0, 1])
+async def test_preroll_trimming_keeps_split_packet_samples_aligned(tmp_path, monkeypatch, first_sample):
+    import numpy as np
+    from hermes_converse.loop import ConverseSession
+    configure(monkeypatch, tmp_path)
+    owner = ConverseSession(np, vad_model='energy')
+    recorder = recording.ServerRecording(owner)
+    raw = b'\x11\x22\x33\x44\x55\x66'
+    # The first byte's packet can be removed by pre-roll trimming; its mate must not shift phase.
+    for packet in (raw[:1], raw[1:4], raw[4:]):
+        owner.feed_audio(packet, recorder.audio)
+    detector_pcm = np.concatenate(await owner.stream.read_blocks(1)).tobytes()
+    recorder.diagnostic({'type': 'capture_started', 'capture_id': 'split', 'input_start_sample': first_sample})
+    recorder.close()
+    await recorder.wait_closed()
+    with wave.open(str(next(recording.ROOT.glob('*.wav')))) as wav:
+        assert wav.readframes(wav.getnframes()) == detector_pcm[first_sample * 2:] == raw[first_sample * 2:]
+    rows = [__import__('json').loads(line) for line in next(recording.ROOT.glob('*.jsonl')).read_text().splitlines()]
+    audio = [row for row in rows if row.get('event') == 'audio' and row.get('direction') == 'input']
+    assert audio[0]['input_start_sample'] == first_sample

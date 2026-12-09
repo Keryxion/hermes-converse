@@ -168,11 +168,11 @@ def test_turn_origin_is_not_replaced_by_a_new_wake():
     import numpy as np
     from hermes_converse.loop import ConverseSession
     session = ConverseSession(np, vad_model='energy')
-    session.note_claim('first')
+    session.note_wake(claim_id='first')
     session.bind_wake_origin('turn1', session.take_origin()[0])
     session.bind_wake_origin('followup', session.take_origin()[0])
     assert session.wake_origin('followup') == 'first'
-    session.note_claim('second')
+    session.note_wake(claim_id='second')
     session.bind_wake_origin('turn2', session.take_origin()[0])
     assert session.wake_origin('turn1') is None
     assert session.wake_origin('followup') is None
