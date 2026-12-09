@@ -1590,7 +1590,7 @@ async def drive_converse_turns(
                 if d.turn is not turn:
                     return  # a captured resume outlived its turn
                 # Trailing whitespace stays: the pieces that follow are appended to this.
-                final = turn.settled.is_set()  # read before the prefix: settled admits no further deltas
+                final = "agent_end" in turn.ns  # generation EOF, before copying; audio may still be pending
                 parts = list(turn.reply_parts)
                 text = "" if turn.transient else speech.display_text("".join(
                     part for part in parts if not isinstance(part, Aside)), final=final)
