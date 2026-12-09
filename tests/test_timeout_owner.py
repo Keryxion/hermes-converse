@@ -9,7 +9,7 @@ from tests.test_arbitrate_integration import _patch
 from tests.test_gateway_route import _connect
 from tests.test_route import Harness
 
-@pytest.mark.parametrize('schedule',['owner_first','settlement_first'])
+@pytest.mark.parametrize('schedule',['owner_first','settlement_first','idle_policy_late'])
 async def test_timeout_detaches_before_child_cancel_wakes_terminal(tmp_path,monkeypatch,record_property,schedule):
     fake=_patch(monkeypatch);fake.hang=True
     replay_entered,lookup_entered,lookup_release,cancelled=(asyncio.Event() for _ in range(4))
@@ -26,7 +26,7 @@ async def test_timeout_detaches_before_child_cancel_wakes_terminal(tmp_path,monk
             except asyncio.CancelledError:
                 # A coincident DB completion can wake the terminal driver before the timeout
                 # wrapper handles child cancellation. No production asyncio implementation is patched.
-                if schedule=='settlement_first':lookup_release.set()
+                if schedule in ('settlement_first','idle_policy_late'):lookup_release.set()
                 cancelled.set();raise
         await original_send(self,frame)
     monkeypatch.setattr(MessageIds,'assistant_id',assistant_id)
@@ -34,7 +34,19 @@ async def test_timeout_detaches_before_child_cancel_wakes_terminal(tmp_path,monk
     monkeypatch.setattr(route,'REPLACEMENT_TIMEOUT',.3)
     # Valid idle-tail setting makes completed-vs-owned policy explicit; no new runtime knobs.
     harness=Harness(fake,{'playback_tail_timeout_seconds':0},device_store=DeviceStore(tmp_path/'devices.db'))
-    failed_frames=[];after_replay=[]
+    failed_frames=[];after_replay=[];entry_box={}
+    original_wait=asyncio.wait
+    async def wait(tasks,*args,**kwargs):
+        values=list(tasks)
+        result=await original_wait(values,*args,**kwargs)
+        if schedule=='idle_policy_late' and any(
+                getattr(getattr(t,'get_coro',lambda:None)(),'__name__','')=='resume_connection'
+                for t in values):
+            async with asyncio.timeout(2):
+                while entry_box.get('entry') and entry_box['entry'].control['active']():
+                    await asyncio.sleep(0)
+        return result
+    monkeypatch.setattr(asyncio,'wait',wait)
     async with harness as client:
         old=failed=fresh=None
         try:
@@ -46,7 +58,7 @@ async def test_timeout_detaches_before_child_cancel_wakes_terminal(tmp_path,monk
             await old.close()
             async with asyncio.timeout(2):
                 while not harness.route.hub.detached:await asyncio.sleep(.001)
-            entry=next(iter(harness.route.hub.detached.values()))
+            entry=next(iter(harness.route.hub.detached.values()));entry_box['entry']=entry
             failed,_=await _connect(client)
             await asyncio.wait_for(replay_entered.wait(),2)
             fake.hang=False
