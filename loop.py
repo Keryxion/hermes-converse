@@ -651,9 +651,12 @@ class ConverseSession:
         self._claim_id, self._claim_granted, self._claim_used = claim_id, False, False
 
     @_session_state
-    def take_origin(self) -> tuple[Optional[str], str]:
+    def take_origin(self, utterance=None) -> tuple[Optional[str], str]:
         """``(claim_id, turn.source)`` for a turn that starts from speech: ``wake`` for the first
         turn after a granted claim, ``speech`` otherwise (a follow-up keeps the claim id)."""
+        captured = getattr(getattr(utterance, "recorder", None), "origin", None)
+        if captured is not None and captured[0] != self._claim_id:
+            return captured
         if self._claim_id is None:
             return None, "speech"
         source = "wake" if self._claim_granted and not self._claim_used else "speech"
@@ -664,9 +667,9 @@ class ConverseSession:
         return claim_id, source
 
     @_session_state
-    def end_exchange(self, turn_id=None) -> None:
+    def end_exchange(self, turn_id=None) -> bool:
         if turn_id is not None and turn_id != self._exchange_turn_id:
-            return
+            return False
         if (self._wake_capture is not None or self._wake_pending) and self._wake_report_deadline is None:
             self._wake_report_deadline = time.monotonic() + 30
         if self._wake_pending:
@@ -675,6 +678,7 @@ class ConverseSession:
         else:
             self._claim_id, self._claim_granted, self._claim_used = None, False, False
         self._exchange_listening = False
+        return True
 
     @_session_state
     def output_next_action(self, requested: Optional[str]) -> str:
@@ -960,6 +964,7 @@ class ConverseSession:
                 recorder = PhaseRecorder(input_rate=self._input_rate, session_mode=self._quiet_interval > 0,
                                          **{"session.id": self.session_id, "input.continuation": busy,
                                             "input.gain_db": round(self._level.gain_db, 1)})
+                recorder.origin = (self._claim_id, "wake" if self._claim_granted and not self._claim_used else "speech")
                 self._start_capture_diagnostic(recorder, wake)
                 if wake:
                     self._wake_capture = {"capture_id": recorder.capture_id, "claim_id": self._claim_id,
@@ -1759,7 +1764,7 @@ async def drive_converse_turns(
         if isinstance(item, TypedMessage):
             claim_id, source = None, "text"
         else:
-            claim_id, source = take_origin() if take_origin is not None else (None, "speech")
+            claim_id, source = take_origin(item) if take_origin is not None else (None, "speech")
         _open_trace(session, tt, turn_id, source, claim_id)
         meta: dict[str, Any] = {"turn_id": turn_id}
         if tt.traceparent:
@@ -1785,8 +1790,9 @@ async def drive_converse_turns(
             else:
                 unsubmitted.clear()  # explicit cancellation does not carry a request forward
             if action == "standby":  # the device stops sending audio
-                _discard_after_signoff(session, deferred_outputs)
-                getattr(session, "end_exchange", lambda: None)()
+                end_exchange = getattr(session, "end_exchange", None)
+                if end_exchange is None or end_exchange(turn.turn_id):
+                    _discard_after_signoff(session, deferred_outputs)
             await session.wait_for_playback_tail()
             if after_turn is not None and not session.stopped and not turn.tts_stop.is_set():
                 await after_turn()

@@ -405,3 +405,138 @@ async def test_standby_before_vad_keeps_committed_wake_and_deadline(den, tmp_pat
         den.session.stop()
         recorder.close()
         await recorder.wait_closed()
+
+
+@pytest.mark.parametrize('raises', [False, True])
+async def test_committed_report_survives_source_mirror_failure(den, tmp_path, monkeypatch, raises):
+    configure(monkeypatch, tmp_path)
+    recorder = recording.ServerRecording(den.session)
+    den.session.start()
+    write = recording._Files.write
+    def fail_mirror(files, item):
+        if isinstance(item, dict) and item.get('frame', {}).get('type') == 'false_wake':
+            if raises:
+                raise OSError('synthetic source mirror failure')
+            return False
+        return write(files, item)
+    try:
+        wake(den.session)
+        await heard(den.session, recorder.audio)
+        monkeypatch.setattr(recording._Files, 'write', fail_mirror)
+        assert await den.report(reason='committed') == 'ok'
+        await recorder.wait_closed()
+        cid = den.session._wake_capture['capture_id']
+        assert den.session._wake_reported
+        assert (recording.ROOT / 'negative-samples' / cid / 'microphone.wav').exists()
+        retry = recording.ServerRecording(den.session)
+        try:
+            assert await den.report(reason='retry') == 'already_reported'
+        finally:
+            retry.close()
+            await retry.wait_closed()
+        rows = [json.loads(line) for line in (recording.ROOT / 'turns.jsonl').read_text().splitlines()]
+        assert len(rows) == 1 and rows[0]['reason'] == 'committed'
+    finally:
+        den.session.stop()
+        recorder.close()
+        await recorder.wait_closed()
+
+
+async def test_committed_marker_survives_compaction_failure(den, tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    monkeypatch.setattr(recording, 'TURN_LOG_MAX_BYTES', 1)
+    def fail(*args, **kwargs):
+        raise OSError('synthetic compaction rename failure')
+    monkeypatch.setattr(recording.os, 'rename', fail)
+    recorder = recording.ServerRecording(den.session)
+    den.session._wake_capture = {'capture_id': 'a' * 32, 'claim_id': 'w1', 'wake_word': 'Arya'}
+    try:
+        assert await den.report(reason='committed') == 'ok'
+        assert await den.report() == 'already_reported'
+        rows = [json.loads(line) for line in (recording.ROOT / 'turns.jsonl').read_text().splitlines()]
+        assert len(rows) == 1
+        assert not list(recording.ROOT.glob('turns-*.tmp'))
+    finally:
+        recorder.close()
+        await recorder.wait_closed()
+
+
+@pytest.mark.parametrize('when', ['transcribing', 'queued'])
+async def test_capture_origin_survives_standby_until_turn_admission(den, when):
+    if when == 'transcribing':
+        def transcribe(path):
+            den.session.end_exchange()
+            return 'hello'
+        den.session._transcribe = transcribe
+    den.session.start()
+    try:
+        wake(den.session)
+        den.session.feed_audio(np.concatenate([pcm_block(level) for level in SPEECH + [60] * 200]).tobytes(), lambda pcm: None)
+        async with asyncio.timeout(5):
+            while den.session.transcripts.empty():
+                await asyncio.sleep(.01)
+        utterance = den.session.transcripts.get_nowait()
+        if when == 'queued':
+            den.session.end_exchange()
+        assert den.session._claim_id is None
+        assert den.session.take_origin(utterance) == ('w1', 'wake')
+        assert den.session.take_origin() == (None, 'speech')
+    finally:
+        den.session.stop()
+
+
+async def test_review_prompt_busy_does_not_wait_or_append_empty_marker(den, tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    recorder = recording.ServerRecording(den.session)
+    den.hub.gateway._turns.clear()
+    den.hub.gateway._server_turns['den'] = den.turn
+    attachment = den.hub.attachment('den')
+    attachment.pending = 32  # The actual server-started question queue is full.
+    den.session._active_turn_id = 'review-turn'
+    previous_playback = den.session.playback_until
+    den.session.start()
+    try:
+        async with asyncio.timeout(1):
+            result = json.loads(await make_handlers(den.hub)['request_review']({}))
+        assert result['result'] == 'busy'
+        assert den.session.answer_hook is None
+        assert den.session.playback_until == previous_playback
+        assert not (recording.ROOT / 'turns.jsonl').exists()
+        assert not den.turn.standby
+    finally:
+        den.session.stop()
+        recorder.close()
+        await recorder.wait_closed()
+
+
+async def test_marker_ack_and_preservation_do_not_wait_for_source_mirror(den, tmp_path, monkeypatch):
+    import threading
+    configure(monkeypatch, tmp_path)
+    recorder = recording.ServerRecording(den.session)
+    den.session.start()
+    entered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    write = recording._Files.write
+    def stalled(files, item):
+        if isinstance(item, dict) and item.get('frame', {}).get('type') == 'false_wake':
+            loop.call_soon_threadsafe(entered.set)
+            if not release.wait(5):
+                raise TimeoutError('test did not release mirror')
+        return write(files, item)
+    try:
+        wake(den.session)
+        await heard(den.session, recorder.audio)
+        monkeypatch.setattr(recording._Files, 'write', stalled)
+        assert await asyncio.wait_for(den.report(reason='committed'), 2) == 'ok'
+        await asyncio.wait_for(entered.wait(), 2)
+        cid = den.session._wake_capture['capture_id']
+        sample = recording.ROOT / 'negative-samples' / cid / 'microphone.wav'
+        async with asyncio.timeout(2):
+            while not sample.exists():
+                await asyncio.sleep(.01)
+        assert not release.is_set()
+    finally:
+        release.set()
+        den.session.stop()
+        recorder.close()
+        await recorder.wait_closed()

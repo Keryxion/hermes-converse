@@ -461,3 +461,45 @@ def test_sample_preroll_trims_audio_even_with_setup_frames_first(files):
         assert wav.readframes(wav.getnframes()) == b'\x02\x00' * 8000 + b'\x03\x00' * 8000
     audio = [e for e in events(recording.ROOT) if e.get('event') == 'audio']
     assert audio[0]['input_start_sample'] == 16000
+
+
+@pytest.mark.parametrize('mute', [False, True])
+async def test_preservation_retries_root_lock_without_holding_privacy_gate(files, monkeypatch, mute):
+    import fcntl
+    import os
+    # Use an explicitly bounded capture that can actually be archived.
+    files.write(frame('capture_started', capture_id='a' * 32, input_start_sample=0))
+    item = recording._Audio(b'\x01\x00' * 1600)
+    item.sample_end = 1600
+    files.write(item)
+    files.write(frame('endpoint', capture_id='a' * 32, input_end_sample=1600))
+    start(files, 'target', 'a' * 32)
+    finish(files, 'target', action='listen')
+    files.write(frame('false_wake', capture_id='a' * 32, turn_id='report', claim_id='wake'))
+    blocked = asyncio.Event()
+    write = recording._negative_write
+    async def observe(*args, **kwargs):
+        try:
+            return await write(*args, **kwargs)
+        except BlockingIOError:
+            blocked.set()
+            raise
+    monkeypatch.setattr(recording, '_negative_write', observe)
+    fd = os.open(recording.ROOT, os.O_RDONLY | os.O_DIRECTORY)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    task = asyncio.create_task(recording.preserve_negative(*files.negative_jobs.pop()))
+    try:
+        await asyncio.wait_for(blocked.wait(), 2)
+        if mute:
+            await asyncio.wait_for(recording._short_io(recording.disarm), 1)
+            with pytest.raises(OSError, match='disarmed'):
+                await asyncio.wait_for(task, 2)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            await asyncio.wait_for(task, 2)
+    finally:
+        os.close(fd)
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    assert (recording.ROOT / 'negative-samples' / ('a' * 32) / 'microphone.wav').exists() is (not mute)

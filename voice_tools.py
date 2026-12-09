@@ -245,31 +245,41 @@ def make_handlers(hub: Any) -> dict[str, Callable[..., Any]]:
             async def ask():
                 from .loop import Aside
                 if session.answer_hook is not None:
-                    return ""
+                    return "busy", ""
                 answer = asyncio.get_running_loop().create_future()
                 def take(text):
                     if not answer.done():
                         answer.set_result(str(text))
                     return True
                 session.answer_hook, session.answer_taken = take, False
+                previous_playback = session.playback_until
+                accepted = False
                 try:
                     turn = turn_of(attachment)
                     if turn is not None:
                         session.playback_until = float('inf')
                         turn.on_delta(Aside("What should I look at?\n"))
+                        accepted = True
                     else:
                         session.playback_until = float('inf')
-                        hub.publish(attachment.conversation_id, "What should I look at?",
+                        result = hub.publish(attachment.conversation_id, "What should I look at?",
                                     f"review:{uuid.uuid4().hex}", expires_at=time.time() + REVIEW_REASON_TIMEOUT,
                                     transient=True, next_action="listen")
+                        if result != "accepted":
+                            return result, ""
+                        accepted = True
                     async with asyncio.timeout(REVIEW_REASON_TIMEOUT):
-                        return await answer
+                        return "accepted", await answer
                 except TimeoutError:
-                    return ""
+                    return "accepted", ""
                 finally:
+                    if not accepted:
+                        session.playback_until = previous_playback
                     if session.answer_hook is take:
                         session.answer_hook = None
-            reason = await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(ask(), session._worker.get_loop()))
+            result, reason = await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(ask(), session._worker.get_loop()))
+            if result != "accepted":
+                return _result(result)
         return _result(await session.request_review(
             attachment.conversation_id, reason, capture_id=capture_id, turn_id=turn_id))
 

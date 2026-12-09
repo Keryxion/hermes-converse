@@ -363,6 +363,7 @@ class _ConversationFiles(_Files):
         # The session survives socket reconnects. Keep unfinished rows with it until completion.
         self.turn_rows = session.__dict__.setdefault('_recording_turn_rows', {})
         self.negative_jobs = []
+        self.report_committed = False
         self.wake_deadline = None
         self.capture_failure = None
         self.active = False
@@ -473,9 +474,7 @@ class _ConversationFiles(_Files):
         kind, tid, cid = frame.get('type'), frame.get('turn_id'), frame.get('capture_id')
         direction = item.get('event') if isinstance(item, dict) else None
         if direction == 'diagnostic' and kind in ('false_wake', 'review_requested'):
-            self.log_turn_frame(frame, item.get('received_unix_ms') or int(time.time() * 1000))
-            # Markers belong to the bounded turn log, even after standby closed the source set.
-            return super().write(item) if self.active else True
+            return self.commit_report(item) and self.mirror_report(item)
         if ((tid and tid in self.closed_turns) or
                 (cid and cid in self.closed_captures and
                  not (direction == 'diagnostic' and kind == 'false_wake'))):
@@ -564,15 +563,27 @@ class _ConversationFiles(_Files):
                 self.finish(reason)
         return True
 
+    def commit_report(self, item):
+        self.report_committed = False
+        self.log_turn_frame(item['frame'], item.get('received_unix_ms') or int(time.time() * 1000))
+        return self.report_committed
+
+    def mirror_report(self, item):
+        # The index is authoritative; the source timeline is only a best-effort mirror.
+        return super().write(item) if self.active else True
+
     def log_turn_frame(self, frame, timestamp):
         kind, tid = frame.get('type'), frame.get('turn_id')
         if kind == 'endpoint':
             self.capture_ends[frame.get('capture_id')] = timestamp
         if kind in ('false_wake', 'review_requested'):
+            self.report_committed = False
             cid = frame.get('capture_id')
             marker = {'event': kind, 'unix_ms': timestamp, 'session_id': self.session.session_id,
                       'recording': self.capture_files.get(cid, self._stem), **frame}
-            append_turn_log(marker)
+            if not append_turn_log(marker):
+                return
+            self.report_committed = True
             if kind == 'false_wake':
                 self.negative_jobs.append((marker, self.capture_files.get(cid), copy.deepcopy(self.turn_rows)))
             return
@@ -774,8 +785,17 @@ async def preserve_negative(marker, source_stem, pending, armed=lambda: True):
             await _short_io(close_wave, outgoing)
             await _short_io(close_wave, incoming)
     try:
-        if not await _negative_write(armed, prepare):
-            return
+        retry_until = asyncio.get_running_loop().time() + 5
+        while True:
+            try:
+                if not await _negative_write(armed, prepare):
+                    return
+                break
+            except BlockingIOError:
+                if asyncio.get_running_loop().time() >= retry_until:
+                    raise
+                await asyncio.sleep(.025)  # No worker or privacy lock is held while waiting.
+
         if not await audio(stem, 'input', 'microphone.wav'):
             return
         replies = []
@@ -828,23 +848,34 @@ _turn_log_lock = threading.Lock()
 def append_turn_log(row):
     """Append turn summaries and markers; retain a bounded tail without touching audio."""
     if not _enabled():
-        return
+        return False
     with _turn_log_lock, _locked_directory(create=True, lock=False) as directory:
         fd = os.open('turns.jsonl', os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW,
                      0o600, dir_fd=directory)
         with os.fdopen(fd, 'ab', buffering=0) as log_file:
-            log_file.write((json.dumps(row) + '\n').encode())
+            data = (json.dumps(row) + '\n').encode()
+            if log_file.write(data) != len(data):
+                raise OSError('incomplete turn log write')
             oversized = os.fstat(log_file.fileno()).st_size > TURN_LOG_MAX_BYTES
-        if oversized:
-            fd = os.open('turns.jsonl', os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
-            with os.fdopen(fd, 'rb') as source:
-                source.seek(max(0, os.fstat(source.fileno()).st_size - TURN_LOG_MAX_BYTES // 2))
-                source.readline()  # discard a partial first line
-                tail = source.read()
-            name = 'turns-' + uuid.uuid4().hex + '.tmp'
-            with _open_private(directory, name, 'wb') as target:
-                target.write(tail)
-            os.rename(name, 'turns.jsonl', src_dir_fd=directory, dst_dir_fd=directory)
+        name = None
+        try:
+            if oversized:
+                fd = os.open('turns.jsonl', os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+                with os.fdopen(fd, 'rb') as source:
+                    source.seek(max(0, os.fstat(source.fileno()).st_size - TURN_LOG_MAX_BYTES // 2))
+                    source.readline()  # discard a partial first line
+                    tail = source.read()
+                name = 'turns-' + uuid.uuid4().hex + '.tmp'
+                with _open_private(directory, name, 'wb') as target:
+                    target.write(tail)
+                os.rename(name, 'turns.jsonl', src_dir_fd=directory, dst_dir_fd=directory)
+        except OSError:
+            log.warning('turn log compaction failed after append', exc_info=True)
+        finally:
+            if name is not None:
+                with suppress(OSError):
+                    os.unlink(name, dir_fd=directory)
+    return True
 
 
 _mute_disarmed = False
@@ -922,16 +953,24 @@ class ServerRecording:
                 elif isinstance(item, tuple):
                     self._queued_bytes -= len(item[0])
                 ack = item.pop('_ack', None) if isinstance(item, dict) else None
-                written = await asyncio.to_thread(self._write_if_armed, files.write, item)
-                if ack is not None and not ack.done():
-                    ack.set_result(bool(written))
+                files.report_committed = False
+                try:
+                    if ack is not None:
+                        written = await asyncio.to_thread(self._write_if_armed, files.commit_report, item)
+                        if not ack.done():
+                            ack.set_result(bool(written))
+                        self._preserve_pending(files)
+                        if written:
+                            written = await asyncio.to_thread(self._write_if_armed, files.mirror_report, item)
+                    else:
+                        written = await asyncio.to_thread(self._write_if_armed, files.write, item)
+                finally:
+                    if ack is not None and not ack.done():
+                        ack.set_result(files.report_committed)
+                    self._preserve_pending(files)
                 if not written:
                     reason = 'recording_unavailable'
                     break
-                while files.negative_jobs:
-                    task = asyncio.create_task(self._preserve(*files.negative_jobs.pop(0)))
-                    self._preservations.add(task)
-                    task.add_done_callback(self._preservations.discard)
         except asyncio.CancelledError:
             reason = 'shutdown'
             raise
@@ -954,6 +993,12 @@ class ServerRecording:
                 with _write_lock:
                     files.finish('mute' if self._disarmed else reason)
             await asyncio.to_thread(finish)
+
+    def _preserve_pending(self, files):
+        while files.negative_jobs:
+            task = asyncio.create_task(self._preserve(*files.negative_jobs.pop(0)))
+            self._preservations.add(task)
+            task.add_done_callback(self._preservations.discard)
 
     async def finish_detached(self, frame):
         """Drain old source events, then finalize text metadata without opening any audio files."""
