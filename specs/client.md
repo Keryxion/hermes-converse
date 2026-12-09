@@ -543,7 +543,7 @@ transcript: replace its interrupted reply. With a new user transcript, keep
 the old reply marked interrupted instead.
 
 Text is the reply, or `speak_this` text, with its Markdown and links kept; only
-speech drops them. Interrupted live pieces stop where speech preparation stopped;
+speech drops them. Separate assistant updates with blank lines. Interrupted live pieces stop where speech preparation stopped;
 retain interruption/error status. Text describes prepared speech, not measured
 hearing. Never send reasoning, tool payloads, credentials, or internal errors.
 

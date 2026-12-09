@@ -13,6 +13,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Optional
 
+from . import speech
 from .audio_transport import on_audio_thread
 
 logger = logging.getLogger(__name__)
@@ -137,11 +138,12 @@ class MessageIds:
 
 
 def _transcript_text(rows: list[dict[str, Any]]) -> str:
-    """What a turn's assistant messages said: the text given to ``speak_this`` when it was used,
-    otherwise the reply text. Markdown and links stay as written: this is the transcript, not
-    what the synthesizer was handed."""
-    tool_texts, used = [], False
+    """Display text selected by the turn's speech ownership, with assistant updates separated."""
+    texts, used = [], False
     for row in rows:
+        content = row.get("content")
+        if not used and isinstance(content, str) and not content.lstrip().startswith(INTERRUPT_NOTICE):
+            texts.append(content)
         for call in row.get("tool_calls") or []:
             function = call.get("function") or {}
             if function.get("name") != "speak_this":
@@ -152,11 +154,10 @@ def _transcript_text(rows: list[dict[str, Any]]) -> str:
             except (ValueError, AttributeError):
                 continue
             if isinstance(text, str):
-                tool_texts.append(text)
-    texts = tool_texts if used else [r["content"] for r in rows if isinstance(r.get("content"), str)
-                                     and not r["content"].lstrip().startswith(INTERRUPT_NOTICE)]
-    joined = "\n\n".join(text.strip() for text in texts if text.strip())
-    return "" if joined.upper() == SILENT else joined
+                texts.append(text)
+    cleaned = [speech.display_text(text).strip() for text in texts]
+    spoken = "\n\n".join(text for text in cleaned if text)
+    return "" if spoken.upper() == SILENT else spoken
 
 
 def replay_frames(rows: list[dict[str, Any]], after: Optional[str]) -> list[dict[str, Any]]:

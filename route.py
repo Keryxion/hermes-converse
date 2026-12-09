@@ -90,6 +90,9 @@ DEFAULT_LOOPBACK = "http://127.0.0.1:8642"
 # Loopback HTTP to the API server: key verification, the model catalog and session lookups.
 HTTP_TIMEOUT = ClientTimeout(total=30, connect=5)
 REPLACEMENT_TIMEOUT = 12.0
+# Ordinary input stays bounded while replay or a prior request is waiting on output.
+MAX_PENDING_CLIENT_FRAMES = 256
+MAX_PENDING_CLIENT_BYTES = 4 * 1024 * 1024
 _CONNECTION_TRACE = web.ResponseKey("voice.connection", ConnectionTrace)  # the socket's connection span
 GATEWAY_WAIT = 30.0
 
@@ -674,7 +677,11 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
                  report_model: Callable[[dict], None] = lambda model: None) -> None:
     """Run socket input and its single driver; preserve an unfinished turn on disconnect."""
     loop = asyncio.get_running_loop()
+    ordinary_ready = asyncio.Event()
     async def _send_json(frame):
+        await ordinary_ready.wait()
+        if relay.ws is not ws or ws.closed or named_connection.replaced.is_set():
+            return
         recording.frame(frame)
         await ws.send_json(frame)
 
@@ -775,106 +782,171 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
             elif arbitrator is None and reply is not None and reply["type"] == "wake_grant":
                 _trace_immediate_wake(frame, session=session, sent=sent)
 
-    async def _pump_client() -> None:
+    ordinary = asyncio.Queue(maxsize=MAX_PENDING_CLIENT_FRAMES)
+    pending_frames = pending_bytes = 0
+    audio_generation = 0  # an accepted cancel abandons binary input already admitted
+
+    async def _process_client(msg) -> bool:
         nonlocal explicit_stop
+        if msg.type == web.WSMsgType.BINARY:
+            try:
+                if audio is not None:
+                    session.feed_encoded_audio(audio, msg.data, recording.audio)
+                else:
+                    session.feed_audio(msg.data, recording.audio)
+            except OpusError:
+                explicit_stop = True
+                await _fail(ws, "bad_audio", 4400)
+                return False
+        elif msg.type == web.WSMsgType.TEXT:
+            try:
+                frame = json.loads(msg.data)
+                recording.frame(frame, direction="client")
+            except (ValueError, TypeError):
+                return True
+            if not isinstance(frame, dict):
+                return True
+            if frame.get("type") == "client_diagnostics":
+                diagnostics.respond(frame, msg.data)
+                return True
+            if frame.get("type") == "wake_word_set" and wake_word is not None:
+                wake_word.respond(frame)
+                return True
+            if frame.get("stop") is True:
+                explicit_stop = True
+                _mark_closed(ws, "client")
+                return False
+            if frame.get("commit") is True:
+                session.commit()
+            if frame.get("type") == "endpointing":
+                on = frame.get("on")
+                session.set_endpointing(on if isinstance(on, bool) else None,
+                                        commit=frame.get("commit") is True)
+            if frame.get("type") == "state":
+                # Leaving `speaking` for a turn: its audio has played or been discarded.
+                if isinstance(frame.get("turn_id"), str) and frame.get("state") != "speaking":
+                    session.playback_ended(frame["turn_id"])
+            if (frame.get("type") == "countdown" and attachment is not None
+                    and getattr(hub, "countdowns", None) is not None):
+                hub.countdowns.reported(attachment.conversation_id, frame)
+            if frame.get("type") == "approval_response" and attachment is not None:
+                gateway = getattr(hub, "gateway", None)
+                if gateway is not None:
+                    gateway.approvals.respond(attachment, frame)
+            if frame.get("type") == "controls":
+                report(frame)  # the device's own mute and volume, for admin connections
+            if frame.get("type") == "cancel":
+                if session.cancel(frame.get("turn_id")) and resuming is not None:
+                    resuming.cancel()
+            if frame.get("type") == "heard":
+                # Neither cancel nor barge-in: the turn carries on unchanged, unless it
+                # called `no_barge_in`, where the wake word is how the person interrupts.
+                session.heard()
+                logger.info("converse heard: session=%s turn=%s wake_word=%r", session.session_id,
+                            getattr(session, "_active_turn_id", None), str(frame.get("wake_word"))[:80])
+            if frame.get("type") == "typed":
+                text = frame.get("text")
+                if isinstance(text, str) and text.strip():
+                    session.transcripts.put(TypedMessage(text.strip()))
+                return True
+            if frame.get("type") == "say":
+                text = _say_text(frame.get("text"))
+                if text:
+                    # Fixed text from the device itself (a spoken help reminder): no agent
+                    # turn and no history. The client returns to its wake word afterwards.
+                    session.transcripts.put(ConversationOutput(
+                        text, f"say-{uuid.uuid4().hex}", next_action="standby", transient=True))
+            if frame.get("type") == "commands":
+                listing = getattr(client, "commands", None)  # reads config.yaml: off the loop
+                await _send_json({"type": "commands", "commands": await asyncio.to_thread(listing)}
+                                   if listing else {"type": "commands", "error": "failed"})
+            if frame.get("type") == "current_model":
+                await _send_json({"type": "current_model", "current_model": await snapshot()})
+            if frame.get("type") == "command":
+                if frame.get("name") in ("model", "reasoning") and frame.get("args"):
+                    if not queue_model_change(frame):
+                        await _send_json({"type": "command", "name": frame["name"], "args": frame["args"],
+                                            "error": "change_pending", "current_model": await snapshot()})
+                else:
+                    task = asyncio.create_task(_command(frame))
+                    wake_tasks.add(task)
+                    task.add_done_callback(wake_tasks.discard)
+            if frame.get("type") == "wake":
+                if isinstance(frame.get("claim_id"), str) and frame["claim_id"].strip():
+                    session.note_claim(frame["claim_id"])
+                # Do not block PCM, cancel, stop, or a new claim while an election runs.
+                task = asyncio.create_task(_reply_wake(frame))
+                wake_tasks.add(task)
+                task.add_done_callback(wake_tasks.discard)
+        elif msg.type in (web.WSMsgType.CLOSE, web.WSMsgType.ERROR):
+            _mark_closed(ws, "lost", 1006)
+            return False
+        return True
+
+    async def _ordinary_client() -> None:
+        nonlocal pending_frames, pending_bytes
+        await ordinary_ready.wait()
+        while True:
+            msg, size, generation = await ordinary.get()
+            try:
+                if named_connection.replaced.is_set() or getattr(ws, "_voice_revoked", False):
+                    return
+                if msg.type == web.WSMsgType.BINARY and generation != audio_generation:
+                    continue  # pre-cancel microphone input belongs to the abandoned capture
+                if not await _process_client(msg):
+                    return
+            finally:
+                pending_frames -= 1
+                pending_bytes -= size
+
+    async def _pump_client() -> None:
+        nonlocal explicit_stop, pending_frames, pending_bytes, audio_generation
         try:
             async for msg in ws:
                 if named_connection.replaced.is_set() or getattr(ws, "_voice_revoked", False):
                     break
-                if msg.type == web.WSMsgType.BINARY:
-                    try:
-                        if audio is not None:
-                            session.feed_encoded_audio(audio, msg.data, recording.audio)
-                        else:
-                            session.feed_audio(msg.data, recording.audio)
-                    except OpusError:
-                        explicit_stop = True
-                        await _fail(ws, "bad_audio", 4400)
-                        break
-                elif msg.type == web.WSMsgType.TEXT:
+                if msg.type in (web.WSMsgType.CLOSE, web.WSMsgType.ERROR):
+                    _mark_closed(ws, "lost", 1006)
+                    break
+                if msg.type == web.WSMsgType.TEXT:
                     try:
                         frame = json.loads(msg.data)
-                        recording.frame(frame, direction="client")
                     except (ValueError, TypeError):
                         continue
                     if not isinstance(frame, dict):
                         continue
-                    if frame.get("type") == "client_diagnostics":
-                        diagnostics.respond(frame, msg.data)
+                    if frame.get("stop") is True or frame.get("type") == "cancel":
+                        # Lifecycle control never queues behind ordinary data or a blocked write.
+                        recording.frame(frame, direction="client")
+                        if frame.get("stop") is True:
+                            explicit_stop = True
+                            _mark_closed(ws, "client")
+                            break
+                        if session.cancel(frame.get("turn_id")):
+                            audio_generation += 1
+                            if resuming is not None:
+                                resuming.cancel()
                         continue
-                    if frame.get("type") == "wake_word_set" and wake_word is not None:
-                        wake_word.respond(frame)
-                        continue
-                    if frame.get("stop") is True:
-                        explicit_stop = True
-                        _mark_closed(ws, "client")
-                        break
-                    if frame.get("commit") is True:
-                        session.commit()
-                    if frame.get("type") == "endpointing":
-                        on = frame.get("on")
-                        session.set_endpointing(on if isinstance(on, bool) else None,
-                                                commit=frame.get("commit") is True)
-                    if frame.get("type") == "state":
-                        # Leaving `speaking` for a turn: its audio has played or been discarded.
-                        if isinstance(frame.get("turn_id"), str) and frame.get("state") != "speaking":
-                            session.playback_ended(frame["turn_id"])
-                    if (frame.get("type") == "countdown" and attachment is not None
-                            and getattr(hub, "countdowns", None) is not None):
-                        hub.countdowns.reported(attachment.conversation_id, frame)
-                    if frame.get("type") == "approval_response" and attachment is not None:
-                        gateway = getattr(hub, "gateway", None)
-                        if gateway is not None:
-                            gateway.approvals.respond(attachment, frame)
-                    if frame.get("type") == "controls":
-                        report(frame)  # the device's own mute and volume, for admin connections
-                    if frame.get("type") == "cancel":
-                        session.cancel(frame.get("turn_id"))
-                    if frame.get("type") == "heard":
-                        # Neither cancel nor barge-in: the turn carries on unchanged, unless it
-                        # called `no_barge_in`, where the wake word is how the person interrupts.
-                        session.heard()
-                        logger.info("converse heard: session=%s turn=%s wake_word=%r", session.session_id,
-                                    getattr(session, "_active_turn_id", None), str(frame.get("wake_word"))[:80])
-                    if frame.get("type") == "typed":
-                        text = frame.get("text")
-                        if isinstance(text, str) and text.strip():
-                            session.transcripts.put(TypedMessage(text.strip()))
-                        continue
-                    if frame.get("type") == "say":
-                        text = _say_text(frame.get("text"))
-                        if text:
-                            # Fixed text from the device itself (a spoken help reminder): no agent
-                            # turn and no history. The client returns to its wake word afterwards.
-                            session.transcripts.put(ConversationOutput(
-                                text, f"say-{uuid.uuid4().hex}", next_action="standby", transient=True))
-                    if frame.get("type") == "commands":
-                        listing = getattr(client, "commands", None)  # reads config.yaml: off the loop
-                        await _send_json({"type": "commands", "commands": await asyncio.to_thread(listing)}
-                                           if listing else {"type": "commands", "error": "failed"})
-                    if frame.get("type") == "current_model":
-                        await _send_json({"type": "current_model", "current_model": await snapshot()})
-                    if frame.get("type") == "command":
-                        if frame.get("name") in ("model", "reasoning") and frame.get("args"):
-                            if not queue_model_change(frame):
-                                await _send_json({"type": "command", "name": frame["name"], "args": frame["args"],
-                                                    "error": "change_pending", "current_model": await snapshot()})
-                        else:
-                            task = asyncio.create_task(_command(frame))
-                            wake_tasks.add(task)
-                            task.add_done_callback(wake_tasks.discard)
-                    if frame.get("type") == "wake":
-                        if isinstance(frame.get("claim_id"), str) and frame["claim_id"].strip():
-                            session.note_claim(frame["claim_id"])
-                        # Do not block PCM, cancel, stop, or a new claim while an election runs.
-                        task = asyncio.create_task(_reply_wake(frame))
-                        wake_tasks.add(task)
-                        task.add_done_callback(wake_tasks.discard)
-                elif msg.type in (web.WSMsgType.CLOSE, web.WSMsgType.ERROR):
+                    size = len(msg.data.encode("utf-8"))
+                elif msg.type == web.WSMsgType.BINARY:
+                    size = len(msg.data)
+                else:
+                    continue
+                if (pending_frames + len(wake_tasks) >= MAX_PENDING_CLIENT_FRAMES
+                        or pending_bytes + size > MAX_PENDING_CLIENT_BYTES):
+                    # Abort this attachment explicitly through normal transport cleanup. Never
+                    # truncate a message, drop a queue entry, or block lifecycle input on put().
+                    logger.warning("converse ordinary input backlog exceeded: frames=%d bytes=%d",
+                                   pending_frames, pending_bytes)
                     _mark_closed(ws, "lost", 1006)
                     break
+                pending_frames += 1
+                pending_bytes += size
+                ordinary.put_nowait((msg, size, audio_generation))
+                # Buffered receives need not suspend: share service with the replay owner
+                # and ordinary worker, without waiting for space or releasing the barrier.
+                await asyncio.sleep(0)
             else:
-                # The stream ended: the peer sent a close, or the connection dropped without one.
                 code = ws.close_code
                 _mark_closed(ws, *(("lost", 1006) if code in (None, 1006) else ("client", code)))
         except Exception:
@@ -1074,14 +1146,54 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
         )
 
     detached = False
-    pump = None
+    pump = resuming = ordinary_worker = resume_operation = resume_waiter = resume_waiter_task = None
     driver = adopted.driver if adopted is not None else asyncio.ensure_future(_drive_turns())
     fence = asyncio.create_task(named_connection.replaced.wait())
     try:
         if adopted is not None and (resume := control.get("resume")) is not None:
-            await resume(transcripts)
+            def resume_failure():
+                nonlocal detached
+                if relay.ws is ws:
+                    relay.ws = None
+                    # Decide retention at attachment loss, before joining replay can settle the turn.
+                    detached = (not explicit_stop and hub is not None and attachment is not None
+                                and (not client.settled or control.get("active", lambda: False)())
+                                and not driver.done())
+            control["resume_failure"] = resume_failure
+            resume_waiter = resume(transcripts)  # admit synchronously before any old task can run
+            resume_operation = control.get("resume_task")
+            resume_waiter_task = asyncio.create_task(resume_waiter)
+            async def resume_connection():
+                try:
+                    async with asyncio.timeout(REPLACEMENT_TIMEOUT):
+                        await asyncio.shield(resume_waiter_task)
+                except TimeoutError:
+                    resume_failure()  # detach before child cancellation can wake terminal output
+                    raise ConnectionResetError("reconnect snapshot timed out") from None
+                finally:
+                    if not resume_waiter_task.done():
+                        resume_waiter_task.cancel()
+                        await asyncio.gather(resume_waiter_task, return_exceptions=True)
+            resuming = asyncio.create_task(resume_connection())
+        else:
+            ordinary_ready.set()
+        ordinary_worker = asyncio.create_task(_ordinary_client())
         pump = asyncio.ensure_future(_pump_client())
-        done, _ = await asyncio.wait({pump, driver, fence}, return_when=asyncio.FIRST_COMPLETED)
+        waiting = {pump, driver, fence, ordinary_worker}
+        if resuming is not None:
+            done, _ = await asyncio.wait(waiting | {resuming}, return_when=asyncio.FIRST_COMPLETED)
+            if resuming in done:
+                if not resuming.cancelled():
+                    resuming.result()
+                    if not relay.attached:
+                        raise ConnectionResetError("reconnect socket detached")
+                ordinary_ready.set()
+                if not done.intersection(waiting):
+                    done, _ = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+        else:
+            done, _ = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+        if ordinary_worker in done:
+            ordinary_worker.result()
         if driver in done:
             driver.result()  # surface a crash
         elif (not explicit_stop and hub is not None and attachment is not None
@@ -1096,25 +1208,36 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
     except (asyncio.CancelledError, RuntimeError, ConnectionResetError):
         # aiohttp may cancel the request handler on disconnect before the pump returns.
         # Preserve the same running turn as on an ordinary socket close.
-        detached = (not explicit_stop and hub is not None and attachment is not None
-                    and (not client.settled or control.get("active", lambda: False)()) and not driver.done())
+        detached = (not explicit_stop and not driver.done()
+                    and (detached or (hub is not None and attachment is not None
+                         and (not client.settled or control.get("active", lambda: False)()))))
     except Exception:
         logger.exception("converse loop crashed")
     finally:
+        detached = detached and not explicit_stop and not driver.done()
         diagnostics.close()
         if relay.recording is recording:
             relay.recording = None
         recording.close()
         if wake_word is not None:
             wake_word.close()
+        relay.ws = None
+        ordinary_ready.set()  # release external send waiters; socket ownership check rejects them
         if detached:
-            relay.ws = None
             control["detached"] = True
             session.stream.discard()
             # Keep detector, playback guard and turn driver together for a replacement socket.
             named_connection.session = None
         else:
             session.stop()
+        if resuming is not None:
+            resuming.cancel()
+        if resume_operation is not None:
+            resume_operation.cancel()
+        if resume_waiter_task is not None:
+            resume_waiter_task.cancel()
+        if ordinary_worker is not None:
+            ordinary_worker.cancel()
         if pump is not None:
             pump.cancel()
         if not detached:
@@ -1123,12 +1246,24 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
             if task is not model_change or not dispatched:
                 task.cancel()
         fence.cancel()
-        await asyncio.gather(*([] if pump is None else [pump]), *([] if detached else [driver]),
+        await asyncio.gather(*([] if resuming is None else [resuming]),
+                             *([] if resume_operation is None else [resume_operation]),
+                             *([] if resume_waiter_task is None else [resume_waiter_task]),
+                             *([] if ordinary_worker is None else [ordinary_worker]),
+                             *([] if pump is None else [pump]), *([] if detached else [driver]),
                              *wake_tasks, fence, recording.wait_closed(),
                              return_exceptions=True)
+        if resume_waiter is not None:
+            resume_waiter.close()  # also closes a coroutine whose timeout wrapper never started
+        if control.get("resume_task") is resume_operation:
+            control.pop("resume_task", None)
         if arbitrator is not None:
             with contextlib.suppress(Exception):
                 await arbitrator.unregister(device_id)
+        # Child joins (and unregister) may finish the driver after the initial cleanup decision.
+        if detached and (explicit_stop or driver.done()):
+            detached = False
+            session.stop()
         if detached and hub is not None and attachment is not None:
             relay.ws = None
             entry = Detached(relay, client, session, driver, control)

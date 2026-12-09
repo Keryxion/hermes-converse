@@ -447,7 +447,7 @@ class ConverseAdapter(BasePlatformAdapter):
             turn.progress_at = time.monotonic()
             if turn.streamed.strip():
                 turn.earlier = turn.streamed
-                turn.paragraph = not turn.skip_stream  # nothing to part from if that one was skipped
+                turn.paragraph = not (turn.stopped or turn.exclusive or turn.skip_stream)
             turn.streamed = ""
             turn.skip_stream = False
 

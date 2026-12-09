@@ -212,3 +212,20 @@ def test_replay_keeps_line_breaks_within_and_between_messages():
             {"id": 2, "role": "assistant", "content": "Checking."},
             {"id": 3, "role": "assistant", "content": "Found:\n\n- one\n- two"}]
     assert replay_frames(rows, None)[1]["text"] == "Checking.\n\nFound:\n\n- one\n- two"
+
+
+def test_replay_preserves_updates_links_and_speech_ownership_without_hidden_material():
+    rows = [row(1, 'user', 'Check it', platform_message_id='turn-a'),
+            row(2, 'assistant', '<thinking>secret</thinking>Checking.\n\n- First item'),
+            row(3, 'tool', 'private tool result'),
+            row(4, 'assistant', 'Done: [details](https://example.org).\n\nhttps://example.org/result'),
+            row(5, 'user', 'Speak', platform_message_id='turn-b'),
+            row(6, 'assistant', 'Before speech.', tool_calls=speak('Read [this](https://example.org).')),
+            row(7, 'assistant', 'private wrap-up'),
+            row(8, 'user', 'Silent', platform_message_id='turn-c'),
+            row(9, 'assistant', None, tool_calls=speak('')),
+            row(10, 'assistant', 'unsaid reply')]
+    frames = replay_frames(rows, None)
+    assert [(f['turn_id'], f['text']) for f in frames if f['role'] == 'assistant'] == [
+        ('turn-a', 'Checking.\n\n- First item\n\nDone: [details](https://example.org).\n\nhttps://example.org/result'),
+        ('turn-b', 'Before speech.\n\nRead [this](https://example.org).')]
