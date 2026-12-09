@@ -681,11 +681,11 @@ async def test_false_wake_effects_stay_with_original_requester(den, tmp_path, mo
     entered, release = asyncio.Event(), threading.Event()
     loop = asyncio.get_running_loop()
     append = recording.append_turn_log
-    def paused(row):
+    def paused(row, **kwargs):
         loop.call_soon_threadsafe(entered.set)
         if not release.wait(5):
             raise TimeoutError('test did not release append')
-        return append(row)
+        return append(row, **kwargs)
     monkeypatch.setattr(recording, 'append_turn_log', paused)
     unmutes = []
     monkeypatch.setattr(session, 'unmute', lambda: unmutes.append(True))
@@ -797,11 +797,11 @@ async def test_cancelled_report_finishes_commit_bookkeeping(den, tmp_path, monke
     entered, release = asyncio.Event(), threading.Event()
     loop = asyncio.get_running_loop()
     append = recording.append_turn_log
-    def paused(row):
+    def paused(row, **kwargs):
         loop.call_soon_threadsafe(entered.set)
         if not release.wait(5):
             raise TimeoutError('test did not release append')
-        return append(row)
+        return append(row, **kwargs)
     monkeypatch.setattr(recording, 'append_turn_log', paused)
     task = asyncio.create_task(den.session.report_false_wake('den', 'first'))
     try:
@@ -1132,9 +1132,9 @@ async def test_completed_summary_retries_maintenance_contention(den, tmp_path, m
         if isinstance(item, bytes):
             loop.call_soon_threadsafe(written.set)
         return result
-    def observe_contention(directory):
+    def observe_contention(directory, **kwargs):
         try:
-            return compact(directory)
+            return compact(directory, **kwargs)
         except BlockingIOError:
             loop.call_soon_threadsafe(busy.set)
             raise
@@ -1194,7 +1194,7 @@ async def test_deferred_summary_retention_and_session_owner(den, tmp_path, monke
     refused = asyncio.Event()
     loop = asyncio.get_running_loop()
     append = recording.append_turn_log
-    def no_space(item):
+    def no_space(item, **kwargs):
         loop.call_soon_threadsafe(refused.set)
         return False
     monkeypatch.setattr(recording, 'append_turn_log', no_space)
@@ -1237,7 +1237,7 @@ async def test_deferred_summary_expires_without_holding_terminal_session(den, tm
     recorder = recording.ServerRecording(den.session)
     recorder.close()
     await recorder.wait_closed()
-    monkeypatch.setattr(recording, 'append_turn_log', lambda row: False)
+    monkeypatch.setattr(recording, 'append_turn_log', lambda row, **kwargs: False)
     den.session._recording_turn_rows['expired'] = {'event': 'turn', 'turn_id': 'expired'}
     await recorder.finish_detached({'type': 'turn_finished', 'turn_id': 'expired'})
     assert 'expired' in den.session._recording_pending_completions
@@ -1262,11 +1262,11 @@ async def test_failed_summary_does_not_strand_other_rows(den, tmp_path, monkeypa
     den.session._recording_pending_completions = {tid: recording.time.monotonic() + 5 for tid in rows}
     append = recording.append_turn_log
     failures = []
-    def fail_once(row):
+    def fail_once(row, **kwargs):
         if row['turn_id'] == 'transient' and not failures:
             failures.append(True)
             raise OSError(errno.EIO, 'synthetic transient failure')
-        return append(row)
+        return append(row, **kwargs)
     monkeypatch.setattr(recording, 'append_turn_log', fail_once)
     recorder._schedule_completions()
     await asyncio.wait_for(recorder.wait_closed(), 2)
@@ -1314,11 +1314,11 @@ async def test_deferred_batch_rechecks_mute_before_each_row(den, tmp_path, monke
     loop = asyncio.get_running_loop()
     append = recording.append_turn_log
     calls = []
-    def paused(row):
+    def paused(row, **kwargs):
         calls.append(row['turn_id'])
         loop.call_soon_threadsafe(entered.set)
         assert release.wait(3)
-        return append(row)
+        return append(row, **kwargs)
     monkeypatch.setattr(recording, 'append_turn_log', paused)
     muted = None
     try:
@@ -1338,3 +1338,12 @@ async def test_deferred_batch_rechecks_mute_before_each_row(den, tmp_path, monke
         if muted is not None:
             await muted
         await recorder.wait_closed()
+
+
+def test_index_admission_refuses_busy_mutex_and_expired_deadline(tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    row = {'event': 'turn', 'turn_id': 'late'}
+    with recording._turn_log_lock:
+        assert not recording.append_turn_log(row)
+    assert not recording.append_turn_log(row, deadline=recording.time.monotonic() - 1)
+    assert not (recording.ROOT / 'turns.jsonl').exists()

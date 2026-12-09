@@ -3,7 +3,7 @@ import asyncio
 import copy
 import errno
 from collections import OrderedDict, deque
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 import fcntl
 import json
 import logging
@@ -136,7 +136,7 @@ def _cleanup():
                 except FileNotFoundError:
                     size = 0
                 if size > TURN_LOG_MAX_BYTES:
-                    _compact_turn_log(directory)
+                    _compact_turn_log(directory, maintenance=True)
         finally:
             _turn_log_lock.release()
     except (FileNotFoundError, BlockingIOError):
@@ -874,7 +874,7 @@ def _flush_completions(session):
         row = rows.get(tid)
         if armed and row is not None and time.monotonic() < deadline:
             try:
-                if not append_turn_log(row):
+                if not append_turn_log(row, deadline=deadline):
                     continue
             except OSError as exc:
                 if exc.errno != errno.EFBIG:
@@ -918,7 +918,7 @@ def _turn_log_has_space(directory, size):
     return space.f_bavail * space.f_frsize >= MIN_FREE_BYTES + allocation
 
 
-def _repair_turn_log(fd):
+def _repair_turn_log(fd, mutate=None):
     end = os.lseek(fd, 0, os.SEEK_END)
     if not end or os.pread(fd, 1, end - 1) == b'\n':
         return end
@@ -932,16 +932,44 @@ def _repair_turn_log(fd):
             position = start + newline + 1
             break
         position = start
-    os.ftruncate(fd, position)
+    if mutate is None:
+        os.ftruncate(fd, position)
+    else:
+        mutate(os.ftruncate, fd, position)
     return position
 
 
-def _compact_turn_log(directory):
+def _index_write(operation, *args, maintenance=False, deadline=None, **kwargs):
+    # Append callers already hold _write_lock. Maintenance takes it for short mutations only.
+    with _write_lock if maintenance else nullcontext():
+        if (not _enabled() or _mute_disarmed
+                or (deadline is not None and time.monotonic() >= deadline)):
+            raise InterruptedError('turn index write no longer authorized')
+        return operation(*args, **kwargs)
+
+
+def _compact_turn_log(directory, *, maintenance=False, deadline=None):
     name = 'turns-' + uuid.uuid4().hex + '.tmp'
+    def mutate(operation, *args, **kwargs):
+        return _index_write(operation, *args, maintenance=maintenance, deadline=deadline, **kwargs)
+    def create():
+        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            target = _open_private(directory, name, 'wb')
+            try:
+                fcntl.flock(target.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BaseException:
+                target.close()
+                raise
+            return target
+        finally:
+            fcntl.flock(directory, fcntl.LOCK_UN)
     try:
+        if not _enabled() or _mute_disarmed:
+            return False
         fd = os.open('turns.jsonl', os.O_RDWR | os.O_NOFOLLOW, dir_fd=directory)
         with os.fdopen(fd, 'rb') as source:
-            end = _repair_turn_log(fd)
+            end = _repair_turn_log(fd, mutate)
             source.seek(max(0, end - TURN_LOG_MAX_BYTES))
             window = source.read(TURN_LOG_MAX_BYTES)
         newest = window.rfind(b'\n', 0, len(window) - 1) + 1
@@ -951,70 +979,73 @@ def _compact_turn_log(directory):
         tail = window[min(cut, newest):]
         if not _turn_log_has_space(directory, len(tail)):
             return False
-        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        try:
-            target = _open_private(directory, name, 'wb')
-            try:
-                fcntl.flock(target.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BaseException:
-                target.close()
-                raise
-        finally:
-            fcntl.flock(directory, fcntl.LOCK_UN)
-        with target:
-            if target.write(tail) != len(tail):
-                raise OSError('incomplete turn log compaction')
-            os.rename(name, 'turns.jsonl', src_dir_fd=directory, dst_dir_fd=directory)
+        with mutate(create) as target:
+            for start in range(0, len(tail), 65536):
+                chunk = tail[start:start + 65536]
+                if mutate(target.write, chunk) != len(chunk):
+                    raise OSError('incomplete turn log compaction')
+            mutate(os.rename, name, 'turns.jsonl', src_dir_fd=directory, dst_dir_fd=directory)
         return True
+    except InterruptedError:
+        return False
     finally:
         with suppress(OSError):
             os.unlink(name, dir_fd=directory)
 
 
-def append_turn_log(row):
+def append_turn_log(row, *, deadline=None):
     """Append turn summaries and markers; retain a bounded tail without touching audio."""
     if not _enabled():
         return False
     data = (json.dumps(row) + '\n').encode()
     if len(data) > TURN_LOG_MAX_BYTES:
         raise OSError(errno.EFBIG, 'turn log row exceeds size cap')
-    with _turn_log_lock, _locked_directory(create=True, lock=False) as directory:
-        if not _turn_log_has_space(directory, len(data)):
-            return False
-        fd = os.open('turns.jsonl', os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW,
-                     0o600, dir_fd=directory)
-        try:
-            end = _repair_turn_log(fd)
-        except BaseException:
-            os.close(fd)
-            raise
-        if end > TURN_LOG_MAX_BYTES:
-            os.close(fd)
-            # A previous append committed but retention failed. Recover before permitting growth.
-            try:
-                if not _compact_turn_log(directory):
-                    return False
-            except BlockingIOError:
-                if row.get('event') == 'turn':
-                    raise
+    if not _turn_log_lock.acquire(blocking=False):
+        return False
+    try:
+        with _locked_directory(create=True, lock=False) as directory:
+            if deadline is not None and time.monotonic() >= deadline:
                 return False
             if not _turn_log_has_space(directory, len(data)):
                 return False
-            fd = os.open('turns.jsonl', os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW, dir_fd=directory)
-        with os.fdopen(fd, 'ab', buffering=0) as log_file:
-            original_end = log_file.seek(0, os.SEEK_END)
+            fd = os.open('turns.jsonl', os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW,
+                         0o600, dir_fd=directory)
             try:
-                if log_file.write(data) != len(data):
-                    raise OSError('incomplete turn log write')
+                end = _repair_turn_log(fd, lambda op, *args: _index_write(op, *args, deadline=deadline))
             except BaseException:
-                log_file.truncate(original_end)
+                os.close(fd)
                 raise
-            try:
-                if os.fstat(log_file.fileno()).st_size > TURN_LOG_MAX_BYTES:
-                    if not _compact_turn_log(directory):
-                        log.warning('turn log compaction deferred: disk reserve or directory contention')
-            except OSError:
-                log.warning('turn log compaction failed after append', exc_info=True)
+            if end > TURN_LOG_MAX_BYTES:
+                os.close(fd)
+                # A previous append committed but retention failed. Recover before permitting growth.
+                try:
+                    if not _compact_turn_log(directory, deadline=deadline):
+                        return False
+                except BlockingIOError:
+                    if row.get('event') == 'turn':
+                        raise
+                    return False
+                if not _turn_log_has_space(directory, len(data)):
+                    return False
+                fd = os.open('turns.jsonl', os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW, dir_fd=directory)
+            with os.fdopen(fd, 'ab', buffering=0) as log_file:
+                original_end = log_file.seek(0, os.SEEK_END)
+                try:
+                    if _index_write(log_file.write, data, deadline=deadline) != len(data):
+                        raise OSError('incomplete turn log write')
+                except BaseException:
+                    log_file.truncate(original_end)
+                    raise
+                try:
+                    if os.fstat(log_file.fileno()).st_size > TURN_LOG_MAX_BYTES:
+                        if not _compact_turn_log(directory):
+                            log.warning('turn log compaction deferred: disk reserve or directory contention')
+                except OSError:
+                    log.warning('turn log compaction failed after append', exc_info=True)
+    except InterruptedError:
+        return False
+    finally:
+        _turn_log_lock.release()
     return True
 
 
