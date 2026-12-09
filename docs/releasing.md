@@ -92,9 +92,11 @@ an update: it replaces the plugin's code, never the user's state."`).
    (`hermes plugins install Keryxion/hermes-converse --ref <sha>`). A commit cannot contain its own
    SHA, so the tagged snapshot's README still names the previous pin — the release notes are the
    authoritative install command for the version they name.
-4. Update the pinned SHA everywhere a customer reads it: this file, `README.md`, the install command
-   on <https://keryxion.dev/start/> (in `Keryxion/keryxion.dev`, `site/start/index.html`), and the
-   `CHANGELOG.md` entry — record the tagged SHA and which suites ran against it (step 2's Test run,
-   and the live suite only if it actually ran). On the site the merge is the publication.
+4. Update the pin everywhere a customer reads it, labels included: this file's current-version
+   header, `README.md` (the SHA, the `v<version>` tag link, the snapshot date, and the notes on what
+   the pin lacks), the install command on <https://keryxion.dev/start/> (in
+   `Keryxion/keryxion.dev`, `site/start/index.html`), and the `CHANGELOG.md` entry — record the
+   tagged SHA and which suites ran against it (step 2's Test run, and the live suite only if it
+   actually ran). On the site the merge is the publication.
 5. Check that the `requires_hermes` floor quoted on `/start/` still matches `plugin.yaml` at the new
    tag.
