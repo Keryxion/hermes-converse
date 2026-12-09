@@ -162,7 +162,7 @@ def make_handlers(hub: Any) -> dict[str, Callable[..., Any]]:
         released = getattr(turn, 'released', None)
         unavailable = released is not None and released.is_set() and getattr(turn, 'after', None) is None
         return (turn.started and turn.outcome is None and not turn.stopped
-                and not getattr(turn, 'barged', False) and not unavailable)
+                and not getattr(turn, 'barged', False) and not getattr(turn, 'detached', False) and not unavailable)
 
     def speak_this(args: dict, **kw: Any) -> str:
         error, attachment = device()
@@ -222,9 +222,10 @@ def make_handlers(hub: Any) -> dict[str, Callable[..., Any]]:
         server_turn = server_turn_of(attachment)
         with session._state_lock:
             turn_id, claim_id = session._active_turn_id, session._wake_claim_id
+            target = (session._wake_capture, turn_id)
         reason = args.get("reason")
         result = await session.report_false_wake(
-            attachment.conversation_id, reason if isinstance(reason, str) else "")
+            attachment.conversation_id, reason if isinstance(reason, str) else "", target=target)
         if result != "ok":
             return _result(result)
         with session._state_lock:
@@ -272,31 +273,58 @@ def make_handlers(hub: Any) -> dict[str, Callable[..., Any]]:
                     if not answer.done():
                         answer.set_result(str(text))
                     return True
-                session.answer_hook, session.answer_taken = take, False
                 previous_playback = session.playback_until
-                accepted = False
+                accepted = guarded = False
                 try:
                     turn = turn_of(attachment)
                     if turn is not None:
                         if not voice_turn_available(turn):
                             return "busy", ""
+                        session.answer_hook, session.answer_taken = take, False
                         session.playback_until = float('inf')
+                        guarded = True
                         turn.on_delta(Aside("What should I look at?\n"))
                         accepted = True
                     else:
-                        session.playback_until = float('inf')
+                        started = asyncio.get_running_loop().create_future()
+                        delivered = asyncio.get_running_loop().create_future()
+                        def queued_start():
+                            nonlocal previous_playback, guarded
+                            if started.done() or session.answer_hook is not None:
+                                return False  # The caller expired or another question owns the answer hook.
+                            previous_playback = session.playback_until
+                            session.answer_hook, session.answer_taken = take, False
+                            session.playback_until = float('inf')
+                            guarded = True
+                            started.set_result(True)
+                            return True
+                        async def played():
+                            if not delivered.done():
+                                delivered.set_result(True)
+                        def dropped():
+                            if not started.done():
+                                started.set_result(False)
+                            if not delivered.done():
+                                delivered.set_result(False)
                         result = hub.publish(attachment.conversation_id, "What should I look at?",
                                     f"review:{uuid.uuid4().hex}", expires_at=time.time() + REVIEW_REASON_TIMEOUT,
-                                    transient=True, next_action="listen")
+                                    transient=True, next_action="listen", after_playback=played,
+                                    on_dequeue=queued_start, on_drop=dropped)
                         if result != "accepted":
                             return result, ""
+                        try:
+                            began = await asyncio.wait_for(started, REVIEW_REASON_TIMEOUT)
+                        except TimeoutError:
+                            return "busy", ""
+                        if not began or not await delivered:
+                            return "busy", ""
                         accepted = True
                     async with asyncio.timeout(REVIEW_REASON_TIMEOUT):
                         return "accepted", await answer
                 except TimeoutError:
                     return "accepted", ""
                 finally:
-                    if not accepted:
+                    if not accepted and guarded and session.playback_until == float('inf'):
                         session.playback_until = previous_playback
                     if session.answer_hook is take:
                         session.answer_hook = None

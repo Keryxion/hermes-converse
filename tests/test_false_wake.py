@@ -217,7 +217,9 @@ async def test_review_request_appends_marker_and_collects_reason(den, tmp_path, 
         den.hub.gateway._server_turns['den'] = den.turn
         def publish(conversation_id, text, event_id, **kwargs):
             assert kwargs['transient'] and kwargs['next_action'] == 'listen'
+            assert kwargs['on_dequeue']()
             question(text)
+            asyncio.create_task(kwargs['after_playback']())
             return 'accepted'
         monkeypatch.setattr(den.hub, 'publish', publish)
     den.session.start()
@@ -338,7 +340,13 @@ async def test_rejected_marker_can_be_retried_without_standby(den, tmp_path, mon
     recorder.diagnostic({'type': 'capture_started', 'capture_id': 'a' * 32, 'wake': True})
     append = recording.append_turn_log
     if failure == 'queue_full':
-        recorder.frame({'type': 'ready'})
+        record = recorder._record
+        def fill_at_admission(item):
+            if isinstance(item, dict) and '_ack' in item:
+                while recorder._queue.qsize() < recording.QUEUE_SIZE:
+                    record({'event': 'server', 'frame': {'type': 'ready'}})
+            return record(item)
+        monkeypatch.setattr(recorder, '_record', fill_at_admission)
     elif failure == 'disabled':
         monkeypatch.setenv('HERMES_CONVERSE_SERVER_RECORDING', '0')
     else:
@@ -444,7 +452,8 @@ async def test_committed_report_survives_source_mirror_failure(den, tmp_path, mo
 
 async def test_committed_marker_survives_compaction_failure(den, tmp_path, monkeypatch):
     configure(monkeypatch, tmp_path)
-    monkeypatch.setattr(recording, 'TURN_LOG_MAX_BYTES', 1)
+    recording.append_turn_log({'event': 'turn', 'turn_id': 'filler', 'transcript': 'x' * 400})
+    monkeypatch.setattr(recording, 'TURN_LOG_MAX_BYTES', 512)
     def fail(*args, **kwargs):
         raise OSError('synthetic compaction rename failure')
     monkeypatch.setattr(recording.os, 'rename', fail)
@@ -454,7 +463,7 @@ async def test_committed_marker_survives_compaction_failure(den, tmp_path, monke
         assert await den.report(reason='committed') == 'ok'
         assert await den.report() == 'already_reported'
         rows = [json.loads(line) for line in (recording.ROOT / 'turns.jsonl').read_text().splitlines()]
-        assert len(rows) == 1
+        assert sum(row['event'] == 'false_wake' for row in rows) == 1
         assert not list(recording.ROOT.glob('turns-*.tmp'))
     finally:
         recorder.close()
@@ -720,6 +729,176 @@ async def test_review_question_can_use_reattached_followup_callback(den, tmp_pat
         rows = [json.loads(line) for line in (recording.ROOT / 'turns.jsonl').read_text().splitlines()]
         assert rows[-1]['reason'] == 'the last reply'
     finally:
+        den.session.stop()
+        recorder.close()
+        await recorder.wait_closed()
+
+
+async def test_granted_claim_wins_over_later_pending_submission(den, tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    recorder = recording.ServerRecording(den.session)
+    session = den.session
+    session.note_claim('A')
+    session.note_claim('B')
+    session.note_wake('A', 'Arya')  # A is what the arbiter actually granted.
+    assert session._claim_id == session._wake_claim_id == 'A'
+    assert session._pending_claim_id == 'B'
+    session.start()
+    try:
+        await heard(session, recorder.audio)
+        assert session._wake_capture['claim_id'] == 'A'
+        assert session.take_origin() == ('A', 'wake')
+        session.note_claim('denied-later')
+        assert session._claim_id == 'A'
+        assert await den.report(reason='honored activation') == 'ok'
+        row = json.loads((recording.ROOT / 'turns.jsonl').read_text())
+        assert row['claim_id'] == 'A'
+    finally:
+        session.stop()
+        recorder.close()
+        await recorder.wait_closed()
+
+
+@pytest.mark.parametrize('size', [400, 512])
+def test_compaction_keeps_newest_row_above_half_cap(tmp_path, monkeypatch, size):
+    configure(monkeypatch, tmp_path)
+    monkeypatch.setattr(recording, 'TURN_LOG_MAX_BYTES', 512)
+    assert recording.append_turn_log({'event': 'turn', 'turn_id': 'old', 'text': 'x' * 200})
+    row = {'event': 'turn', 'turn_id': 'new', 'text': ''}
+    row['text'] = 'y' * (size - len((json.dumps(row) + '\n').encode()))
+    assert len((json.dumps(row) + '\n').encode()) == size
+    assert recording.append_turn_log(row)
+    data = (recording.ROOT / 'turns.jsonl').read_bytes()
+    assert len(data) <= 512
+    assert [json.loads(line) for line in data.splitlines()][-1] == row
+
+
+def test_row_above_cap_is_rejected_before_append(tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    monkeypatch.setattr(recording, 'TURN_LOG_MAX_BYTES', 128)
+    assert recording.append_turn_log({'event': 'turn', 'turn_id': 'old'})
+    path = recording.ROOT / 'turns.jsonl'
+    original = path.read_bytes()
+    with pytest.raises(OSError, match='size cap'):
+        recording.append_turn_log({'event': 'turn', 'text': 'x' * 129})
+    assert path.read_bytes() == original
+
+
+async def test_cancelled_report_finishes_commit_bookkeeping(den, tmp_path, monkeypatch):
+    import threading
+    configure(monkeypatch, tmp_path)
+    recorder = recording.ServerRecording(den.session)
+    den.session._wake_capture = {'capture_id': 'a' * 32, 'claim_id': 'A', 'wake_word': 'Arya'}
+    entered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    append = recording.append_turn_log
+    def paused(row):
+        loop.call_soon_threadsafe(entered.set)
+        if not release.wait(5):
+            raise TimeoutError('test did not release append')
+        return append(row)
+    monkeypatch.setattr(recording, 'append_turn_log', paused)
+    task = asyncio.create_task(den.session.report_false_wake('den', 'first'))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        release.set()
+        assert await asyncio.wait_for(den.session.report_false_wake('den', 'retry'), 2) == 'already_reported'
+        rows = [json.loads(line) for line in (recording.ROOT / 'turns.jsonl').read_text().splitlines()]
+        assert len(rows) == 1 and rows[0]['reason'] == 'first'
+    finally:
+        release.set()
+        recorder.close()
+        await recorder.wait_closed()
+
+
+async def test_queued_report_cannot_retarget_new_wake(den, tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    recorder = recording.ServerRecording(den.session)
+    session = den.session
+    wake(session, 'A')
+    session._wake_capture = {'capture_id': 'a' * 32, 'claim_id': 'A', 'wake_word': 'Arya'}
+    await session._report_lock.acquire()
+    task = asyncio.create_task(make_handlers(den.hub)['report_false_wake']({'reason': 'A'}))
+    try:
+        await asyncio.sleep(0)  # The tool binds A, then waits behind the in-flight report.
+        wake(session, 'B')
+        session._wake_capture = {'capture_id': 'b' * 32, 'claim_id': 'B', 'wake_word': 'Arya'}
+        session._report_lock.release()
+        assert json.loads(await asyncio.wait_for(task, 2))['result'] == 'no_wake'
+        assert not session._wake_reported
+        assert not den.turn.standby
+        assert not (recording.ROOT / 'turns.jsonl').exists()
+    finally:
+        if session._report_lock.locked():
+            session._report_lock.release()
+        recorder.close()
+        await recorder.wait_closed()
+
+
+async def test_held_review_turn_returns_busy_without_prompt(den, tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    recorder = recording.ServerRecording(den.session)
+    den.turn.detached = True
+    held = []
+    den.turn.on_delta = held.append
+    den.session.start()
+    try:
+        async with asyncio.timeout(1):
+            result = json.loads(await make_handlers(den.hub)['request_review']({}))
+        assert result['result'] == 'busy'
+        assert held == [] and den.session.answer_hook is None
+        assert not (recording.ROOT / 'turns.jsonl').exists()
+    finally:
+        den.session.stop()
+        recorder.close()
+        await recorder.wait_closed()
+
+
+@pytest.mark.parametrize('expires', [False, True])
+async def test_server_review_answer_window_starts_after_playback(den, tmp_path, monkeypatch, expires):
+    configure(monkeypatch, tmp_path)
+    monkeypatch.setattr('hermes_converse.voice_tools.REVIEW_REASON_TIMEOUT', .04)
+    recorder = recording.ServerRecording(den.session)
+    den.hub.gateway._turns.clear()
+    den.hub.gateway._server_turns['den'] = den.turn
+    den.session._active_turn_id = 'review-turn'
+    published = asyncio.Event()
+    callbacks = {}
+    def publish(*args, **kwargs):
+        callbacks.update(kwargs)
+        published.set()
+        return 'accepted'
+    monkeypatch.setattr(den.hub, 'publish', publish)
+    den.session.start()
+    task = asyncio.create_task(make_handlers(den.hub)['request_review']({}))
+    try:
+        await asyncio.wait_for(published.wait(), 1)
+        assert den.session.answer_hook is None  # Unrelated speech while queued is not the reason.
+        if expires:
+            result = json.loads(await asyncio.wait_for(task, 1))
+            assert result['result'] == 'busy'
+            assert callbacks['on_dequeue']() is False  # It cannot play after its caller expired.
+            callbacks['on_drop']()
+            assert not (recording.ROOT / 'turns.jsonl').exists()
+        else:
+            await asyncio.sleep(.02)
+            assert callbacks['on_dequeue']()
+            await asyncio.sleep(.06)  # Longer than the answer timeout, but playback is not done.
+            assert not task.done()
+            await callbacks['after_playback']()
+            await asyncio.sleep(.01)
+            den.session.answer_hook('the answer was cut off')
+            result = json.loads(await asyncio.wait_for(task, 1))
+            assert result['result'] == 'ok'
+            row = json.loads((recording.ROOT / 'turns.jsonl').read_text())
+            assert row['reason'] == 'the answer was cut off'
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         den.session.stop()
         recorder.close()
         await recorder.wait_closed()

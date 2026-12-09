@@ -503,3 +503,30 @@ async def test_preservation_retries_root_lock_without_holding_privacy_gate(files
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
     assert (recording.ROOT / 'negative-samples' / ('a' * 32) / 'microphone.wav').exists() is (not mute)
+
+
+async def test_reconnected_marker_keeps_original_wake_source(files):
+    cid = 'a' * 32
+    files.write(frame('capture_started', capture_id=cid, input_start_sample=0))
+    item = recording._Audio(b'\x01\x00' * 1600)
+    item.sample_end = 1600
+    files.write(item)
+    files.write(frame('endpoint', capture_id=cid, input_end_sample=1600))
+    start(files, 'original', cid)
+    finish(files, 'original', action='listen')
+    source = files._stem
+    files.finish('disconnected')
+    replacement = recording._ConversationFiles(files.session)
+    try:
+        capture(replacement, 'b' * 32)
+        reporting = replacement._stem
+        assert source != reporting
+        replacement.write(frame('false_wake', capture_id=cid, claim_id='A', turn_id='report'))
+        marker = json.loads((recording.ROOT / 'turns.jsonl').read_text().splitlines()[-1])
+        assert marker['recording'] == source
+        await recording.preserve_negative(*replacement.negative_jobs.pop())
+        report = json.loads((recording.ROOT / 'negative-samples' / cid / 'report.json').read_text())
+        assert report['marker']['recording'] == source
+        assert report['source_recording'] == source
+    finally:
+        replacement.finish('shutdown')

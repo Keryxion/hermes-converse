@@ -361,7 +361,8 @@ class ConversationOutput:
         self.no_barge_in = no_barge_in  # the turn that wrote it called the tool
         self.unheard = unheard  # a reply barge-in cut before any of it played: spoken before the next request
         self.expires_at = float("inf")
-        self.on_dequeue: Callable[[], None] = lambda: None
+        self.on_dequeue: Callable[[], Optional[bool]] = lambda: None
+        self.on_drop: Optional[Callable[[], None]] = None
         self.after_playback: Optional[Callable[[], Awaitable[None]]] = None
 
 
@@ -503,12 +504,14 @@ class ConverseSession:
         self._wake_reported = False
         self._wake_standby_sample_end = None
         self._report_lock = asyncio.Lock()
+        self._report_tasks = set()
         self._exchange_turn_id = None
         self.session_id = uuid.uuid4().hex  # echoed in `ready`, joinable across client/server traces
         self.device_name: Optional[str] = None  # trace only; set by the route
         # Trace bookkeeping: the wake claim the current exchange belongs to, the live turn trace,
         # the barge-in counters of the reply being played, and how its playback tail ended.
         self._claim_id: Optional[str] = None
+        self._pending_claim_id: Optional[str] = None
         self._exchange_listening = False
         self._claim_granted = False
         self._claim_used = False
@@ -648,8 +651,8 @@ class ConverseSession:
 
     @_session_state
     def note_claim(self, claim_id: str) -> None:
-        """A wake claim arrived; the exchange it starts carries its id."""
-        self._claim_id, self._claim_granted, self._claim_used = claim_id, False, False
+        """A wake claim was submitted; only its grant can establish activation ownership."""
+        self._pending_claim_id = claim_id
 
     @_session_state
     def take_origin(self, utterance=None) -> tuple[Optional[str], str]:
@@ -692,8 +695,11 @@ class ConverseSession:
         return self._exchange_listening
 
     @_session_state
-    def record_next_action(self, action: str) -> None:
+    def record_next_action(self, action: str, turn_id=None) -> bool:
+        if turn_id is not None and turn_id != self._exchange_turn_id:
+            return False
         self._exchange_listening = action == "listen"
+        return True
 
     @_session_state
     def take_barge_summary(self, turn_id: str) -> dict[str, Any]:
@@ -796,8 +802,12 @@ class ConverseSession:
         """A wake was granted: the next capture waits through a pause after the wake word."""
         self._mic = None  # a new activation is the person's, whatever the last turn asked for
         self._wake_pending = True
-        if claim_id is not None and claim_id == self._claim_id:
+        if claim_id is not None:
+            self._claim_id, self._claim_granted, self._claim_used = claim_id, True, False
+            if self._pending_claim_id == claim_id:
+                self._pending_claim_id = None
             self._wake_claim_id = claim_id
+            self._exchange_listening = True
             self._wake_capture = None
             self._wake_report_deadline = None
             self._exchange_turn_id = None
@@ -988,33 +998,44 @@ class ConverseSession:
                                  'input_start_sample': max(0, self.stream.read_samples
                                      - sum(len(block) for block in self._pre_roll))})
 
-    async def report_false_wake(self, conversation_id: str, reason: str) -> str:
-        return await self._report_marker('false_wake', conversation_id, reason)
+    async def report_false_wake(self, conversation_id: str, reason: str, *, target=None) -> str:
+        if target is None:
+            with self._state_lock:
+                target = (self._wake_capture, self._active_turn_id)
+        return await self._report_marker('false_wake', conversation_id, reason, target=target)
 
     async def request_review(self, conversation_id: str, reason: str, *, capture_id=None, turn_id=None) -> str:
         return await self._report_marker('review_requested', conversation_id, reason,
                                          capture_id=capture_id, turn_id=turn_id)
 
-    async def _report_marker(self, kind, conversation_id, reason, *, capture_id=None, turn_id=None):
+    async def _report_marker(self, kind, conversation_id, reason, *, capture_id=None, turn_id=None, target=None):
         with self._state_lock:
             recorder = next((r for r in self._diagnostic_recordings
                              if r._queue is not None and not r._disarmed and not r._closing), None)
         if recorder is None:
             return 'recording_off'
         if asyncio.get_running_loop() is not recorder._loop:
-            return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(
-                self._report_marker(kind, conversation_id, reason, capture_id=capture_id, turn_id=turn_id),
-                recorder._loop))
+            return await asyncio.shield(asyncio.wrap_future(asyncio.run_coroutine_threadsafe(
+                self._report_marker(kind, conversation_id, reason, capture_id=capture_id,
+                                    turn_id=turn_id, target=target), recorder._loop)))
+        task = asyncio.create_task(self._commit_marker(recorder, kind, conversation_id, reason,
+                                                      capture_id=capture_id, turn_id=turn_id, target=target))
+        self._report_tasks.add(task)
+        task.add_done_callback(self._report_tasks.discard)
+        task.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
+        return await asyncio.shield(task)
+
+    async def _commit_marker(self, recorder, kind, conversation_id, reason, *, capture_id, turn_id, target):
         async with self._report_lock:
             with self._state_lock:
-                wake = self._wake_capture
+                wake = target[0] if target is not None else None
                 if kind == 'false_wake':
-                    if (wake is None or wake['claim_id'] is None or
+                    if (wake is not self._wake_capture or wake is None or wake['claim_id'] is None or
                             (self._wake_report_deadline is not None and time.monotonic() >= self._wake_report_deadline)):
                         return 'no_wake'
                     if self._wake_reported:
                         return 'already_reported'
-                    frame = {'type': kind, **wake, 'turn_id': self._active_turn_id}
+                    frame = {'type': kind, **wake, 'turn_id': target[1]}
                 else:
                     capture_id = capture_id or getattr(self, '_diagnostic_capture_id', None)
                     turn_id = turn_id or self._active_turn_id
@@ -1699,22 +1720,27 @@ async def drive_converse_turns(
     unsubmitted = []
 
     async def speak_output(item: ConversationOutput) -> None:
-        item.on_dequeue()
-        if item.expires_at <= time.time():
+        if item.on_dequeue() is False or item.expires_at <= time.time():
+            if item.on_drop is not None:
+                item.on_drop()
             return
         turn_id = uuid.uuid4().hex
         tt = start_turn(recorder=None, turn_id=turn_id,
                         **{"session.id": getattr(session, "session_id", None)})
         turn = _Turn("", turn_id, {"turn_id": turn_id, "event_id": item.event_id})
         turn.output, turn.transient = item, item.transient
+        played = False
         if tt.traceparent:
             turn.meta["traceparent"] = tt.traceparent
         _open_trace(session, tt, turn_id, "server")
         try:
             await _run_turn(d, turn, tt)
             await session.wait_for_playback_tail()
-            if item.after_playback is not None and not session.stopped and not turn.tts_stop.is_set():
-                await item.after_playback()
+            if (not session.stopped and not turn.tts_stop.is_set()
+                    and (item.on_drop is None or (turn.pcm_chunks and not turn.result.get("err") and not d.gone()))):
+                played = True
+                if item.after_playback is not None:
+                    await item.after_playback()
         except asyncio.CancelledError:
             tt.set_missing(outcome="interrupted", interrupted=True)
             raise
@@ -1722,6 +1748,8 @@ async def drive_converse_turns(
             tt.set_missing(outcome="error")
             raise
         finally:
+            if not played and item.on_drop is not None:
+                item.on_drop()
             _close_trace(session, tt, turn)
 
     async def speak_unheard() -> None:
@@ -1831,7 +1859,7 @@ async def _flush_user_transcript(turn: _Turn) -> None:
         await frame
 
 
-async def _run_turn(d: _Driver, turn: _Turn, tt: Any) -> str:
+async def _run_turn(d: _Driver, turn: _Turn, tt: Any) -> Optional[str]:
     """Run one agent turn and speak its reply; return the explicit client next action."""
     session = d.session
     if d.record_transcript is not None:
@@ -1958,7 +1986,8 @@ async def _run_turn(d: _Driver, turn: _Turn, tt: Any) -> str:
         next_action = "listen"
     record_action = getattr(session, "record_next_action", None)
     if record_action is not None:
-        record_action(next_action)
+        if record_action(next_action, turn.turn_id) is False:
+            next_action = None
     action_source = ("server_output" if turn.output is not None else
                      "standby_tool" if next_action == "standby" else "user_turn")
     # One line per turn that says which turn it was and why it was (or was not) heard. Lengths
@@ -1979,9 +2008,9 @@ async def _run_turn(d: _Driver, turn: _Turn, tt: Any) -> str:
     # reply never reopens a released PTT mic. An interrupted, cancelled or failed turn carries nothing:
     # its ending leaves the microphone where it is.
     turn_done: dict[str, Any] = {"type": "turn_done", "turn_id": turn.turn_id}
-    if next_action == "standby" or (
+    if next_action is not None and (next_action == "standby" or (
             completed and turn.output is not None and turn.output.next_action == "listen"
-            and not turn.output.unheard):
+            and not turn.output.unheard)):
         turn_done["next_action"] = next_action
     await d.send_json(turn_done)
     if d.record_transcript is not None:

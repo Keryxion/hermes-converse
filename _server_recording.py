@@ -1,7 +1,7 @@
 """Local audio diagnostics gated by two explicit debug flags."""
 import asyncio
 import copy
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import contextmanager, suppress
 import fcntl
 import json
@@ -357,7 +357,7 @@ class _ConversationFiles(_Files):
         self.conversation_turns = set()
         self.conversation_captures = set()
         self.closed_captures = deque(maxlen=256)
-        self.capture_files = {}  # bounded by the closed-capture history, plus active captures
+        self.capture_files = session.__dict__.setdefault('_recording_capture_files', OrderedDict())
         self.capture_times = {}
         self.capture_ends = {}
         # The session survives socket reconnects. Keep unfinished rows with it until completion.
@@ -444,8 +444,6 @@ class _ConversationFiles(_Files):
             self.event('recording_ended', reason=reason)
         self.closed_turns.extend(self.conversation_turns)
         self.closed_captures.extend(self.conversation_captures)
-        self.capture_files = {cid: stem for cid, stem in self.capture_files.items()
-                              if cid in self.closed_captures}
         self.conversation_turns.clear()
         self.conversation_captures.clear()
         self.close()
@@ -521,6 +519,11 @@ class _ConversationFiles(_Files):
                 self.wake_deadline = time.monotonic() + WAKE_TIMEOUT_SECONDS
         elif capture:
             self.capture_files[cid] = self._stem
+            self.capture_files.move_to_end(cid)
+            pinned = (getattr(self.session, '_wake_capture', None) or {}).get('capture_id')
+            while len(self.capture_files) > 256:
+                expired = next(key for key in self.capture_files if key != pinned)
+                self.capture_files.pop(expired)
             self.capture_times[cid] = item.get('received_unix_ms') or int(time.time() * 1000)
             self.captures.add(cid)
             self.conversation_captures.add(cid)
@@ -580,7 +583,7 @@ class _ConversationFiles(_Files):
             self.report_committed = False
             cid = frame.get('capture_id')
             marker = {'event': kind, 'unix_ms': timestamp, 'session_id': self.session.session_id,
-                      'recording': self.capture_files.get(cid, self._stem), **frame}
+                      'recording': self.capture_files.get(cid), **frame}
             if not append_turn_log(marker):
                 return
             self.report_committed = True
@@ -849,12 +852,14 @@ def append_turn_log(row):
     """Append turn summaries and markers; retain a bounded tail without touching audio."""
     if not _enabled():
         return False
+    data = (json.dumps(row) + '\n').encode()
+    if len(data) > TURN_LOG_MAX_BYTES:
+        raise OSError('turn log row exceeds size cap')
     with _turn_log_lock, _locked_directory(create=True, lock=False) as directory:
         fd = os.open('turns.jsonl', os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW,
                      0o600, dir_fd=directory)
         with os.fdopen(fd, 'ab', buffering=0) as log_file:
             original_end = log_file.seek(0, os.SEEK_END)
-            data = (json.dumps(row) + '\n').encode()
             try:
                 if log_file.write(data) != len(data):
                     raise OSError('incomplete turn log write')
@@ -866,9 +871,14 @@ def append_turn_log(row):
                 if os.fstat(log_file.fileno()).st_size > TURN_LOG_MAX_BYTES:
                     fd = os.open('turns.jsonl', os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
                     with os.fdopen(fd, 'rb') as source:
-                        source.seek(max(0, os.fstat(source.fileno()).st_size - TURN_LOG_MAX_BYTES // 2))
-                        source.readline()  # discard a partial first line
-                        tail = source.read()
+                        source.seek(max(0, os.fstat(source.fileno()).st_size - TURN_LOG_MAX_BYTES))
+                        window = source.read(TURN_LOG_MAX_BYTES)
+                    cut = max(0, len(window) - TURN_LOG_MAX_BYTES // 2)
+                    if cut and window[cut - 1] != 10:
+                        cut = window.find(b'\n', cut) + 1
+                    # The newest accepted row always fits, even if larger than the retention target.
+                    cut = min(cut, len(window) - len(data))
+                    tail = window[cut:]
                     name = 'turns-' + uuid.uuid4().hex + '.tmp'
                     with _open_private(directory, name, 'wb') as target:
                         if target.write(tail) != len(tail):

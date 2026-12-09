@@ -668,7 +668,7 @@ Tools act on their calling turn, whether started by speech or server output.
 | `standby` | None | The device goes to standby when this turn's playback has drained: `turn_done` carries `next_action: "standby"`. It stops sending audio and waits for the wake word or Talk. |
 | `no_barge_in` | None | From the call until this turn's playback has ended, microphone audio does not interrupt the turn. |
 | `report_false_wake` | `reason` (optional) | Records a false wake in the diagnostic recording (`report_false_wake`). |
-| `request_review` | `reason` (optional) | On “please review this”, appends a review marker. Without an inline reason, asks “What should I look at?” once and stores the answer or an empty reason after 20 seconds. Does not request standby. Results: ok, recording_off, no_capture, busy (question not queued), not_a_device, not_attached. |
+| `request_review` | `reason` (optional) | On “please review this”, appends a review marker. Without an inline reason, asks “What should I look at?” once and stores the answer or an empty reason after 20 seconds (queued prompts count from playback completion). Does not request standby. Results: ok, recording_off, no_capture, busy (question not queued), not_a_device, not_attached. |
 | `command` | `name`: a gateway command without a leading slash; `args`: an array of strings, default `[]` | Runs the command in this conversation and returns its reply to the agent. |
 | `client_diagnostics` | None | Returns a fresh diagnostic snapshot from the attached client, as described above. |
 

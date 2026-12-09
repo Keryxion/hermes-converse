@@ -1952,3 +1952,65 @@ def test_signoff_after_send_does_not_end_a_newer_wake(new_wake):
     else:
         assert session._wake_report_deadline is not None
         assert requests == ['goodbye']
+
+
+@pytest.mark.parametrize('case', ['played', 'expired', 'rejected', 'synthesis_failed'])
+def test_prepared_prompt_reports_playback_or_drop(case):
+    item = cl.ConversationOutput('What should I look at?', 'review-prompt', transient=True)
+    events = []
+    async def played():
+        events.append('played')
+    item.after_playback = played
+    item.on_drop = lambda: events.append('dropped')
+    if case == 'expired':
+        item.expires_at = 0
+    elif case == 'rejected':
+        item.on_dequeue = lambda: False
+    class FailedSynth(_EchoSynth):
+        def synth(self, text):
+            yield b'xx'
+            raise OSError('synthetic failure after partial question')
+    sent = _run_driver(_FakeConverseSession([item]), [], [],
+                       synth=FailedSynth() if case == 'synthesis_failed' else None)
+    assert events == ['played' if case == 'played' else 'dropped']
+    if case in ('expired', 'rejected'):
+        assert not _spoken_bytes(sent)
+
+
+@pytest.mark.parametrize('new_wake', [False, True])
+def test_stale_capture_does_not_emit_standby_for_newer_wake(new_wake):
+    session = ConverseSession(np)
+    session.note_claim('A')
+    session.note_wake('A', 'Arya')
+    session._wake_pending = False
+    recorder = cl.PhaseRecorder(input_rate=16000)
+    recorder.origin, recorder.exchange_claim = ('A', 'wake'), 'A'
+    session.transcripts.put(Utterance('old request', recorder))
+    session.transcripts.put(None)
+    if new_wake:
+        session.note_claim('B')
+        session.note_wake('B', 'Arya')
+    frames = []
+    async def scenario():
+        async def send(frame):
+            if isinstance(frame, dict):
+                frames.append(frame)
+                if frame.get('type') == 'turn_done':
+                    session.playback_ended(frame['turn_id'])
+        async def run(text, on_delta, **kwargs):
+            on_delta('Goodbye.')
+            return 'Goodbye.', None
+        async with asyncio.timeout(3):
+            await drive_converse_turns(session=session, synth=_EchoSynth(), cap=4000,
+                loop=asyncio.get_running_loop(), send_json=send, send_bytes=send,
+                run_turn=run, history=[], quiet_interval=1, standby=lambda: True)
+    asyncio.run(scenario())
+    done = next(frame for frame in frames if frame['type'] == 'turn_done')
+    if new_wake:
+        assert 'next_action' not in done
+        assert session.exchange_listening()
+        assert session.output_next_action(None) == 'listen'
+        assert session._wake_report_deadline is None
+    else:
+        assert done['next_action'] == 'standby'
+        assert not session.exchange_listening()

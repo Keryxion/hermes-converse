@@ -45,6 +45,7 @@ set, recreating the directory when needed. Deleted audio is not copied into the 
 To flag a false wake, tell the assistant it was not being called. `report_false_wake` appends
 one marker targeting the most recent wake; a wake can only be flagged once. It remains eligible
 until another wake is granted or 30 seconds after the exchange ends, whichever comes first.
+Only the honored grant establishes activation ownership; later pending claims do not replace it.
 The client's existing `state: standby` report ends a quiet exchange; quiet ticks only report
 elapsed received silence. Standby applies only to its matching exchange and preserves the
 claim on committed and captured speech until its turn starts, keeping the original standby
@@ -58,7 +59,8 @@ listening; see [the tool behavior](../specs/server.md#report_false_wake).
 
 Say “please review this” to append a review marker. `request_review` asks “What should I look at?”
 when no reason was given inline, stores the answer as the reason, and saves an empty reason if
-there is no answer within 20 seconds. If the question cannot be queued, the tool returns
+there is no answer within 20 seconds. A queued server question starts its answer window after
+playback finishes; an expired, dropped, or failed question returns `busy` without a marker. If the question cannot be queued, the tool returns
 `busy` without waiting or writing an empty-reason marker; the answer hook and playback guard
 are restored. A released or interrupted turn whose question cannot reach the device also
 returns `busy`. A review request does not request standby or stop listening.
@@ -66,13 +68,15 @@ returns `busy`. A review request does not request standby or stop listening.
 `turns.jsonl` is the append-only index of completed turns and report markers. Each turn line
 includes its session, conversation and device, timestamps, transcript, reply text, recording name, capture/turn
 IDs and microphone/reply file pointers. Pending summaries survive reconnects; `recordings` lists
-all source sets for a split reply. Completion records the full normalized reply exactly once,
+all source sets for a split reply. Eligible-wake source mappings also survive recorder replacement;
+markers name the wake's recording rather than the reporting turn's recording. Completion records the full normalized reply exactly once,
 including buffered and detached text. A turn finishing while detached writes its summary after
 the old recorder drains; no audio files are opened or captured while detached.
 Markers identify the target capture and reporting turn.
 A failed or partial append is rolled back under the index lock before retry. Once appended,
 a size-check failure cannot reject the marker. At 16 MiB the index is compacted atomically to
-its newest complete lines (about 8 MiB); a short compaction write keeps the original log.
+its newest complete lines (about 8 MiB), always retaining the latest row when it fits the
+16 MiB cap. Oversized rows are rejected before append; a short compaction write keeps the original log.
 The turn log has no age-based expiry: its transcript and reply copies can outlive seven days
 even when no clips have been exported.
 The source recordings still follow ordinary retention; review markers do not retain audio.
@@ -97,7 +101,8 @@ and retaining published negative samples. Reporting tools return success only af
 is appended to `turns.jsonl`; a later source-timeline mirror or compaction failure cannot
 undo that commit or prevent preservation from starting. A rejected primary append can be
 retried and does not request standby. Successful false-wake silence and standby stay bound
-to the original requesting turn; if it is replaced during the acknowledgement wait, the
+to the original requesting turn and wake target. Commit bookkeeping survives caller cancellation;
+a queued report is rejected if its target wake changes. If the requester is replaced during the wait, the
 committed marker remains valid and the successor receives no effects. Temporary root-lock contention during staging creation
 retries asynchronously for up to five seconds, checking mute and free space on every attempt.
 
