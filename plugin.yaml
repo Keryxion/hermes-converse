@@ -32,7 +32,7 @@ python_dependencies:
 # fails catalog admission when the two drift.
 provides_tools: [speak_this, play_tone, standby, controls, no_barge_in, command, countdown,
                  client_diagnostics, set_wake_word, announce, report_false_wake, request_review]
-provides_hooks: [on_stream_start, on_stream_delta, pre_tool_call, post_tool_call, post_api_request, transform_llm_output, on_session_end]
+provides_hooks: [on_stream_start, on_stream_delta, pre_tool_call, post_tool_call, accept_empty_reply, post_api_request, transform_llm_output, on_session_end]
 config_schema:
   web_redirect_uri:
     type: str

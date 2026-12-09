@@ -420,9 +420,8 @@ def register_tools(ctx: Any, hub: Any) -> None:
         else:
             register_converse_tool(ctx, **kw)
 
-    # Hermes turns an empty model response into a warning before the adapter sees it. Keep the
-    # tool's explicit silence with the exact agent turn, even for server-started turns that have
-    # no adapter processing bracket. Never silence an actual error or a different turn.
+    # Authorize a successful tool's deliberate silence before Hermes retries an empty completion.
+    # Keep intent scoped to the exact agent turn, including server-started turns.
     silent_turns: dict[tuple[str, str], bool] = {}
     lock = threading.Lock()
 
@@ -443,6 +442,12 @@ def register_tools(ctx: Any, hub: Any) -> None:
         with lock:
             silent_turns[key] = silent_turns.get(key, True) and not args["text"].strip()
 
+    def accept_empty_reply(*, session_id=None, turn_id=None, platform=None, **kw):
+        if platform != "converse" or not session_id or not turn_id:
+            return None
+        with lock:
+            return True if silent_turns.get((session_id, turn_id)) is True else None
+
     def transform_llm_output(*, response_text="", session_id=None, turn_id=None, platform=None, **kw):
         if platform != "converse" or not session_id or not turn_id:
             return None
@@ -459,5 +464,6 @@ def register_tools(ctx: Any, hub: Any) -> None:
     register_hook = getattr(ctx, "register_hook", None)
     if register_hook is not None:
         register_hook("post_tool_call", post_tool_call)
+        register_hook("accept_empty_reply", accept_empty_reply)
         register_hook("transform_llm_output", transform_llm_output)
         register_hook("on_session_end", on_session_end)
