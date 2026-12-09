@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from asyncio import timeout
 import json
 import re
 import threading
@@ -10,13 +11,12 @@ import time
 import uuid
 from typing import Any, Callable
 
-from . import _server_recording
-
 TOOLSET = "converse_voice"
 PLATFORMS = ("converse",)  # converse_voice defaults on for voice conversations only
 GLOBAL_TOOLSET = "converse_global"  # on everywhere: tools that work from any conversation
 TONES = ("confirm", "error")
 TONE_TTL = 30  # seconds a tone may wait behind queued speech before it is stale
+REVIEW_REASON_TIMEOUT = 20
 
 SCHEMAS = {
     "client_diagnostics": {
@@ -100,6 +100,16 @@ SCHEMAS = {
         "parameters": {"type": "object", "properties": {
             "reason": {"type": "string", "description": "Why the wake was false, in a few words."}}},
     },
+    "request_review": {
+        "name": "request_review",
+        "description": (
+            "Voice devices only. Mark this recorded conversation for investigation when the person says "
+            "'please review this', 'save this for review', or asks to flag a voice problem for review. "
+            "Include their reason when given inline. Without a reason this tool asks one short question "
+            "and records the answer, or an empty reason if they do not answer. It does not end listening."),
+        "parameters": {"type": "object", "properties": {
+            "reason": {"type": "string", "description": "What the person wants investigated."}}},
+    },
     "no_barge_in": {
         "name": "no_barge_in",
         "description": ("Voice devices only. For this turn only, sound at the microphone does not interrupt "
@@ -148,6 +158,12 @@ def make_handlers(hub: Any) -> dict[str, Callable[..., Any]]:
     def server_turn_of(attachment: Any) -> Any:
         adapter = hub.gateway
         return adapter._server_turns.get(attachment.conversation_id) if adapter is not None else None
+
+    def voice_turn_available(turn):
+        released = getattr(turn, 'released', None)
+        unavailable = released is not None and released.is_set() and getattr(turn, 'after', None) is None
+        return (turn.started and turn.outcome is None and not turn.stopped
+                and not getattr(turn, 'barged', False) and not getattr(turn, 'detached', False) and not unavailable)
 
     def speak_this(args: dict, **kw: Any) -> str:
         error, attachment = device()
@@ -198,17 +214,33 @@ def make_handlers(hub: Any) -> dict[str, Callable[..., Any]]:
             attachment.session.unmute()
         return _result("ok")
 
-    def report_false_wake(args: dict, **kw: Any) -> str:
+    async def report_false_wake(args: dict, **kw: Any) -> str:
         error, attachment = device()
         if attachment is None:
             return _result(error)
+        session = attachment.session
+        voice_turn = turn_of(attachment)
+        server_turn = server_turn_of(attachment)
+        with session._state_lock:
+            turn_id, claim_id = session._active_turn_id, session._wake_claim_id
+            target = (session._wake_capture, turn_id)
         reason = args.get("reason")
-        result = attachment.session.report_false_wake(
-            attachment.conversation_id, reason if isinstance(reason, str) else "")
+        result = await session.report_false_wake(
+            attachment.conversation_id, reason if isinstance(reason, str) else "", target=target)
         if result != "ok":
             return _result(result)
-        speak_this({"text": ""})  # nothing is spoken over the sample
-        return standby({})
+        with session._state_lock:
+            if (hub.attachment(attachment.conversation_id) is not attachment
+                    or session._active_turn_id != turn_id or session._wake_claim_id != claim_id
+                    or turn_of(attachment) is not voice_turn or server_turn_of(attachment) is not server_turn):
+                return _result("ok")  # The marker committed; its requester no longer owns the exchange.
+            if server_turn is not None:
+                server_turn.speak("")
+                server_turn.standby = True
+            elif voice_turn is not None and voice_turn_available(voice_turn):
+                voice_turn.exclusive = voice_turn.standby = True
+                session.unmute()
+        return _result("ok")
 
     def no_barge_in(args: dict, **kw: Any) -> str:
         error, attachment = device()
@@ -220,6 +252,94 @@ def make_handlers(hub: Any) -> dict[str, Callable[..., Any]]:
         else:
             attachment.session.ignore_microphone(muted=False)
         return _result("ok")
+
+    async def request_review(args: dict, **kw: Any) -> str:
+        error, attachment = device()
+        if attachment is None:
+            return _result(error)
+        session = attachment.session
+        reason = args.get("reason")
+        reason = reason.strip() if isinstance(reason, str) else ""
+        capture_id = getattr(session, '_diagnostic_capture_id', None)
+        turn_id = session._active_turn_id
+        if not any(r._queue is not None and not r._disarmed for r in session._diagnostic_recordings):
+            return _result("recording_off")
+        if not reason:
+            async def ask():
+                from .loop import Aside
+                if session.answer_hook is not None:
+                    return "busy", ""
+                answer = asyncio.get_running_loop().create_future()
+                def take(text):
+                    if not answer.done():
+                        answer.set_result(str(text))
+                    return True
+                previous_playback = session.playback_until
+                accepted = guarded = False
+                try:
+                    turn = turn_of(attachment)
+                    if turn is not None:
+                        if not voice_turn_available(turn):
+                            return "busy", ""
+                        session.answer_hook, session.answer_taken = take, False
+                        session.playback_until = float('inf')
+                        guarded = True
+                        delivered = asyncio.get_running_loop().create_future()
+                        turn.on_delta(Aside("What should I look at?\n", delivered=delivered))
+                        try:
+                            if not await asyncio.wait_for(delivered, REVIEW_REASON_TIMEOUT):
+                                return "busy", ""
+                        except TimeoutError:
+                            return "busy", ""
+                        accepted = True
+                    else:
+                        started = asyncio.get_running_loop().create_future()
+                        delivered = asyncio.get_running_loop().create_future()
+                        def queued_start():
+                            nonlocal previous_playback, guarded
+                            if started.done() or session.answer_hook is not None:
+                                return False  # The caller expired or another question owns the answer hook.
+                            previous_playback = session.playback_until
+                            session.answer_hook, session.answer_taken = take, False
+                            session.playback_until = float('inf')
+                            guarded = True
+                            started.set_result(True)
+                            return True
+                        async def played():
+                            if not delivered.done():
+                                delivered.set_result(True)
+                        def dropped():
+                            if not started.done():
+                                started.set_result(False)
+                            if not delivered.done():
+                                delivered.set_result(False)
+                        result = hub.publish(attachment.conversation_id, "What should I look at?",
+                                    f"review:{uuid.uuid4().hex}", expires_at=time.time() + REVIEW_REASON_TIMEOUT,
+                                    transient=True, next_action="listen", after_playback=played,
+                                    on_dequeue=queued_start, on_drop=dropped)
+                        if result != "accepted":
+                            return result, ""
+                        try:
+                            began = await asyncio.wait_for(started, REVIEW_REASON_TIMEOUT)
+                        except TimeoutError:
+                            return "busy", ""
+                        if not began or not await delivered:
+                            return "busy", ""
+                        accepted = True
+                    async with timeout(REVIEW_REASON_TIMEOUT):
+                        return "accepted", await answer
+                except TimeoutError:
+                    return "accepted", ""
+                finally:
+                    if not accepted and guarded and session.playback_until == float('inf'):
+                        session.playback_until = previous_playback
+                    if session.answer_hook is take:
+                        session.answer_hook = None
+            result, reason = await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(ask(), session._worker.get_loop()))
+            if result != "accepted":
+                return _result(result)
+        return _result(await session.request_review(
+            attachment.conversation_id, reason, capture_id=capture_id, turn_id=turn_id))
 
     async def controls(args: dict, **kw: Any) -> str:
         from .admin import _is_level
@@ -274,7 +394,8 @@ def make_handlers(hub: Any) -> dict[str, Callable[..., Any]]:
 
     return {"announce": announce, "speak_this": speak_this, "play_tone": play_tone, "standby": standby,
             "no_barge_in": no_barge_in, "command": command, "client_diagnostics": client_diagnostics,
-            "set_wake_word": set_wake_word, "controls": controls, "report_false_wake": report_false_wake}
+            "set_wake_word": set_wake_word, "controls": controls, "report_false_wake": report_false_wake,
+            "request_review": request_review}
 
 
 def register_converse_tool(ctx: Any, **kw: Any) -> None:
@@ -297,8 +418,6 @@ def register_tools(ctx: Any, hub: Any) -> None:
         if name == "announce":
             ctx.register_tool(toolset=GLOBAL_TOOLSET, **kw)
         else:
-            if name == "report_false_wake":
-                kw["check_fn"] = _server_recording._enabled  # offered only while recording is configured
             register_converse_tool(ctx, **kw)
 
     # Hermes turns an empty model response into a warning before the adapter sees it. Keep the

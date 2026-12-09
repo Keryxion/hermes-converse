@@ -1357,7 +1357,7 @@ def test_voice_transcripts_are_opt_in(monkeypatch, enabled):
     monkeypatch.setattr("hermes_converse.loop.split_text_for_tts_stream", lambda text, cap: [text])
     recorded = []
     session = _FakeConverseSession(["Hello"])
-    session.take_origin = lambda: ('wake-2', 'wake')
+    session.take_origin = lambda utterance=None: ('wake-2', 'wake')
     sent = _run_driver(session, [], ["Hello there."], transcripts=enabled,
                        message_ids=_Ids(), record_transcript=recorded.append)
     assert [(f['role'], f['text']) for f in recorded if f['type'] == 'transcript'] == [('user', 'Hello'), ('assistant', 'Hello there.')]
@@ -1554,7 +1554,7 @@ def _pace_driver(sent, *, turn_timeout=0.0, rate=8000):
 
 def _pace_turn():
     return types.SimpleNamespace(pcm_q=asyncio.Queue(), tts_stop=threading.Event(), meta={}, pcm_chunks=0, skipping=False, speech_epoch=0,
-                                 ns={}, timed_out=False, result={}, state=None)
+                                 ns={}, timed_out=False, result={}, state=None, reject_unplayed_asides=lambda: None)
 
 
 def _chunk(seconds, rate=8000):
@@ -1912,3 +1912,105 @@ def test_reconnect_during_speaking_state_drops_stale_speaking_frame(monkeypatch,
         assert playing[-1] is False
 
     asyncio.run(main())
+
+
+@pytest.mark.parametrize('new_wake', [False, True])
+def test_signoff_after_send_does_not_end_a_newer_wake(new_wake):
+    session = ConverseSession(np)
+    session.note_claim('old')
+    session.note_wake('old', 'Arya')
+    session._wake_pending = False
+    session._wake_capture = {'capture_id': 'old-capture', 'claim_id': 'old'}
+    session.transcripts.put('goodbye')
+    requests, completions = [], []
+    async def scenario():
+        async def send(frame):
+            if isinstance(frame, dict) and frame.get('type') == 'turn_done':
+                session.playback_ended(frame['turn_id'])
+                completions.append(frame)
+                if len(completions) == 1:
+                    await asyncio.sleep(0)  # Sending/flushing the old turn yields to a new claim.
+                    if new_wake:
+                        session.note_claim('new')
+                        session.note_wake('new', 'Arya')
+                    session.transcripts.put('queued speech')
+                    session.transcripts.put(None)
+        async def run(text, on_delta, **kwargs):
+            requests.append(text)
+            on_delta('Goodbye.' if len(requests) == 1 else 'Hello again.')
+            return 'Goodbye.' if len(requests) == 1 else 'Hello again.', None
+        async with asyncio.timeout(3):
+            await drive_converse_turns(session=session, synth=_EchoSynth(), cap=4000,
+                loop=asyncio.get_running_loop(), send_json=send, send_bytes=send,
+                run_turn=run, history=[], quiet_interval=1, standby=lambda: len(requests) == 1)
+    asyncio.run(scenario())
+    if new_wake:
+        assert session._wake_report_deadline is None
+        assert session._wake_standby_sample_end is None
+        assert session._claim_id == 'new' and session._wake_pending
+        assert requests == ['goodbye', 'queued speech']
+    else:
+        assert session._wake_report_deadline is not None
+        assert requests == ['goodbye']
+
+
+@pytest.mark.parametrize('case', ['played', 'expired', 'rejected', 'synthesis_failed'])
+def test_prepared_prompt_reports_playback_or_drop(case):
+    item = cl.ConversationOutput('What should I look at?', 'review-prompt', transient=True)
+    events = []
+    async def played():
+        events.append('played')
+    item.after_playback = played
+    item.on_drop = lambda: events.append('dropped')
+    if case == 'expired':
+        item.expires_at = 0
+    elif case == 'rejected':
+        item.on_dequeue = lambda: False
+    class FailedSynth(_EchoSynth):
+        def synth(self, text):
+            yield b'xx'
+            raise OSError('synthetic failure after partial question')
+    sent = _run_driver(_FakeConverseSession([item]), [], [],
+                       synth=FailedSynth() if case == 'synthesis_failed' else None)
+    assert events == ['played' if case == 'played' else 'dropped']
+    if case in ('expired', 'rejected'):
+        assert not _spoken_bytes(sent)
+
+
+@pytest.mark.parametrize('new_wake', [False, True])
+def test_stale_capture_does_not_emit_standby_for_newer_wake(new_wake):
+    session = ConverseSession(np)
+    session.note_claim('A')
+    session.note_wake('A', 'Arya')
+    session._wake_pending = False
+    recorder = cl.PhaseRecorder(input_rate=16000)
+    recorder.origin, recorder.exchange_claim = ('A', 'wake'), 'A'
+    session.transcripts.put(Utterance('old request', recorder))
+    session.transcripts.put(None)
+    if new_wake:
+        session.note_claim('B')
+        session.note_wake('B', 'Arya')
+    frames = []
+    async def scenario():
+        async def send(frame):
+            if isinstance(frame, dict):
+                frames.append(frame)
+                if frame.get('type') == 'turn_done':
+                    session.playback_ended(frame['turn_id'])
+        async def run(text, on_delta, **kwargs):
+            on_delta('Goodbye.')
+            return 'Goodbye.', None
+        async with asyncio.timeout(3):
+            await drive_converse_turns(session=session, synth=_EchoSynth(), cap=4000,
+                loop=asyncio.get_running_loop(), send_json=send, send_bytes=send,
+                run_turn=run, history=[], quiet_interval=1, standby=lambda: True)
+    asyncio.run(scenario())
+    done = next(frame for frame in frames if frame['type'] == 'turn_done')
+    if new_wake:
+        assert 'next_action' not in done
+        assert session.exchange_listening()
+        assert session.output_next_action(None) == 'listen'
+        assert session._wake_report_deadline is None
+    else:
+        assert done['next_action'] == 'standby'
+        assert not session.exchange_listening()

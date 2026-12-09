@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 
 import pytest
 
@@ -308,4 +309,149 @@ async def test_reconnect_during_paced_reply_only_speaks_fresh_text(tmp_path, mon
         assert frames[-1]["type"] == "turn_done"
         assert len(fake.turns) == 1 and fake.turns[0]["status"] == "completed"
         await replacement.close()
+        await ws.close()
+
+
+async def test_detached_completion_keeps_full_normalized_turn_log(tmp_path, monkeypatch):
+    import json
+    from hermes_converse import _server_recording as recording
+    from tests.test_recording_privacy import configure
+    configure(monkeypatch, tmp_path)
+    fake = _patch(monkeypatch)
+    fake.deltas = ('  <think>private reasoning</think>Before the client disconnects.', ' buffered')
+    fake.after_hang = (' during detach.', ' After.')
+    fake.hang = True
+    harness = Harness(fake, device_store=DeviceStore(tmp_path / 'devices.db'))
+    async with harness as client:
+        ws, _ = await _connect(client)
+        for chunk in _speech_then_silence_pcm():
+            await ws.send_bytes(chunk)
+        async with asyncio.timeout(5):
+            while True:
+                frame = await ws.receive_json()
+                if frame.get('type') == 'transcript' and frame.get('role') == 'assistant':
+                    assert frame['text'].strip() == 'Before the client disconnects.'
+                    break
+        await ws.close()
+        async with asyncio.timeout(5):
+            while not harness.route.hub.detached:
+                await asyncio.sleep(.01)
+        entry = next(iter(harness.route.hub.detached.values()))
+        fake.hang = False
+        async with asyncio.timeout(5):
+            while not (recording.ROOT / 'turns.jsonl').exists():
+                await asyncio.sleep(.01)
+        await entry.relay.wait_recordings()
+        rows = [json.loads(line) for line in (recording.ROOT / 'turns.jsonl').read_text().splitlines()]
+        assert len(rows) == 1
+        assert rows[0]['transcript'] == 'hello'
+        assert rows[0]['reply'] == 'Before the client disconnects. buffered during detach. After.'
+        assert rows[0]['capture_id']
+        assert len(list(recording.ROOT.glob('input-*.jsonl'))) == 1
+
+
+async def test_client_standby_report_starts_wake_deadline(monkeypatch):
+    fake = _patch(monkeypatch)
+    harness = Harness(fake)
+    async with harness as client:
+        ws, _ = await _connect(client)
+        session = next(iter(harness.route.hub._attachments.values())).session
+        session._wake_capture = {'capture_id': 'a' * 32, 'claim_id': 'wake'}
+        session.set_quiet_interval(.03)
+        session._account_received_silence()
+        assert session._wake_report_deadline is None
+        reported = asyncio.Event()
+        end_exchange = session.end_exchange
+        def observe_standby(turn_id=None):
+            end_exchange(turn_id)
+            reported.set()
+        monkeypatch.setattr(session, 'end_exchange', observe_standby)
+        await ws.send_json({'type': 'state', 'state': 'standby'})
+        async with asyncio.timeout(3):
+            while session._wake_report_deadline is None:
+                await asyncio.sleep(.01)
+        deadline = session._wake_report_deadline
+        assert 29 < deadline - time.monotonic() <= 30
+        reported.clear()
+        await ws.send_json({'type': 'state', 'state': 'standby'})
+        await asyncio.wait_for(reported.wait(), 3)
+        assert session._wake_report_deadline == deadline
+        await ws.close()
+
+
+async def test_reconnect_does_not_wait_for_sample_preservation(tmp_path, monkeypatch):
+    from hermes_converse import _server_recording as recording
+    from tests.test_recording_privacy import configure
+    configure(monkeypatch, tmp_path)
+    fake = _patch(monkeypatch)
+    fake.hang = True
+    started, release = asyncio.Event(), asyncio.Event()
+    async def paused_preservation(self, *args):
+        started.set()
+        await release.wait()
+    monkeypatch.setattr(recording.ServerRecording, '_preserve', paused_preservation)
+    harness = Harness(fake, device_store=DeviceStore(tmp_path / 'devices.db'))
+    async with harness as client:
+        ws, _ = await _connect(client)
+        for chunk in _speech_then_silence_pcm():
+            await ws.send_bytes(chunk)
+        async with asyncio.timeout(5):
+            while not fake.turns:
+                await asyncio.sleep(.01)
+        session = next(iter(harness.route.hub._attachments.values())).session
+        recorder = next(iter(session._diagnostic_recordings))
+        recorder.diagnostic({'type': 'false_wake', 'capture_id': 'a' * 32,
+                             'claim_id': 'wake', 'turn_id': 'report'})
+        try:
+            await asyncio.wait_for(started.wait(), 3)
+            await ws.close()
+            async with asyncio.timeout(3):
+                while not harness.route.hub.detached:
+                    await asyncio.sleep(.01)
+            replacement, ready = await _connect(client)
+            assert ready['type'] == 'ready'
+            assert next(iter(harness.route.hub._attachments.values())).session is session
+            assert not release.is_set()
+        finally:
+            release.set()
+            fake.hang = False
+            await recorder.wait_closed()
+        await replacement.send_json({'stop': True})
+        await replacement.close()
+
+
+@pytest.mark.parametrize('pending', [False, True])
+async def test_stale_standby_does_not_end_new_exchange(monkeypatch, pending):
+    fake = _patch(monkeypatch)
+    harness = Harness(fake)
+    async with harness as client:
+        ws, _ = await _connect(client)
+        session = next(iter(harness.route.hub._attachments.values())).session
+        session.begin_turn('old')
+        session.end_turn()
+        session.note_claim('new-wake')
+        session.note_wake('new-wake', 'Arya')
+        session._wake_capture = {'capture_id': 'a' * 32, 'claim_id': 'new-wake'}
+        if not pending:
+            session.begin_turn('new')
+        session.record_next_action('listen')
+        received = asyncio.Event()
+        end_exchange = session.end_exchange
+        def observe(turn_id=None):
+            end_exchange(turn_id)
+            received.set()
+        monkeypatch.setattr(session, 'end_exchange', observe)
+        await ws.send_json({'type': 'state', 'turn_id': 'old', 'state': 'standby'})
+        await asyncio.wait_for(received.wait(), 3)
+        assert session._wake_report_deadline is None
+        assert session.exchange_listening()
+        assert session._claim_id == 'new-wake'
+        received.clear()
+        frame = {'type': 'state', 'state': 'standby'}
+        if not pending:
+            frame['turn_id'] = 'new'
+        await ws.send_json(frame)
+        await asyncio.wait_for(received.wait(), 3)
+        assert session._wake_report_deadline is not None
+        assert not session.exchange_listening()
         await ws.close()
