@@ -370,6 +370,11 @@ class Aside(str):
     """Text a turn says that is not part of its reply (an approval question): spoken whole, and
     never sent as a transcript."""
 
+    def __new__(cls, text, *, delivered=None):
+        aside = super().__new__(cls, text)
+        aside.delivered = delivered
+        return aside
+
 
 # tones.md: (Hz, ms) notes; 0 Hz is a rest.
 TONE_NOTES = {
@@ -1558,11 +1563,11 @@ class _Driver:
 
 
 class _Piece:
-    """Marks where one piece of reply text starts in ``pcm_q``; its audio follows it."""
-    __slots__ = ("epoch", "frame")
+    """A transcript boundary or completed aside in ``pcm_q``."""
+    __slots__ = ("epoch", "frame", "delivered")
 
-    def __init__(self, epoch: int, frame: Optional[dict]):
-        self.epoch, self.frame = epoch, frame
+    def __init__(self, epoch: int, frame: Optional[dict], delivered=None):
+        self.epoch, self.frame, self.delivered = epoch, frame, delivered
 
 
 class _Turn:
@@ -1607,6 +1612,12 @@ class _Turn:
             self.ns.setdefault("first_delta", time.time_ns())
             self.reply_parts.append(delta)
             self.text_q.put(delta)
+
+    def reject_unplayed_asides(self):
+        for delta in self.reply_parts:
+            delivered = getattr(delta, 'delivered', None)
+            if delivered is not None and not delivered.done():
+                delivered.set_result(False)
 
     def ms(self, key: str, since: str = "turn_start") -> Optional[int]:
         ns = self.ns
@@ -1945,6 +1956,7 @@ async def _run_turn(d: _Driver, turn: _Turn, tt: Any) -> Optional[str]:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        turn.reject_unplayed_asides()
 
     if turn.output:
         reply = turn.result.get("reply") or "".join(turn.reply_parts)
@@ -2110,6 +2122,9 @@ async def _reply_sentences(d: _Driver, turn: _Turn) -> AsyncIterator[str]:
             if taken <= turn.replayed_deltas:  # received before the reconnect: replayed, not spoken
                 continue
         if d.gone():  # nobody is listening: the text is in the conversation, not spoken
+            delivered = getattr(delta, 'delivered', None)
+            if delivered is not None and not delivered.done():
+                delivered.set_result(False)
             if not isinstance(delta, Aside) and not turn.transient:
                 turn.shown.append(chunker.buf + (delta or ""))
             chunker = speech.sentence_chunker()
@@ -2139,6 +2154,10 @@ async def _produce_speech(d: _Driver, turn: _Turn) -> None:
     try:
         async for sentence in _reply_sentences(d, turn):
             epoch = turn.speech_epoch  # a reconnect after this replays the sentence instead
+            delivered = getattr(sentence, 'delivered', None)
+            if delivered is not None and delivered.done():
+                continue
+            had_pcm = False
             if isinstance(sentence, Tone):
                 tone += tone_pcm(sentence.name, d.synth.sample_rate)
                 continue
@@ -2157,6 +2176,8 @@ async def _produce_speech(d: _Driver, turn: _Turn) -> None:
             if not cleaned:  # nothing sayable (a bare link, say) though the text still goes out
                 if frame is not None:
                     turn.pcm_q.put_nowait(_Piece(epoch, frame))
+                if delivered is not None and not delivered.done():
+                    delivered.set_result(False)
                 continue
             for piece in split_text_for_tts_stream(cleaned, d.cap):
                 if turn.tts_stop.is_set():
@@ -2175,7 +2196,13 @@ async def _produce_speech(d: _Driver, turn: _Turn) -> None:
                         break
                     turn.ns.setdefault("first_pcm", time.time_ns())
                     turn.pcm_q.put_nowait(tone + chunk)
+                    had_pcm = had_pcm or bool(chunk)
                     tone = b""
+            if delivered is not None and not delivered.done():
+                if had_pcm and not turn.tts_stop.is_set() and not d.gone() and epoch == turn.speech_epoch:
+                    turn.pcm_q.put_nowait(_Piece(epoch, None, delivered))
+                else:
+                    delivered.set_result(False)
             spoken_chars += len(cleaned)
             if spoken_chars >= d.max_tts_chars:
                 logger.debug("converse: TTS output capped at %d chars", spoken_chars)
@@ -2233,6 +2260,16 @@ async def _stream_reply(d: _Driver, turn: _Turn, turn_task: asyncio.Future) -> N
         if isinstance(chunk, _Piece):  # its transcript goes out in order ahead of the PCM it speaks
             # The contract: after a reconnect, audio starts with text prepared after it.
             turn.skipping = chunk.epoch != turn.speech_epoch
+            if chunk.delivered is not None and not chunk.delivered.done():
+                began = d.loop.time()
+                while (not turn.skipping and rate and d.loop.time() < play_end
+                       and not turn.tts_stop.is_set() and not d.gone() and chunk.epoch == turn.speech_epoch):
+                    await asyncio.sleep(min(AUDIO_PACE_STEP_SECONDS, play_end - d.loop.time()))
+                if deadline is not None:
+                    deadline += d.loop.time() - began
+                if not chunk.delivered.done():
+                    chunk.delivered.set_result(bool(rate and not turn.skipping and not turn.tts_stop.is_set()
+                                                    and not d.gone() and chunk.epoch == turn.speech_epoch))
             if not turn.skipping and chunk.frame is not None:
                 if d.record_transcript is not None:
                     d.record_transcript(chunk.frame)
@@ -2286,6 +2323,7 @@ async def _stream_reply(d: _Driver, turn: _Turn, turn_task: asyncio.Future) -> N
                 d.session.playback_until = math.inf
             turn.pcm_chunks += 1
             await d.send_bytes(packet)
+    turn.reject_unplayed_asides()
     turn.ns["pcm_done"] = time.time_ns()
     if turn.timed_out:
         turn.tts_stop.set()

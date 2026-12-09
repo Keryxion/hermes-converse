@@ -848,6 +848,27 @@ TURN_LOG_MAX_BYTES = 16 * 1024 * 1024
 _turn_log_lock = threading.Lock()
 
 
+def _compact_turn_log(directory):
+    name = 'turns-' + uuid.uuid4().hex + '.tmp'
+    try:
+        fd = os.open('turns.jsonl', os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+        with os.fdopen(fd, 'rb') as source:
+            source.seek(max(0, os.fstat(source.fileno()).st_size - TURN_LOG_MAX_BYTES))
+            window = source.read(TURN_LOG_MAX_BYTES)
+        newest = window.rfind(b'\n', 0, len(window) - 1) + 1
+        cut = max(0, len(window) - TURN_LOG_MAX_BYTES // 2)
+        if cut and window[cut - 1] != 10:
+            cut = window.find(b'\n', cut) + 1
+        tail = window[min(cut, newest):]
+        with _open_private(directory, name, 'wb') as target:
+            if target.write(tail) != len(tail):
+                raise OSError('incomplete turn log compaction')
+        os.rename(name, 'turns.jsonl', src_dir_fd=directory, dst_dir_fd=directory)
+    finally:
+        with suppress(OSError):
+            os.unlink(name, dir_fd=directory)
+
+
 def append_turn_log(row):
     """Append turn summaries and markers; retain a bounded tail without touching audio."""
     if not _enabled():
@@ -858,6 +879,11 @@ def append_turn_log(row):
     with _turn_log_lock, _locked_directory(create=True, lock=False) as directory:
         fd = os.open('turns.jsonl', os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW,
                      0o600, dir_fd=directory)
+        if os.lseek(fd, 0, os.SEEK_END) > TURN_LOG_MAX_BYTES:
+            os.close(fd)
+            # A previous append committed but retention failed. Recover before permitting growth.
+            _compact_turn_log(directory)
+            fd = os.open('turns.jsonl', os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW, dir_fd=directory)
         with os.fdopen(fd, 'ab', buffering=0) as log_file:
             original_end = log_file.seek(0, os.SEEK_END)
             try:
@@ -866,30 +892,11 @@ def append_turn_log(row):
             except BaseException:
                 log_file.truncate(original_end)
                 raise
-            name = None
             try:
                 if os.fstat(log_file.fileno()).st_size > TURN_LOG_MAX_BYTES:
-                    fd = os.open('turns.jsonl', os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
-                    with os.fdopen(fd, 'rb') as source:
-                        source.seek(max(0, os.fstat(source.fileno()).st_size - TURN_LOG_MAX_BYTES))
-                        window = source.read(TURN_LOG_MAX_BYTES)
-                    cut = max(0, len(window) - TURN_LOG_MAX_BYTES // 2)
-                    if cut and window[cut - 1] != 10:
-                        cut = window.find(b'\n', cut) + 1
-                    # The newest accepted row always fits, even if larger than the retention target.
-                    cut = min(cut, len(window) - len(data))
-                    tail = window[cut:]
-                    name = 'turns-' + uuid.uuid4().hex + '.tmp'
-                    with _open_private(directory, name, 'wb') as target:
-                        if target.write(tail) != len(tail):
-                            raise OSError('incomplete turn log compaction')
-                    os.rename(name, 'turns.jsonl', src_dir_fd=directory, dst_dir_fd=directory)
+                    _compact_turn_log(directory)
             except OSError:
                 log.warning('turn log compaction failed after append', exc_info=True)
-            finally:
-                if name is not None:
-                    with suppress(OSError):
-                        os.unlink(name, dir_fd=directory)
     return True
 
 
@@ -917,6 +924,8 @@ class ServerRecording:
         self._queue = None
         self._task = None
         self._queued_bytes = 0
+        self._input_carry = b''
+        self._input_pcm_epoch = None
         self._disarmed = False
         self._close_reason = 'disconnected'
         self._closing = False
@@ -1074,13 +1083,27 @@ class ServerRecording:
         self.frame(frame, direction='diagnostic')
 
     def audio(self, data):
-        item = _Audio(data[:MAX_PCM_BYTES])
+        if self._queue is None or self._disarmed or not _enabled():
+            self._input_carry = b''
+            if not _enabled():
+                self.close()
+            return
         stream = getattr(self._session, 'stream', None)
+        epoch = getattr(stream, 'pcm_epoch', None)
+        if epoch != self._input_pcm_epoch or not data:
+            self._input_carry, self._input_pcm_epoch = b'', epoch
+        # Normalize before pre-roll can remove packets, so every buffered byte starts a sample.
+        pcm = self._input_carry + data
+        complete = len(pcm) - len(pcm) % 2
+        self._input_carry = pcm[complete:]
+        if not complete and data:
+            return
+        item = _Audio(pcm[:min(complete, MAX_PCM_BYTES)])
         item.sample_end = getattr(stream, 'received_samples', None)
-        item.pcm_epoch = getattr(stream, 'pcm_epoch', None)
+        item.pcm_epoch = epoch
         if item.sample_end is not None:
             item.sample_keep_from = max(0, stream.read_samples - int(self._session._input_rate * PRE_ROLL_SECONDS))
-            item.sample_end -= (len(data) - len(item)) // 2
+            item.sample_end -= (complete - len(item)) // 2
         self._record(item)
 
     def output_audio(self, data):
@@ -1094,6 +1117,7 @@ class ServerRecording:
         disarm()
 
     def close(self, reason='disconnected'):
+        self._input_carry = b''
         if self._queue is None or self._closing:
             return
         self._closing = True

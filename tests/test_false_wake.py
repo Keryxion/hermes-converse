@@ -209,6 +209,9 @@ async def test_review_request_appends_marker_and_collects_reason(den, tmp_path, 
     questions = []
     def question(text):
         questions.append(str(text))
+        delivered = getattr(text, 'delivered', None)
+        if delivered is not None:
+            delivered.set_result(True)
         if answer is not None:
             den.session.answer_hook(answer)
     den.turn.on_delta = question
@@ -597,7 +600,7 @@ def test_post_commit_size_failure_does_not_reject_marker(tmp_path, monkeypatch):
 
 def test_partial_compaction_keeps_original_log(tmp_path, monkeypatch):
     configure(monkeypatch, tmp_path)
-    first, second = {'event': 'turn', 'turn_id': 'first', 'transcript': 'x' * 160}, {'event': 'turn', 'turn_id': 'second'}
+    first, second = {'event': 'turn', 'turn_id': 'first', 'transcript': 'x' * 40}, {'event': 'turn', 'turn_id': 'second'}
     assert recording.append_turn_log(first)
     monkeypatch.setattr(recording, 'TURN_LOG_MAX_BYTES', 128)
     open_private = recording._open_private
@@ -720,6 +723,7 @@ async def test_review_question_can_use_reattached_followup_callback(den, tmp_pat
     def deliver(text):
         questions.append(str(text))
         den.session.answer_hook('the last reply')
+        text.delivered.set_result(True)
     den.turn.on_delta = deliver
     den.session.start()
     try:
@@ -861,6 +865,13 @@ async def test_held_review_turn_returns_busy_without_prompt(den, tmp_path, monke
 async def test_server_review_answer_window_starts_after_playback(den, tmp_path, monkeypatch, expires):
     configure(monkeypatch, tmp_path)
     monkeypatch.setattr('hermes_converse.voice_tools.REVIEW_REASON_TIMEOUT', .04)
+    from contextlib import asynccontextmanager
+    clock, deadlines = [0], []
+    @asynccontextmanager
+    async def answer_window(seconds):
+        deadlines.append((clock[0], seconds))
+        yield
+    monkeypatch.setattr('hermes_converse.voice_tools.timeout', answer_window)
     recorder = recording.ServerRecording(den.session)
     den.hub.gateway._turns.clear()
     den.hub.gateway._server_turns['den'] = den.turn
@@ -884,12 +895,14 @@ async def test_server_review_answer_window_starts_after_playback(den, tmp_path, 
             callbacks['on_drop']()
             assert not (recording.ROOT / 'turns.jsonl').exists()
         else:
-            await asyncio.sleep(.02)
             assert callbacks['on_dequeue']()
-            await asyncio.sleep(.06)  # Longer than the answer timeout, but playback is not done.
+            clock[0] = 100  # Advance the controlled answer clock while playback is unfinished.
+            await asyncio.sleep(0)
+            assert deadlines == []
             assert not task.done()
             await callbacks['after_playback']()
-            await asyncio.sleep(.01)
+            await asyncio.sleep(0)
+            assert deadlines == [(100, .04)]
             den.session.answer_hook('the answer was cut off')
             result = json.loads(await asyncio.wait_for(task, 1))
             assert result['result'] == 'ok'
@@ -900,5 +913,83 @@ async def test_server_review_answer_window_starts_after_playback(den, tmp_path, 
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         den.session.stop()
+        recorder.close()
+        await recorder.wait_closed()
+
+
+def test_compaction_failure_blocks_growth_and_recovers(tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    monkeypatch.setattr(recording, 'TURN_LOG_MAX_BYTES', 256)
+    first = {'event': 'turn', 'turn_id': 'first', 'text': 'a' * 120}
+    second = {'event': 'turn', 'turn_id': 'second', 'text': 'b' * 120}
+    third = {'event': 'turn', 'turn_id': 'third'}
+    assert recording.append_turn_log(first)
+    rename = recording.os.rename
+    def fail(*args, **kwargs):
+        raise OSError('synthetic retention failure')
+    monkeypatch.setattr(recording.os, 'rename', fail)
+    assert recording.append_turn_log(second)  # This append is committed even though retention fails.
+    path = recording.ROOT / 'turns.jsonl'
+    committed = path.read_bytes()
+    assert 256 < len(committed) <= 512
+    for _ in range(3):
+        with pytest.raises(OSError, match='retention failure'):
+            recording.append_turn_log(third)
+        assert path.read_bytes() == committed
+        assert not list(recording.ROOT.glob('turns-*.tmp'))
+    monkeypatch.setattr(recording.os, 'rename', rename)
+    assert recording.append_turn_log(third)
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    assert rows[-1] == third and second in rows
+    assert path.stat().st_size <= 256
+
+
+@pytest.mark.parametrize('fails', [False, True])
+async def test_active_review_question_requires_pcm_delivery(den, tmp_path, monkeypatch, fails):
+    from tests.test_loop import _EchoSynth
+    from hermes_converse.loop import drive_converse_turns
+    configure(monkeypatch, tmp_path)
+    from contextlib import asynccontextmanager
+    monkeypatch.setattr('hermes_converse.voice_tools.REVIEW_REASON_TIMEOUT', 1)
+    @asynccontextmanager
+    async def unanswered(seconds):
+        raise TimeoutError
+        yield
+    monkeypatch.setattr('hermes_converse.voice_tools.timeout', unanswered)
+    owner = den.session
+    recorder = recording.ServerRecording(owner)
+    owner.start()
+    owner.transcripts.put('please review this')
+    owner.transcripts.put(None)
+    results, audio = [], []
+    class FailedSynth(_EchoSynth):
+        def synth(self, text):
+            raise OSError('synthetic question synthesis failure')
+            yield b''
+    async def send(frame):
+        if frame.get('type') == 'turn_done':
+            owner.playback_ended(frame['turn_id'])
+    async def run(text, on_delta, **kwargs):
+        den.turn.on_delta = on_delta
+        result = json.loads(await make_handlers(den.hub)['request_review']({}))
+        results.append(result['result'])
+        return '[SILENT]', None
+    async def sent(data):
+        audio.append(data)
+    try:
+        async with asyncio.timeout(2):
+            await drive_converse_turns(session=owner, synth=FailedSynth() if fails else _EchoSynth(),
+                cap=4000, loop=asyncio.get_running_loop(), send_json=send, send_bytes=sent,
+                run_turn=run, history=[])
+        assert results == ['busy' if fails else 'ok']
+        if fails:
+            assert audio == []
+            assert not (recording.ROOT / 'turns.jsonl').exists()
+        else:
+            assert audio
+            row = json.loads((recording.ROOT / 'turns.jsonl').read_text())
+            assert row['event'] == 'review_requested' and row['reason'] == ''
+    finally:
+        owner.stop()
         recorder.close()
         await recorder.wait_closed()

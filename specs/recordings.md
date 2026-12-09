@@ -34,11 +34,11 @@ limit also end recording. Reconnection starts a separate set on activity; `sessi
 and `turn_id` join resumed work. Replacing or deleting active files starts a fresh set
 on the next event, with reason `files_replaced`; removed audio is never copied back.
 
-`turns.jsonl` appends completed turns, including detached completion (text only): session/conversation/device,
-`turn_id`, `capture_id`, `start_ms`, `user_end_ms`, `end_ms`, `transcript`, `reply`,
-`recording`, `recordings` (all reconnect sources), `microphone` and `reply_audio` pointers.
-Report markers carry diagnostic fields plus `unix_ms`, `session_id` and source `recording`.
-At 16 MiB, atomically keep about 8 MiB of complete lines, retaining the newest row; reject rows over 16 MiB. There is no age expiry.
+`turns.jsonl` appends completed turns (detached completion is text-only): session/conversation/device,
+`turn_id`, `capture_id`, `start_ms`, `user_end_ms`, `end_ms`, `transcript`, `reply`, `recording`,
+`recordings` (reconnect sources), `microphone`, `reply_audio`; markers add diagnostic fields, `unix_ms`, `session_id` and source `recording`.
+At 16 MiB, atomically keep about 8 MiB of complete lines, retaining the newest fitting row. Reject rows over 16 MiB.
+If compaction fails after commit, keep that row (at most 32 MiB total) and require recovery before appending again. No age expiry.
 False-wake reports immediately preserve the targeted wake and reply, excluding its report turn,
 in `negative-samples/<capture_id>/` as microphone/reply WAVs and `report.json`, until deleted; input requires consumed sample boundaries. Maintenance prunes unlocked staging only.
 Review markers do not retain audio: export the preceding five minutes of conversation turns

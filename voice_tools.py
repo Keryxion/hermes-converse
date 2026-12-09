@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from asyncio import timeout
 import json
 import re
 import threading
@@ -283,7 +284,13 @@ def make_handlers(hub: Any) -> dict[str, Callable[..., Any]]:
                         session.answer_hook, session.answer_taken = take, False
                         session.playback_until = float('inf')
                         guarded = True
-                        turn.on_delta(Aside("What should I look at?\n"))
+                        delivered = asyncio.get_running_loop().create_future()
+                        turn.on_delta(Aside("What should I look at?\n", delivered=delivered))
+                        try:
+                            if not await asyncio.wait_for(delivered, REVIEW_REASON_TIMEOUT):
+                                return "busy", ""
+                        except TimeoutError:
+                            return "busy", ""
                         accepted = True
                     else:
                         started = asyncio.get_running_loop().create_future()
@@ -319,7 +326,7 @@ def make_handlers(hub: Any) -> dict[str, Callable[..., Any]]:
                         if not began or not await delivered:
                             return "busy", ""
                         accepted = True
-                    async with asyncio.timeout(REVIEW_REASON_TIMEOUT):
+                    async with timeout(REVIEW_REASON_TIMEOUT):
                         return "accepted", await answer
                 except TimeoutError:
                     return "accepted", ""

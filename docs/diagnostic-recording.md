@@ -47,8 +47,9 @@ one marker targeting the most recent wake; a wake can only be flagged once. It r
 until another wake is granted or 30 seconds after the exchange ends, whichever comes first.
 Only the honored grant establishes activation ownership; later pending claims do not replace it.
 The client's existing `state: standby` report ends a quiet exchange; quiet ticks only report
-elapsed received silence. Standby applies only to its matching exchange and preserves the
-claim on committed and captured speech until its turn starts, keeping the original standby
+elapsed received silence. Turn-tagged standby applies only to its matching exchange; untagged
+reports have no activation identity and end the exchange current when received. Standby keeps
+the claim on committed and captured speech until its turn starts, keeping the original standby
 deadline. A captured utterance also retains its activation identity, so starting an older turn
 after another wake is granted cannot take ownership of the newer exchange. Later manual
 speech stays unlinked. Server sign-off is bound to its requesting turn
@@ -59,8 +60,10 @@ listening; see [the tool behavior](../specs/server.md#report_false_wake).
 
 Say “please review this” to append a review marker. `request_review` asks “What should I look at?”
 when no reason was given inline, stores the answer as the reason, and saves an empty reason if
-there is no answer within 20 seconds. A queued server question starts its answer window after
-playback finishes; an expired, dropped, or failed question returns `busy` without a marker. If the question cannot be queued, the tool returns
+there is no answer within 20 seconds. Review questions start their answer window only after
+successful playback; active-turn asides and queued server questions both track delivery.
+An expired, dropped, or failed question returns `busy` without a marker. If the question cannot
+be queued, the tool returns
 `busy` without waiting or writing an empty-reason marker; the answer hook and playback guard
 are restored. A released or interrupted turn whose question cannot reach the device also
 returns `busy`. A review request does not request standby or stop listening.
@@ -69,7 +72,8 @@ returns `busy`. A review request does not request standby or stop listening.
 includes its session, conversation and device, timestamps, transcript, reply text, recording name, capture/turn
 IDs and microphone/reply file pointers. Pending summaries survive reconnects; `recordings` lists
 all source sets for a split reply. Eligible-wake source mappings also survive recorder replacement;
-markers name the wake's recording rather than the reporting turn's recording. Completion records the full normalized reply exactly once,
+false-wake markers name the pinned wake capture's recording. Review markers may name the
+latest diagnostic capture from the review turn. Completion records the full normalized reply exactly once,
 including buffered and detached text. A turn finishing while detached writes its summary after
 the old recorder drains; no audio files are opened or captured while detached.
 Markers identify the target capture and reporting turn.
@@ -77,6 +81,8 @@ A failed or partial append is rolled back under the index lock before retry. Onc
 a size-check failure cannot reject the marker. At 16 MiB the index is compacted atomically to
 its newest complete lines (about 8 MiB), always retaining the latest row when it fits the
 16 MiB cap. Oversized rows are rejected before append; a short compaction write keeps the original log.
+After a committed append leaves the index over cap, further appends require successful
+compaction first, limiting growth during repeated failures to at most twice the cap.
 The turn log has no age-based expiry: its transcript and reply copies can outlive seven days
 even when no clips have been exported.
 The source recordings still follow ordinary retention; review markers do not retain audio.

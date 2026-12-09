@@ -487,3 +487,25 @@ def test_retention_removes_only_abandoned_staging(tmp_path, monkeypatch):
     recording._cleanup()
     assert not active.exists()
     assert (published / 'microphone.wav').read_bytes() == b'synthetic data'
+
+
+@pytest.mark.parametrize('first_sample', [0, 1])
+async def test_preroll_trimming_keeps_split_packet_samples_aligned(tmp_path, monkeypatch, first_sample):
+    import numpy as np
+    from hermes_converse.loop import ConverseSession
+    configure(monkeypatch, tmp_path)
+    owner = ConverseSession(np, vad_model='energy')
+    recorder = recording.ServerRecording(owner)
+    raw = b'\x11\x22\x33\x44\x55\x66'
+    # The first byte's packet can be removed by pre-roll trimming; its mate must not shift phase.
+    for packet in (raw[:1], raw[1:4], raw[4:]):
+        owner.feed_audio(packet, recorder.audio)
+    detector_pcm = np.concatenate(await owner.stream.read_blocks(1)).tobytes()
+    recorder.diagnostic({'type': 'capture_started', 'capture_id': 'split', 'input_start_sample': first_sample})
+    recorder.close()
+    await recorder.wait_closed()
+    with wave.open(str(next(recording.ROOT.glob('*.wav')))) as wav:
+        assert wav.readframes(wav.getnframes()) == detector_pcm[first_sample * 2:] == raw[first_sample * 2:]
+    rows = [__import__('json').loads(line) for line in next(recording.ROOT.glob('*.jsonl')).read_text().splitlines()]
+    audio = [row for row in rows if row.get('event') == 'audio' and row.get('direction') == 'input']
+    assert audio[0]['input_start_sample'] == first_sample
