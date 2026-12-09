@@ -1592,9 +1592,10 @@ async def drive_converse_turns(
                     return  # a captured resume outlived its turn
                 parts = list(turn.reply_parts)
                 # Trailing whitespace stays: the pieces that follow are appended to this.
+                final = turn.settled.is_set()  # read before the prefix: settled admits no further deltas
                 parts = list(turn.reply_parts)
                 text = "" if turn.transient else speech.display_text("".join(
-                    part for part in parts if not isinstance(part, Aside)), final=False)
+                    part for part in parts if not isinstance(part, Aside)), final=final)
                 if text.strip().upper() in ("", "[SILENT]"):
                     text = ""
                 # Text so far is in the snapshot: none of it is spoken after this (contract, section 4).
@@ -1922,23 +1923,7 @@ async def _run_turn(d: _Driver, turn: _Turn, tt: Any) -> str:
             reply = _record_history(d.history, turn)
         barged = bool(session.take_interrupted() or turn.tts_stop.is_set()) and not turn.timed_out
         turn_err = bool(turn.result.get("err"))
-        final = (turn.result.get("reply") or "").strip()
-        if barged and turn.released and not turn.pcm_chunks and final and final.upper() != "[SILENT]":
-            # The run had finished, but none of its reply had played: it is delivered, as a
-            # Telegram reply is, before the answer to what the person said.
-            turn.unheard = final
-        # Only a completed turn may go to standby. Partial output from a failed or interrupted
-        # run is not a decision to put the client in standby.
-        completed = not (barged or turn_err or turn.timed_out)
-        next_action = (
-            "standby" if completed and d.standby is not None and d.standby()
-            else "listen"
-        )
-        if completed and turn.output:
-            choose_output = getattr(session, "output_next_action", None)
-            next_action = (choose_output(turn.output.next_action) if choose_output is not None
-                           else turn.output.next_action or "standby")
-        if d.message_ids is not None and turn.shown and completed:
+        if d.message_ids is not None and turn.shown and not (barged or turn_err or turn.timed_out):
             # A server-started reply is a message too: find it by what it said.
             turn.assistant_id = await (d.message_ids.assistant_id(turn.turn_id) if turn.agent_started
                                        else d.message_ids.output_id("".join(turn.shown)))
@@ -1950,11 +1935,30 @@ async def _run_turn(d: _Driver, turn: _Turn, tt: Any) -> str:
                 if turn.resume_task is not None and not turn.resume_task.done():
                     continue  # admitted while lock acquisition waited for an older state write
                 try:
+                    # Cancel may arrive during storage or replay; retain earlier consumed interruption.
+                    barged = barged or (bool(session.take_interrupted() or turn.tts_stop.is_set())
+                                        and not turn.timed_out)
+                    final = (turn.result.get("reply") or "").strip()
+                    if barged and turn.released and not turn.pcm_chunks and final and final.upper() != "[SILENT]":
+                        # The run had finished, but none of its reply had played: it is delivered, as a
+                        # Telegram reply is, before the answer to what the person said.
+                        turn.unheard = final
+                    # Only a completed turn may go to standby. Partial output from a failed or interrupted
+                    # run is not a decision to put the client in standby.
+                    completed = not (barged or turn_err or turn.timed_out)
+                    next_action = (
+                        "standby" if completed and d.standby is not None and d.standby()
+                        else "listen"
+                    )
+                    if completed and turn.output:
+                        choose_output = getattr(session, "output_next_action", None)
+                        next_action = (choose_output(turn.output.next_action) if choose_output is not None
+                                       else turn.output.next_action or "standby")
                     if barged:
                         await d.send_json({"type": "interrupted", "turn_id": turn.turn_id})
                     elif turn_err:
                         await d.send_json({"type": "error", "error": turn.result["err"], "turn_id": turn.turn_id})
-                    if d.transcripts and turn.shown and turn.assistant_id is not None:
+                    if completed and d.transcripts and turn.shown and turn.assistant_id is not None:
                         # The reply went out a piece at a time before its audio; this completes it.
                         await d.send_json({"type": "transcript", "message_id": turn.assistant_id, "role": "assistant",
                                            "turn_id": turn.turn_id, "text": ""})
@@ -2049,6 +2053,8 @@ async def _report_thinking(d: _Driver, turn: _Turn) -> None:
                 return
             if d.gone():
                 continue
+            if turn.resume_task is not None and not turn.resume_task.done():
+                continue  # replay was admitted while this reporter waited for the lock
             waiting = bool(awaiting_answer()) if awaiting_answer is not None else False
             if waiting and turn.state != "listening":
                 await _send_state(d, turn, "listening")
