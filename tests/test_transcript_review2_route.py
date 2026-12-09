@@ -11,6 +11,7 @@ async def test_stalled_reconnect_is_owned_while_input_and_fence_progress(tmp_pat
     from hermes_converse import route as route_module
     fake=_patch(monkeypatch);fake.hang=True
     entered,cancelled=asyncio.Event(),asyncio.Event()
+    abort_requested,ack_release=asyncio.Event(),asyncio.Event()
     never=asyncio.Event()
     original=Relay.send_json
     async def send(self,frame):
@@ -19,7 +20,11 @@ async def test_stalled_reconnect_is_owned_while_input_and_fence_progress(tmp_pat
                 await original(self,frame)  # bytes are already queued; cancellation cannot retract them
             entered.set()
             try:await never.wait()
-            except asyncio.CancelledError:cancelled.set();raise
+            except asyncio.CancelledError:
+                abort_requested.set()
+                if action in ('write_timeout','committed_timeout'):
+                    await ack_release.wait()  # asynchronous write cleanup still owns its snapshot
+                cancelled.set();raise
         await original(self,frame)
     monkeypatch.setattr(Relay,'send_json',send)
     # Exercise the production reconnect owner budget, not a timeout around the test's send.
@@ -77,11 +82,16 @@ async def test_stalled_reconnect_is_owned_while_input_and_fence_progress(tmp_pat
                 assert fake.turns[0]['status']=='completed'
                 assert not entry.driver.cancelled()
             else:
-                fake.hang=False  # normal completion reaches the held lock before snapshot abort
+                fake.hang=False  # complete the run before acknowledging the owned write abort
                 async with asyncio.timeout(.5):
                     while fake.turns[0]['status']!='completed':
                         await asyncio.sleep(.001)
-                assert not cancelled.is_set()
+                await asyncio.wait_for(abort_requested.wait(),.5)
+                operation=entry.control.get('resume_task')
+                assert operation is not None and not operation.done()
+                assert entry.control['active']()
+                assert not cancelled.is_set()  # requested, but cleanup has not acknowledged it
+                ack_release.set()
                 await asyncio.wait_for(cancelled.wait(),.5)
                 async with asyncio.timeout(2):
                     while entry.session._turn_active.is_set():
@@ -105,6 +115,7 @@ async def test_stalled_reconnect_is_owned_while_input_and_fence_progress(tmp_pat
             never.set()
             await replacement.close()
         finally:
+            ack_release.set()
             never.set()
             fake.hang=False
 
