@@ -848,6 +848,30 @@ TURN_LOG_MAX_BYTES = 16 * 1024 * 1024
 _turn_log_lock = threading.Lock()
 
 
+def _turn_log_has_space(directory, size):
+    space = os.fstatvfs(directory)
+    allocation = math.ceil(size / space.f_frsize) * space.f_frsize
+    return space.f_bavail * space.f_frsize >= MIN_FREE_BYTES + allocation
+
+
+def _repair_turn_log(fd):
+    end = os.lseek(fd, 0, os.SEEK_END)
+    if not end or os.pread(fd, 1, end - 1) == b'\n':
+        return end
+    # A process may have stopped mid-write. Discard only its unterminated suffix.
+    position = end
+    while position:
+        start = max(0, position - 65536)
+        chunk = os.pread(fd, position - start, start)
+        newline = chunk.rfind(b'\n')
+        if newline >= 0:
+            position = start + newline + 1
+            break
+        position = start
+    os.ftruncate(fd, position)
+    return position
+
+
 def _compact_turn_log(directory):
     name = 'turns-' + uuid.uuid4().hex + '.tmp'
     try:
@@ -860,10 +884,13 @@ def _compact_turn_log(directory):
         if cut and window[cut - 1] != 10:
             cut = window.find(b'\n', cut) + 1
         tail = window[min(cut, newest):]
+        if not _turn_log_has_space(directory, len(tail)):
+            return False
         with _open_private(directory, name, 'wb') as target:
             if target.write(tail) != len(tail):
                 raise OSError('incomplete turn log compaction')
         os.rename(name, 'turns.jsonl', src_dir_fd=directory, dst_dir_fd=directory)
+        return True
     finally:
         with suppress(OSError):
             os.unlink(name, dir_fd=directory)
@@ -877,12 +904,22 @@ def append_turn_log(row):
     if len(data) > TURN_LOG_MAX_BYTES:
         raise OSError('turn log row exceeds size cap')
     with _turn_log_lock, _locked_directory(create=True, lock=False) as directory:
-        fd = os.open('turns.jsonl', os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW,
+        if not _turn_log_has_space(directory, len(data)):
+            return False
+        fd = os.open('turns.jsonl', os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW,
                      0o600, dir_fd=directory)
-        if os.lseek(fd, 0, os.SEEK_END) > TURN_LOG_MAX_BYTES:
+        try:
+            end = _repair_turn_log(fd)
+        except BaseException:
+            os.close(fd)
+            raise
+        if end > TURN_LOG_MAX_BYTES:
             os.close(fd)
             # A previous append committed but retention failed. Recover before permitting growth.
-            _compact_turn_log(directory)
+            if not _compact_turn_log(directory):
+                return False
+            if not _turn_log_has_space(directory, len(data)):
+                return False
             fd = os.open('turns.jsonl', os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW, dir_fd=directory)
         with os.fdopen(fd, 'ab', buffering=0) as log_file:
             original_end = log_file.seek(0, os.SEEK_END)
@@ -894,7 +931,8 @@ def append_turn_log(row):
                 raise
             try:
                 if os.fstat(log_file.fileno()).st_size > TURN_LOG_MAX_BYTES:
-                    _compact_turn_log(directory)
+                    if not _compact_turn_log(directory):
+                        log.warning('turn log compaction skipped: insufficient disk reserve')
             except OSError:
                 log.warning('turn log compaction failed after append', exc_info=True)
     return True
@@ -993,6 +1031,8 @@ class ServerRecording:
                         ack.set_result(files.report_committed)
                     self._preserve_pending(files)
                 if not written:
+                    if ack is not None and not files.report_committed:
+                        continue  # A rejected index marker must not stop independent source audio.
                     reason = 'recording_unavailable'
                     break
         except asyncio.CancelledError:

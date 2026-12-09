@@ -993,3 +993,74 @@ async def test_active_review_question_requires_pcm_delivery(den, tmp_path, monke
         owner.stop()
         recorder.close()
         await recorder.wait_closed()
+
+
+@pytest.mark.parametrize('prefix', [b'', b'{"event":"turn"}\n'])
+@pytest.mark.parametrize('suffix', [b'{"event":', b'x' * 70000])
+def test_restart_repairs_unterminated_turn_log(tmp_path, monkeypatch, prefix, suffix):
+    configure(monkeypatch, tmp_path)
+    recording.ROOT.mkdir()
+    path = recording.ROOT / 'turns.jsonl'
+    path.write_bytes(prefix + suffix)
+    marker = {'event': 'review_requested', 'reason': 'synthetic'}
+    assert recording.append_turn_log(marker)
+    expected = ([{'event': 'turn'}] if prefix else []) + [marker]
+    assert [json.loads(line) for line in path.read_text().splitlines()] == expected
+
+
+def test_turn_log_reserve_rejects_append_without_changing_index(tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    first = {'event': 'turn', 'turn_id': 'first'}
+    assert recording.append_turn_log(first)
+    path = recording.ROOT / 'turns.jsonl'
+    original = path.read_bytes()
+    monkeypatch.setattr(recording.os, 'fstatvfs', lambda fd:
+                        SimpleNamespace(f_bavail=recording.MIN_FREE_BYTES, f_frsize=1))
+    assert not recording.append_turn_log({'event': 'review_requested'})
+    assert path.read_bytes() == original
+
+
+def test_turn_log_compaction_respects_reserve_after_commit(tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    monkeypatch.setattr(recording, 'TURN_LOG_MAX_BYTES', 256)
+    first = {'event': 'turn', 'text': 'a' * 140}
+    marker = {'event': 'review_requested', 'reason': 'b' * 100}
+    assert recording.append_turn_log(first)
+    checks = []
+    def available(fd):
+        checks.append(fd)
+        # The append fits; concurrent disk use consumes reserve before compaction.
+        return SimpleNamespace(f_bavail=recording.MIN_FREE_BYTES + (4096 if len(checks) == 1 else 0),
+                               f_frsize=1)
+    monkeypatch.setattr(recording.os, 'fstatvfs', available)
+    assert recording.append_turn_log(marker)
+    assert len(checks) == 2
+    assert [json.loads(line) for line in (recording.ROOT / 'turns.jsonl').read_text().splitlines()] == [first, marker]
+    assert not list(recording.ROOT.glob('turns-*.tmp'))
+
+
+async def test_rejected_low_space_marker_keeps_source_recording(den, tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    recorder = recording.ServerRecording(den.session)
+    written = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    write = recording._ConversationFiles.write
+    def observe(files, item):
+        result = write(files, item)
+        if isinstance(item, bytes) and files.bytes >= 640:
+            loop.call_soon_threadsafe(written.set)
+        return result
+    monkeypatch.setattr(recording._ConversationFiles, 'write', observe)
+    try:
+        recorder.diagnostic({'type': 'capture_started', 'capture_id': 'a' * 32})
+        recorder.audio(bytes(320))
+        # Queue ordering ensures the capture and first PCM precede the marker.
+        monkeypatch.setattr(recording.os, 'fstatvfs', lambda fd:
+                            SimpleNamespace(f_bavail=recording.MIN_FREE_BYTES, f_frsize=1))
+        assert not await recorder.report({'type': 'review_requested', 'capture_id': 'a' * 32})
+        recorder.audio(bytes(320))
+        await asyncio.wait_for(written.wait(), 3)
+        assert not recorder._task.done()
+    finally:
+        recorder.close()
+        await recorder.wait_closed()
