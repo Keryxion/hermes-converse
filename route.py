@@ -1214,6 +1214,7 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
     except Exception:
         logger.exception("converse loop crashed")
     finally:
+        detached = detached and not explicit_stop and not driver.done()
         diagnostics.close()
         if relay.recording is recording:
             relay.recording = None
@@ -1259,6 +1260,10 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
         if arbitrator is not None:
             with contextlib.suppress(Exception):
                 await arbitrator.unregister(device_id)
+        # Child joins (and unregister) may finish the driver after the initial cleanup decision.
+        if detached and (explicit_stop or driver.done()):
+            detached = False
+            session.stop()
         if detached and hub is not None and attachment is not None:
             relay.ws = None
             entry = Detached(relay, client, session, driver, control)
