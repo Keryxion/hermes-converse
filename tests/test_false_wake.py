@@ -1161,6 +1161,13 @@ async def test_completed_summary_retries_maintenance_contention(den, tmp_path, m
             await asyncio.wait_for(busy.wait(), 3)
             assert 'completed' in den.session._recording_turn_rows
             assert path.read_bytes() == original
+            if not detached:
+                written.clear()
+                recorder.audio(bytes(320))
+                await asyncio.wait_for(written.wait(), 3)
+            recorder.close()
+            # Source drain / reconnect readiness must not wait for index recovery.
+            await asyncio.wait_for(recorder.wait_closed(wait_for_samples=False), 3)
         if task is not None:
             await asyncio.wait_for(task, 3)
         recorder.close()
@@ -1173,4 +1180,53 @@ async def test_completed_summary_retries_maintenance_contention(den, tmp_path, m
         if task is not None:
             await asyncio.gather(task, return_exceptions=True)
         recorder.close()
+        await recorder.wait_closed()
+
+
+@pytest.mark.parametrize('recovery', ['space', 'replacement', 'privacy'])
+async def test_deferred_summary_retention_and_session_owner(den, tmp_path, monkeypatch, recovery):
+    configure(monkeypatch, tmp_path)
+    recorder = recording.ServerRecording(den.session)
+    recorder.close()
+    await recorder.wait_closed()
+    row = {'event': 'turn', 'turn_id': 'deferred', 'reply': 'synthetic'}
+    den.session._recording_turn_rows['deferred'] = row
+    refused = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    append = recording.append_turn_log
+    def no_space(item):
+        loop.call_soon_threadsafe(refused.set)
+        return False
+    monkeypatch.setattr(recording, 'append_turn_log', no_space)
+    await recorder.finish_detached({'type': 'turn_finished', 'turn_id': 'deferred', 'outcome': 'done'})
+    await asyncio.wait_for(refused.wait(), 3)
+    assert den.session._recording_turn_rows['deferred'] == row
+    assert 'deferred' in den.session._recording_pending_completions
+    replacement = None
+    try:
+        if recovery == 'replacement':
+            # A replacement takes over session-owned work even if the previous retry task stopped.
+            old = den.session._recording_index_task
+            old.cancel()
+            await asyncio.gather(old, return_exceptions=True)
+            monkeypatch.setattr(recording, 'append_turn_log', append)
+            replacement = recording.ServerRecording(den.session)
+        elif recovery == 'privacy':
+            monkeypatch.setattr(recording, '_mute_disarmed', True)
+            await asyncio.wait_for(den.session._recording_index_task, 3)
+            monkeypatch.setattr(recording, 'append_turn_log', append)
+        else:
+            monkeypatch.setattr(recording, 'append_turn_log', append)
+        await asyncio.wait_for(den.session._recording_index_task, 3)
+        assert not den.session._recording_pending_completions
+        assert 'deferred' not in den.session._recording_turn_rows
+        path = recording.ROOT / 'turns.jsonl'
+        if recovery == 'privacy':
+            assert not path.exists()
+        else:
+            assert [json.loads(line)['turn_id'] for line in path.read_text().splitlines()] == ['deferred']
+    finally:
+        if replacement:
+            replacement.close()
+            await replacement.wait_closed()
         await recorder.wait_closed()

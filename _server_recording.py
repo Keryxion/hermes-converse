@@ -363,7 +363,6 @@ class _ConversationFiles(_Files):
         self.capture_ends = {}
         # The session survives socket reconnects. Keep unfinished rows with it until completion.
         self.turn_rows = session.__dict__.setdefault('_recording_turn_rows', {})
-        self.pending_completions = set()
         self.negative_jobs = []
         self.report_committed = False
         self.wake_deadline = None
@@ -623,20 +622,7 @@ class _ConversationFiles(_Files):
             for field in ('transcript', 'reply'):
                 if isinstance(frame.get(field), str):
                     row[field] = frame[field]
-            try:
-                append_turn_log(row)
-            except BlockingIOError:
-                self.pending_completions.add(tid)
-                return
-            self.turn_rows.pop(tid, None)
-
-    def flush_completions(self):
-        for tid in tuple(self.pending_completions):
-            row = self.turn_rows.get(tid)
-            if row is not None:
-                append_turn_log(row)
-                self.turn_rows.pop(tid, None)
-            self.pending_completions.discard(tid)
+            _complete_turn(self.session, tid)
 
 
 async def _short_io(operation, *args):
@@ -856,8 +842,31 @@ def _finish_detached(session, frame):
     for field in ('transcript', 'reply'):
         if isinstance(frame.get(field), str):
             row[field] = frame[field]
-    append_turn_log(row)
-    rows.pop(frame.get('turn_id'), None)
+    _complete_turn(session, frame.get('turn_id'))
+
+
+def _complete_turn(session, tid):
+    pending = session.__dict__.setdefault('_recording_pending_completions', set())
+    pending.add(tid)
+    _flush_completions(session)
+
+
+def _flush_completions(session):
+    # Every caller holds _write_lock; pending ownership survives the source writer.
+    pending = session.__dict__.setdefault('_recording_pending_completions', set())
+    rows = session.__dict__.setdefault('_recording_turn_rows', {})
+    armed = (_enabled() and not _mute_disarmed
+             and not getattr(session, '_diagnostic_disarmed', False))
+    for tid in tuple(pending):
+        row = rows.get(tid)
+        if armed and row is not None:
+            try:
+                if not append_turn_log(row):
+                    continue
+            except BlockingIOError:
+                continue
+        rows.pop(tid, None)
+        pending.discard(tid)
 
 
 TURN_LOG_MAX_BYTES = 16 * 1024 * 1024
@@ -1038,6 +1047,7 @@ class ServerRecording:
                     self._queue = asyncio.Queue(maxsize=QUEUE_SIZE + 2)
                     self._task = asyncio.create_task(self._run(session, self._queue))
                     _recorders.add(self)
+        self._schedule_completions()
 
     def _write_if_armed(self, operation, *args):
         with _write_lock:
@@ -1045,12 +1055,25 @@ class ServerRecording:
                 return False
             return operation(*args)
 
-    async def _retry_index_io(self, operation, *args):
-        while _enabled() and not self._disarmed:
-            try:
-                return await _short_io(self._write_if_armed, operation, *args)
-            except BlockingIOError:
-                await asyncio.sleep(.025)
+    def _schedule_completions(self):
+        session = self._session
+        if not getattr(session, '_recording_pending_completions', None):
+            return
+        task = getattr(session, '_recording_index_task', None)
+        if task is None or task.done():
+            session._recording_index_task = asyncio.create_task(self._drain_completions())
+
+    async def _drain_completions(self):
+        def attempt():
+            with _write_lock:
+                _flush_completions(self._session)
+        try:
+            while getattr(self._session, '_recording_pending_completions', None):
+                await _short_io(attempt)
+                if getattr(self._session, '_recording_pending_completions', None):
+                    await asyncio.sleep(.025)
+        except Exception:
+            log.warning('deferred turn index write failed', exc_info=True)
 
     async def _run(self, session, queue):
         files = _ConversationFiles(session)
@@ -1085,8 +1108,7 @@ class ServerRecording:
                             written = await asyncio.to_thread(self._write_if_armed, files.mirror_report, item)
                     else:
                         written = await asyncio.to_thread(self._write_if_armed, files.write, item)
-                        if files.pending_completions:
-                            await self._retry_index_io(files.flush_completions)
+                        self._schedule_completions()
                 finally:
                     if ack is not None and not ack.done():
                         ack.set_result(files.report_committed)
@@ -1118,6 +1140,7 @@ class ServerRecording:
                 with _write_lock:
                     files.finish('mute' if self._disarmed else reason)
             await asyncio.to_thread(finish)
+            self._schedule_completions()
 
     def _preserve_pending(self, files):
         while files.negative_jobs:
@@ -1130,7 +1153,8 @@ class ServerRecording:
         try:
             if self._task is not None:
                 await asyncio.shield(self._task)
-            await self._retry_index_io(_finish_detached, self._session, frame)
+            await _short_io(self._write_if_armed, _finish_detached, self._session, frame)
+            self._schedule_completions()
         except Exception:
             log.warning('could not finalize detached turn=%s', frame.get('turn_id'), exc_info=True)
 
@@ -1235,6 +1259,9 @@ class ServerRecording:
             await asyncio.shield(self._task)
         if not wait_for_samples:
             return
+        task = getattr(self._session, '_recording_index_task', None)
+        if task is not None:
+            await asyncio.shield(task)
         while self._preservations:
             pending = tuple(self._preservations)
             await asyncio.gather(*pending, return_exceptions=True)
