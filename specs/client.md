@@ -505,8 +505,8 @@ second `turn_done` after interruption/error replaces the first and drops pending
 listen/standby. After application, ignore later frames.
 Ignore endings for unseen turns or abandoned turns affecting a newer activation.
 
-The server requests standby for a sign-off and listen when it wants an answer
-from a device otherwise not listening. Clients never infer this from reply text. Listen-opened activations use ordinary quiet handling.
+The server requests standby for a sign-off and listen when it wants an answer.
+Clients never infer this from reply text. Listen-opened activations use ordinary quiet handling.
 Countdown tones restore the prior state after drain (section 10).
 
 ### User and assistant transcripts
