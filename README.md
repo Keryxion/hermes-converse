@@ -224,7 +224,7 @@ plugin settings form):
 | `approval_choice` | `deny` | what a voice turn answers when the agent asks for a command approval |
 | `api_base_url` | `""` | loopback URL of the API server when it cannot be derived from the listener |
 | `arbitrate_enabled` | `false` | enable advisory wake selection for cooperating clients |
-| `arbitrate_policy` | `wake_signal` | rank wake claims with `wake_signal` |
+| `arbitrate_policy` | `bayesian` | combine wake evidence and learn from device corrections |
 | `arbitrate_device_id` | `""` | optional label prefix for server-generated unique socket identifiers |
 | `arbitrate_wake_window_seconds` | `0.75` | how long the arbitrator collects concurrent wake claims for the same wake word before electing the primary device |
 | `countdown_ring_timeout_seconds` | `900` | how long a countdown alarm rings if nobody ends it; sent to the device as `ring_seconds` |

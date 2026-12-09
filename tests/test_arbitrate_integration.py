@@ -254,10 +254,18 @@ async def test_correction_tool_uses_real_socket_wake_and_persists(monkeypatch, t
         assert [r['type'] for r in replies] == ['wake_deny', 'wake_grant']
         attachment = next(a for a in harness.route.hub._attachments.values()
                           if a.session.device_name == 'Office')
-        env = {'HERMES_SESSION_PLATFORM': 'converse', 'HERMES_SESSION_CHAT_ID': attachment.conversation_id}
+        attachment.session.bind_wake_origin('turn1', 'w1')
+        env = {'HERMES_SESSION_PLATFORM': 'converse', 'HERMES_SESSION_CHAT_ID': attachment.conversation_id,
+               'HERMES_SESSION_MESSAGE_ID': 'turn1'}
         monkeypatch.setattr('gateway.session_context.get_session_env', lambda k, d='': env.get(k, d))
         result = json.loads(await make_handlers(harness.route.hub)['correct_wake_device']({'device_name': 'Living'}))
         assert result['result'] == 'ok'
+        assert store.settings()['Living']['wake_model']['target']['confidence']['count'] == 1
+        for ws in (living, office):
+            await ws.send_json({'type': 'wake', 'claim_id': 'w2', 'wake_word': 'Hey Arya'})
+        await asyncio.gather(living.receive_json(), office.receive_json())
+        delayed = json.loads(await make_handlers(harness.route.hub)['correct_wake_device']({'device_name': 'Living'}))
+        assert delayed['result'] == 'no_recent_election'
         assert store.settings()['Living']['wake_model']['target']['confidence']['count'] == 1
         await living.close()
         await office.close()

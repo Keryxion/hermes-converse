@@ -26,7 +26,7 @@ class Attachment:
     diagnostics: Optional[Callable[[], Any]] = None
     wake_word: Optional[Callable[[Optional[str]], Any]] = None  # lists phrases, or switches to one
     controls: Optional[Callable[[dict], Any]] = None
-    correct_wake: Optional[Callable[[str], Any]] = None
+    correct_wake: Optional[Callable[[str, str], Any]] = None
 
 
 class ConversationHub:

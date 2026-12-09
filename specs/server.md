@@ -445,9 +445,9 @@ independent of the wake phrase.
 Selection ignores start.device_id, area, person, transcripts and audio. Retain saved
 windows; keep the client deadline at 1000 ms, allowing transit time after selection.
 
-Bayesian selection normalizes Gaussian naive Bayes likelihood ratios with equal
-candidate priors; highest posterior wins, ties by arrival. Mean priors have four samples'
-strength; predictive variance includes mean uncertainty. Priors are uncalibrated assumptions.
+Gaussian naive Bayes normalizes likelihood ratios with equal candidate priors; highest posterior wins, ties by arrival.
+Mean priors have four samples' strength; predictive variance includes mean uncertainty. Priors are uncalibrated.
+Refresh cached models on connection/correction, outside election locks and decisions.
 
 | Feature | Target / non-target prior mean | Standard deviation |
 |---|---|---|
@@ -455,20 +455,20 @@ strength; predictive variance includes mean uncertainty. Priors are uncalibrated
 | Natural log RMS (floor 1e-6; omit if missing) | -4 / -4.8 | 1.5 |
 | Delay from earliest claim, seconds, capped at 2 | 0 / .3 | .25 |
 
-Delay uses `heard_at` if all claims supply it, else server arrival.
-`correct_wake_device` updates target/non-target counts and sums per device in the
-existing settings JSON `wake_model`, preserving other keys and saving all candidates
-atomically. Keep 128 elections for 10 minutes; match the caller’s current wake claim
-and socket, including follow-ups. Require two distinct named candidates and the exact
-intended claimant name; corrections train future elections.
+Delay uses `heard_at` if all claims supply it, else arrival. `correct_wake_device`
+updates target/non-target counts and sums per device in the
+existing settings JSON `wake_model`, preserving other keys; verify stored recipient
+identities and save all candidates atomically. Keep 128 elections for 10 minutes.
+Bind corrections to the calling turn’s claim and socket, including follow-ups; reject
+superseded wakes. Require two distinct named candidates and the exact intended name.
 Return `ok` after saving, `already_corrected` for repeated labels (even if changed),
 `no_recent_election`, `not_a_claimant` (with candidate names), `insufficient_candidates`,
 `selection_disabled`, `selection_not_bayesian`, or `save_failed`; failures do not train.
 
 ### Wake decision message
 
-Optional `message`: display as sent, at most 32 characters, never empty/null.
-Normal denial: winner’s `device_name` if named; normal grants omit `message`.
+Optional `message`: display as sent, ≤32 characters, never empty/null. Normally
+only denials carry the winner’s `device_name`, omitted if unnamed.
 With `HERMES_VOICE_DEBUG=1`, Bayesian grants show `p0.85 1of2`; denials show
 `Family p0.85 > p0.15`. Legacy grants show `c.93 v.10 1of2`; denials show the
 winner's name and deciding values: `c.97 v.12 > c.93 v.10`, `t-35ms`, `t > t-`,

@@ -241,7 +241,9 @@ def make_handlers(hub: Any) -> dict[str, Callable[..., Any]]:
             return _result("bad_device_name")
         if attachment.correct_wake is None:
             return _result("selection_disabled")
-        return json.dumps(await asyncio.wrap_future(attachment.correct_wake(name.strip())))
+        from gateway.session_context import get_session_env
+        turn_id = get_session_env("HERMES_SESSION_MESSAGE_ID", "")
+        return json.dumps(await asyncio.wrap_future(attachment.correct_wake(name.strip(), turn_id)))
 
     async def controls(args: dict, **kw: Any) -> str:
         from .admin import _is_level

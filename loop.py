@@ -491,6 +491,7 @@ class ConverseSession:
         self.device_name: Optional[str] = None  # trace only; set by the route
         # Trace bookkeeping: the wake claim the current exchange belongs to, the live turn trace,
         # the barge-in counters of the reply being played, and how its playback tail ended.
+        self._wake_origins = deque(maxlen=128)
         self._claim_id: Optional[str] = None
         self._exchange_listening = False
         self._claim_granted = False
@@ -633,6 +634,15 @@ class ConverseSession:
     def note_claim(self, claim_id: str) -> None:
         """A wake claim arrived; the exchange it starts carries its id."""
         self._claim_id, self._claim_granted, self._claim_used = claim_id, False, False
+
+    @_session_state
+    def bind_wake_origin(self, turn_id: str, claim_id: Optional[str]) -> None:
+        self._wake_origins.append((turn_id, claim_id))
+
+    @_session_state
+    def wake_origin(self, turn_id: str) -> Optional[str]:
+        claim = next((claim for turn, claim in reversed(self._wake_origins) if turn == turn_id), None)
+        return claim if claim == self._claim_id else None
 
     @_session_state
     def take_origin(self) -> tuple[Optional[str], str]:
@@ -1695,6 +1705,9 @@ async def drive_converse_turns(
             claim_id, source = None, "text"
         else:
             claim_id, source = take_origin() if take_origin is not None else (None, "speech")
+        bind_origin = getattr(session, "bind_wake_origin", None)
+        if bind_origin is not None:
+            bind_origin(turn_id, claim_id)
         _open_trace(session, tt, turn_id, source, claim_id)
         meta: dict[str, Any] = {"turn_id": turn_id}
         if tt.traceparent:

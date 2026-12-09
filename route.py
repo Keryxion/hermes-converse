@@ -442,7 +442,8 @@ class ConverseRoute:
         # A configured label is a prefix: each socket needs its own candidate identity.
         device_id = f"{settings.arbitrate_device_id or 'device'}_{uuid.uuid4().hex}"
         if arbitrator is not None:
-            await arbitrator.register(device_id, device_name=device_name, session_id=session.session_id)
+            await arbitrator.register(device_id, device_name=device_name, session_id=session.session_id,
+                                      recipient_id=device.recipient_id)
         # The only place a socket's device identity meets its session id; turn and onset lines
         # carry the session id, so this is what attributes them to a device.
         logger.info("converse session: session=%s device_id=%s name=%r arbitrated=%s",
@@ -452,8 +453,13 @@ class ConverseRoute:
         attachment.controls = lambda wanted: asyncio.run_coroutine_threadsafe(
             self.admin.controls(device_name, attachment, wanted), socket_loop)
         if arbitrator is not None:
-            attachment.correct_wake = lambda target: asyncio.run_coroutine_threadsafe(
-                arbitrator.correct_wake(device_id, session._claim_id, target), socket_loop)
+            async def correct_wake(target, turn_id):
+                claim_id = session.wake_origin(turn_id)
+                if claim_id is None:
+                    return {"result": "no_recent_election"}
+                return await arbitrator.correct_wake(device_id, claim_id, target)
+            attachment.correct_wake = lambda target, turn_id: asyncio.run_coroutine_threadsafe(
+                correct_wake(target, turn_id), socket_loop)
         await _serve(ws, session=session, synth=synth, cap=cap, client=client, settings=settings,
                      report=lambda frame: self.admin.reported(device_name, attachment, frame),
                      report_model=lambda model: self.admin.model_reported(device_name, attachment, model),
