@@ -130,13 +130,13 @@ def _cleanup():
         if not _turn_log_lock.acquire(blocking=False):
             return
         try:
-            with _locked_directory() as directory:
+            with _locked_directory(lock=False) as directory:
                 try:
                     size = os.stat('turns.jsonl', dir_fd=directory, follow_symlinks=False).st_size
                 except FileNotFoundError:
                     size = 0
                 if size > TURN_LOG_MAX_BYTES:
-                    _compact_turn_log(directory, directory_locked=True)
+                    _compact_turn_log(directory)
         finally:
             _turn_log_lock.release()
     except (FileNotFoundError, BlockingIOError):
@@ -936,7 +936,7 @@ def _repair_turn_log(fd):
     return position
 
 
-def _compact_turn_log(directory, *, directory_locked=False):
+def _compact_turn_log(directory):
     name = 'turns-' + uuid.uuid4().hex + '.tmp'
     try:
         fd = os.open('turns.jsonl', os.O_RDWR | os.O_NOFOLLOW, dir_fd=directory)
@@ -951,8 +951,7 @@ def _compact_turn_log(directory, *, directory_locked=False):
         tail = window[min(cut, newest):]
         if not _turn_log_has_space(directory, len(tail)):
             return False
-        if not directory_locked:
-            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
             target = _open_private(directory, name, 'wb')
             try:
@@ -961,8 +960,7 @@ def _compact_turn_log(directory, *, directory_locked=False):
                 target.close()
                 raise
         finally:
-            if not directory_locked:
-                fcntl.flock(directory, fcntl.LOCK_UN)
+            fcntl.flock(directory, fcntl.LOCK_UN)
         with target:
             if target.write(tail) != len(tail):
                 raise OSError('incomplete turn log compaction')

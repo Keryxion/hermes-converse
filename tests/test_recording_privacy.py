@@ -575,3 +575,52 @@ def test_busy_turn_index_does_not_skip_source_or_staging_cleanup(tmp_path, monke
     assert not expired.exists()
     assert not staging.exists()
     assert not abandoned.exists()
+
+
+async def test_source_recording_opens_while_maintenance_copies_index(tmp_path, monkeypatch):
+    import json
+    import threading
+    configure(monkeypatch, tmp_path)
+    recording.ROOT.mkdir()
+    monkeypatch.setattr(recording, 'TURN_LOG_MAX_BYTES', 512)
+    path = recording.ROOT / 'turns.jsonl'
+    path.write_text(''.join(json.dumps({'event': 'turn', 'text': char * 250}) + '\n' for char in 'ab'))
+    copying, audio_written = asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    open_private, write = recording._open_private, recording._ConversationFiles.write
+    class PausedCopy:
+        def __init__(self, handle): self.handle = handle
+        def __getattr__(self, name): return getattr(self.handle, name)
+        def __enter__(self): return self
+        def __exit__(self, *args): self.handle.close()
+        def write(self, data):
+            loop.call_soon_threadsafe(copying.set)
+            assert release.wait(3)
+            return self.handle.write(data)
+    def pause_index(directory, name, mode):
+        handle = open_private(directory, name, mode)
+        return PausedCopy(handle) if name.startswith('turns-') else handle
+    def observe(files, item):
+        result = write(files, item)
+        if isinstance(item, bytes) and files.bytes:
+            loop.call_soon_threadsafe(audio_written.set)
+        return result
+    monkeypatch.setattr(recording, '_open_private', pause_index)
+    monkeypatch.setattr(recording._ConversationFiles, 'write', observe)
+    maintenance = asyncio.create_task(asyncio.to_thread(recording._cleanup))
+    recorder = None
+    try:
+        await asyncio.wait_for(copying.wait(), 3)
+        recorder = recording.ServerRecording(session())
+        recorder.diagnostic({'type': 'capture_started', 'capture_id': 'synthetic'})
+        recorder.audio(bytes(320))
+        await asyncio.wait_for(audio_written.wait(), 3)
+        assert not recorder._task.done()
+    finally:
+        release.set()
+        await maintenance
+        if recorder is not None:
+            recorder.close()
+            await recorder.wait_closed()
+    assert path.stat().st_size <= recording.TURN_LOG_MAX_BYTES
