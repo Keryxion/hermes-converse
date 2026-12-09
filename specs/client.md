@@ -669,9 +669,9 @@ After ready, send immediately on local detection and buffer microphone audio:
 |---|---|
 | `claim_id` | Required nonempty string, unique per detection on this socket, including after timeout. |
 | `wake_word` | Required exact nonempty detected phrase. Spelling/case must match to compete; Arya and Hey Arya elect separately. |
-| `confidence` | Optional numeric 0–1 detector confidence; higher wins. |
-| `volume` | Optional numeric 0–1 wake RMS (PCM16 RMS / 32768), not dB; higher wins. |
-| `heard_at` | Optional numeric Unix ms at detection; earlier wins. Requires comparable clocks. |
+| `confidence` | Optional numeric 0–1 detector confidence. |
+| `volume` | Optional numeric 0–1 wake RMS (PCM16 RMS / 32768), not dB. |
+| `heard_at` | Optional numeric Unix ms at detection. Requires comparable clocks. |
 
 Missing/invalid required fields get `bad_wake` without closure. Non-numeric,
 non-finite, negative, or out-of-range optional signals count as missing.

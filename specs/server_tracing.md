@@ -92,8 +92,8 @@ on it:
 | Outcome | `granted`, `denied`, `withdrawn`, or `error`. |
 | Decision sent | Whether the `wake_grant` or `wake_deny` was sent. |
 
-On the span, say which input decided the winner: confidence, volume, detection
-time, or arrival order. When arbitration is off, record the immediate grant as
+On the span, record posterior probabilities for Bayesian selection; otherwise
+name the deciding input: confidence, volume, detection time, or arrival order. When arbitration is off, record the immediate grant as
 an election of one claim, marked immediate.
 
 Recording never changes an election. Do not rank claims again for the trace;

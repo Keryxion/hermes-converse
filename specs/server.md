@@ -438,42 +438,45 @@ independent of the wake phrase.
 | Setting | Default | Meaning |
 |---|---|---|
 | `arbitrate_enabled` | false | Disabled selection grants each valid claim immediately. |
-| `arbitrate_policy` | `wake_signal` | Rank confidence, volume, detection time, then arrival order; a missing signal ranks behind a present one. |
+| `arbitrate_policy` | `bayesian` | Bayesian wake selection; `wake_signal` ranks confidence, volume, detection time, then arrival order (missing last); `first_to_endpoint` grants immediately. |
 | `arbitrate_wake_window_seconds` | 0.75 | Collect same-phrase claims by server arrival time. |
 | `arbitrate_device_id` | none | Optional label prefix; append a unique socket ID for distinct candidates. |
 
-These are server settings, not start fields. Selection does not use start.device_id,
-area, person, transcripts, or streamed audio. Keep the client deadline at 1000 ms;
-a larger server window leaves less transit/scheduling time. Existing saved window
-values are retained until changed.
+Selection ignores start.device_id, area, person, transcripts and audio. Retain saved
+windows; keep the client deadline at 1000 ms, allowing transit time after selection.
+
+Bayesian selection normalizes Gaussian naive Bayes likelihood ratios with equal
+candidate priors; highest posterior wins, ties by arrival. Mean priors have four samples'
+strength; predictive variance includes mean uncertainty. Priors are uncalibrated assumptions.
+
+| Feature | Target / non-target prior mean | Standard deviation |
+|---|---|---|
+| Confidence (omit if missing) | .9 / .85 | .15 |
+| Natural log RMS (floor 1e-6; omit if missing) | -4 / -4.8 | 1.5 |
+| Delay from earliest claim, seconds, capped at 2 | 0 / .3 | .25 |
+
+Delay uses `heard_at` if all claims supply it, else server arrival.
+`correct_wake_device` updates target/non-target counts and sums per device in the
+existing settings JSON `wake_model`, preserving other keys and saving all candidates
+atomically. Keep 128 elections for 10 minutes; match the caller’s current wake claim
+and socket, including follow-ups. Require two distinct named candidates and the exact
+intended claimant name; corrections train future elections.
+Return `ok` after saving, `already_corrected` for repeated labels (even if changed),
+`no_recent_election`, `not_a_claimant` (with candidate names), `insufficient_candidates`,
+`selection_disabled`, `selection_not_bayesian`, or `save_failed`; failures do not train.
 
 ### Wake decision message
 
-A `wake_grant` or `wake_deny` may carry `message`, a string the device shows
-exactly as sent (client spec, "Wake request and decision frames"). Compose it
-on the server, keep it to at most 32 characters by truncating, and omit it
-when there is nothing to say: never send `null` or an empty string.
-
-| Mode | `wake_deny` | `wake_grant` |
-|---|---|---|
-| Normal | The winning device's `device_name`, such as `Family`; omitted when the winner has no name. | No `message`. |
-| `HERMES_VOICE_DEBUG=1` | The winner's name, then the input that decided between the winner and this device, the winner's value first: `Family c.97 v.12 > c.93 v.10`. | This device's inputs and the number of claims ranked: `c.93 v.10 1of2`. |
-
-In the debug form `c` is `confidence` and `v` is `volume`, to two decimals
-without the leading zero, or `-` when the device did not report it. Both are
-shown when either decided. When detection time decided, the numbers are
-`t-35ms`, how much earlier the winner's `heard_at` was, or `t > t-` when this
-device sent no `heard_at`. When arrival order decided, they are `first`. The
-numbers are plain ASCII and are kept whole; the name is shortened to make room
-for them. A device name is sent as the device gave it on `start`.
-
-A decision made without an election has no `message` in either mode: with
-arbitration disabled, or for a device that is not registered.
-
-A message only says things about the election its own claim was in. The name
-and numbers of a winner reach only the devices that competed with it, which are
-devices connected to this server and profile with its API key. Election numbers
-are sent only while `HERMES_VOICE_DEBUG=1`.
+Optional `message`: display as sent, at most 32 characters, never empty/null.
+Normal denial: winner’s `device_name` if named; normal grants omit `message`.
+With `HERMES_VOICE_DEBUG=1`, Bayesian grants show `p0.85 1of2`; denials show
+`Family p0.85 > p0.15`. Legacy grants show `c.93 v.10 1of2`; denials show the
+winner's name and deciding values: `c.97 v.12 > c.93 v.10`, `t-35ms`, `t > t-`,
+or `first`. Confidence/volume use two decimals without leading zero, `-` if missing;
+show both when either decides. Shorten names to keep numbers whole within 32 chars.
+No message if selection is disabled or the device is unregistered. Names (from
+`start`) and numbers reach only this election’s claimants on this server/profile;
+numbers require `HERMES_VOICE_DEBUG=1`.
 
 ## Gateway conversation
 
@@ -652,11 +655,7 @@ strings as untrusted data; exclude secrets and conversation content.
 
 ## Voice tools
 
-The agent has tools for controlling or inspecting the device it is talking through and
-its conversation. They act only on the device whose conversation calls them,
-except `announce`.
-
-Tools act on their calling turn, whether started by speech or server output.
+Tools act on the calling turn, including server-started turns; exceptions are below.
 
 | Tool | Arguments | Effect |
 |---|---|---|
@@ -667,6 +666,7 @@ Tools act on their calling turn, whether started by speech or server output.
 | `play_tone` | `tone`: `confirm` or `error` | That tone plays in the reply audio (`tones.md`). |
 | `standby` | None | The device goes to standby when this turn's playback has drained: `turn_done` carries `next_action: "standby"`. It stops sending audio and waits for the wake word or Talk. |
 | `no_barge_in` | None | From the call until this turn's playback has ended, microphone audio does not interrupt the turn. |
+| `correct_wake_device` | `device_name` | Label the current wake election with the device that should have answered and train Bayesian selection (Wake selection). |
 | `report_false_wake` | `reason` (optional) | Records a false wake in the diagnostic recording (`report_false_wake`). |
 | `command` | `name`: a gateway command without a leading slash; `args`: an array of strings, default `[]` | Runs the command in this conversation and returns its reply to the agent. |
 | `client_diagnostics` | None | Returns a fresh diagnostic snapshot from the attached client, as described above. |

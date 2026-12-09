@@ -153,7 +153,7 @@ class ConverseRoute:
                 from .arbitrate import LocalBus
 
                 self._arbitrator = Arbitrator(
-                    bus=LocalBus(),
+                    bus=LocalBus(), device_store=self._devices,
                     policy=settings.arbitrate_policy,
                     wake_window=settings.arbitrate_wake_window_seconds,
                 )
@@ -451,6 +451,9 @@ class ConverseRoute:
         socket_loop = asyncio.get_running_loop()
         attachment.controls = lambda wanted: asyncio.run_coroutine_threadsafe(
             self.admin.controls(device_name, attachment, wanted), socket_loop)
+        if arbitrator is not None:
+            attachment.correct_wake = lambda target: asyncio.run_coroutine_threadsafe(
+                arbitrator.correct_wake(device_id, session._claim_id, target), socket_loop)
         await _serve(ws, session=session, synth=synth, cap=cap, client=client, settings=settings,
                      report=lambda frame: self.admin.reported(device_name, attachment, frame),
                      report_model=lambda model: self.admin.model_reported(device_name, attachment, model),
@@ -573,10 +576,15 @@ def _wake_message(decision: WakeDecision, *, debug: bool) -> Optional[str]:
         return None  # no election: arbitration is off, or the device was not registered
     name = " ".join((winner.device_name or "").split())
     if decision.granted:
-        text = f"{_wake_signals(claim)} 1of{decision.claimants}" if debug else ""
+        text = (f"p{decision.probability:.2f} 1of{decision.claimants}" if decision.probability is not None
+                else f"{_wake_signals(claim)} 1of{decision.claimants}") if debug else ""
     elif not debug:
         text = name
     else:
+        if decision.probability is not None:
+            numbers = f"p{decision.winner_probability:.2f} > p{decision.probability:.2f}"
+            room = MAX_WAKE_MESSAGE_CHARS - len(numbers) - 1
+            return f"{name[:max(0, room)].rstrip()} {numbers}".strip()
         decided_by = Arbitrator.deciding_input(winner, claim)
         if decided_by in ("confidence", "volume"):
             numbers = f"{_wake_signals(winner)} > {_wake_signals(claim)}"

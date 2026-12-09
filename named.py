@@ -129,6 +129,30 @@ class DeviceStore:
             db.execute('UPDATE devices SET settings=? WHERE device_name=?',
                        (json.dumps({**_settings(row[0]), **values}), device_name))
 
+    def correct_wake(self, election_id: str, samples: list[tuple[str, dict, bool]]) -> bool:
+        """Atomically learn one labeled election, preserving unrelated device settings."""
+        from .wake_model import observe
+
+        with self._lock:
+            db = self._connection()
+            with db:
+                settings = {}
+                for name, _, _ in samples:
+                    row = db.execute('SELECT settings FROM devices WHERE device_name=?', (name,)).fetchone()
+                    if row is None:
+                        raise ValueError('unknown_device')
+                    settings[name] = _settings(row[0])
+                if any(election_id in item.get('wake_model', {}).get('elections', [])
+                       for item in settings.values()):
+                    return False
+                for name, values, target in samples:
+                    model = settings[name].setdefault('wake_model', {})
+                    observe(model, values, target)
+                    model['elections'] = (model.get('elections', []) + [election_id])[-128:]
+                for name, item in settings.items():
+                    db.execute('UPDATE devices SET settings=? WHERE device_name=?', (json.dumps(item), name))
+            return True
+
     def remove_stale(self, before: float, attached: set[str]) -> list[str]:
         """Remove every device last attached earlier than *before* and not in *attached*, with its
         conversations; the names removed. A row with no ``last_attached`` is given the current

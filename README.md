@@ -235,11 +235,12 @@ plugin settings form):
 STT and TTS come from your normal Hermes `stt.*` and `tts.*` configuration.
 
 **Cooperative wake selection.** With `arbitrate_enabled: true` and the default
-`wake_signal` policy, devices send a `wake` frame with a client-generated `claim_id`,
+`bayesian` policy, devices send a `wake` frame with a client-generated `claim_id`,
 the exact detected `wake_word` phrase, and optional `confidence` (0–1), normalized
 RMS `volume` (0–1), and `heard_at` (Unix milliseconds). Reports for the same phrase
-within a 750 ms window compete: highest confidence, then highest volume, then
-earliest detection time, then arrival order. The server echoes the request ID
+within a 750 ms window compete using Bayesian evidence from confidence, log RMS,
+and relative detection delay. Say “Living should have answered” to train selection
+with the `correct_wake_device` server tool. Corrections persist per device. The server echoes the request ID
 in `wake_grant` or `wake_deny`. A decision may carry a short `message` for the
 device to show as sent: on `wake_deny` the name of the device that is answering, and
 with `HERMES_VOICE_DEBUG=1` the election's numbers on both. Different phrases and claims arriving after the

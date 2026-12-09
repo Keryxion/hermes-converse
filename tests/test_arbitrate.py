@@ -11,7 +11,7 @@ from hermes_converse.settings import load_settings
 
 
 async def _arbitrator(**kwargs):
-    arb = Arbitrator(wake_window=0.02, **kwargs)
+    arb = Arbitrator(wake_window=0.02, **{"policy": "wake_signal", **kwargs})
     await arb.register('d1')
     await arb.register('d2')
     return arb
@@ -53,7 +53,7 @@ def _voice_debug_off(monkeypatch):
 
 async def _named_pair(winner_name='Family', loser=None, winner=None, loser_name='Kitchen'):
     """d2 wins (on confidence unless signals are given). Returns d1's deny and d2's grant."""
-    arb = Arbitrator(wake_window=0.02)
+    arb = Arbitrator(policy="wake_signal", wake_window=0.02)
     await arb.register('d1', device_name=loser_name)
     await arb.register('d2', device_name=winner_name)
     loser = {'confidence': 0.93, 'volume': 0.1} if loser is None else loser
@@ -99,7 +99,7 @@ async def test_deny_message_is_the_name_cut_to_the_limit(name, shown):
 
 @pytest.mark.asyncio
 async def test_single_claimant_grant_has_no_message():
-    arb = Arbitrator(wake_window=0.02)
+    arb = Arbitrator(policy="wake_signal", wake_window=0.02)
     await arb.register('d1', device_name='Family')
     reply = await _wake_response({'claim_id': 'only', 'wake_word': 'Hey Arya', 'confidence': 0.9},
                                  arbitrator=arb, device_id='d1')
@@ -134,7 +134,7 @@ async def test_debug_messages_show_the_deciding_input(voice_debug, loser, winner
 
 @pytest.mark.asyncio
 async def test_debug_message_when_arrival_order_decides(voice_debug):
-    arb = Arbitrator(wake_window=0.05)
+    arb = Arbitrator(policy="wake_signal", wake_window=0.05)
     await arb.register('d1', device_name='Family')
     await arb.register('d2', device_name='Kitchen')
     first = asyncio.create_task(_wake_response({'claim_id': '1', 'wake_word': 'Arya'},
@@ -161,7 +161,7 @@ async def test_debug_messages_keep_the_numbers_within_the_limit(voice_debug, nam
 
 @pytest.mark.asyncio
 async def test_debug_single_claimant_and_no_election(voice_debug):
-    arb = Arbitrator(wake_window=0.02)
+    arb = Arbitrator(policy="wake_signal", wake_window=0.02)
     await arb.register('d1', device_name='Family')
     reply = await _wake_response({'claim_id': 'only', 'wake_word': 'Hey Arya', 'confidence': 0.93,
                                   'volume': 0.1}, arbitrator=arb, device_id='d1')
@@ -177,7 +177,8 @@ async def test_debug_single_claimant_and_no_election(voice_debug):
 @pytest.mark.asyncio
 async def test_messages_stay_inside_their_arbitrator(voice_debug):
     """Elections never cross arbitrators, so no name or number reaches another server's devices."""
-    ours, theirs = Arbitrator(wake_window=0.02), Arbitrator(wake_window=0.02)
+    ours = Arbitrator(policy="wake_signal", wake_window=0.02)
+    theirs = Arbitrator(policy="wake_signal", wake_window=0.02)
     await ours.register('d1', device_name='Family')
     await theirs.register('d2', device_name='Kitchen')
     replies = await asyncio.gather(
@@ -295,7 +296,7 @@ async def test_bus_fanout_unsubscribe_and_registration():
 
 @pytest.mark.parametrize('raw', ['unknown', 'proximity', None])
 def test_default_policy_is_ranked_wake_selection(raw):
-    assert load_settings({'arbitrate_policy': raw}.get).arbitrate_policy == 'wake_signal'
+    assert load_settings({'arbitrate_policy': raw}.get).arbitrate_policy == 'bayesian'
 
 
 @pytest.mark.parametrize('raw', [float('nan'), float('inf'), -1, 'invalid'])
@@ -338,7 +339,7 @@ async def test_logs_correlate_claims_elections_and_decisions_without_phrase(capl
 
 @pytest.mark.asyncio
 async def test_single_registered_device_is_granted_without_waiting_the_window():
-    arb = Arbitrator(wake_window=5)
+    arb = Arbitrator(policy="wake_signal", wake_window=5)
     await arb.register('d1')
     result = await asyncio.wait_for(
         arb.claim_wake('d1', claim_id='1', wake_word='Arya'), timeout=1)
@@ -347,7 +348,7 @@ async def test_single_registered_device_is_granted_without_waiting_the_window():
 
 @pytest.mark.asyncio
 async def test_election_closes_early_once_every_device_has_claimed():
-    arb = Arbitrator(wake_window=5)
+    arb = Arbitrator(policy="wake_signal", wake_window=5)
     await arb.register('d1')
     await arb.register('d2')
     results = await asyncio.wait_for(asyncio.gather(
@@ -359,7 +360,7 @@ async def test_election_closes_early_once_every_device_has_claimed():
 
 @pytest.mark.asyncio
 async def test_partial_claims_keep_the_full_window():
-    arb = Arbitrator(wake_window=0.2)
+    arb = Arbitrator(policy="wake_signal", wake_window=0.2)
     await arb.register('d1')
     await arb.register('d2')
     started = asyncio.get_running_loop().time()
@@ -369,7 +370,7 @@ async def test_partial_claims_keep_the_full_window():
 
 @pytest.mark.asyncio
 async def test_election_closes_when_the_only_silent_device_unregisters():
-    arb = Arbitrator(wake_window=5)
+    arb = Arbitrator(policy="wake_signal", wake_window=5)
     await arb.register('d1')
     await arb.register('d2')
     claim = asyncio.create_task(arb.claim_wake('d1', claim_id='1', wake_word='Arya'))
@@ -382,7 +383,7 @@ async def test_diagnostic_election_explains_confidence_winner(monkeypatch):
     from hermes_converse import arbitrate
     recorded = []
     monkeypatch.setattr(arbitrate.diagnostic, 'record_for_sessions', lambda sessions, frame: recorded.append((sessions, frame)))
-    arb = Arbitrator(wake_window=.02)
+    arb = Arbitrator(policy="wake_signal", wake_window=.02)
     await arb.register('d1', device_name='Office', session_id='s1')
     await arb.register('d2', device_name='MacBook Pro', session_id='s2')
     await _pair(arb, {'confidence': .91, 'volume': .1, 'heard_at': 100},

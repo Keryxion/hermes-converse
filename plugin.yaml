@@ -99,9 +99,9 @@ config_schema:
     description: "Enable advisory wake selection for cooperating clients; streamed audio is always processed."
   arbitrate_policy:
     type: str
-    choices: [first_to_endpoint, wake_signal]
-    default: wake_signal
-    description: "wake_signal ranks exact-phrase wake claims by confidence, normalized volume, detection time, then arrival order. Legacy first_to_endpoint grants immediately."
+    choices: [bayesian, first_to_endpoint, wake_signal]
+    default: bayesian
+    description: "bayesian combines wake evidence and learns from correct_wake_device. wake_signal ranks exact-phrase wake claims by confidence, normalized volume, detection time, then arrival order. Legacy first_to_endpoint grants immediately."
   arbitrate_device_id:
     type: str
     default: ""

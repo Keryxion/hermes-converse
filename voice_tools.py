@@ -19,6 +19,17 @@ TONES = ("confirm", "error")
 TONE_TTL = 30  # seconds a tone may wait behind queued speech before it is stale
 
 SCHEMAS = {
+    "correct_wake_device": {
+        "name": "correct_wake_device",
+        "description": (
+            "Tune server wake selection when the person says another device should have answered. "
+            "Give that device's exact name. Corrects this conversation's current wake election, "
+            "including follow-up turns, and learns for future elections. Does not transfer the reply. "
+            "Only claim it learned when result is ok; not_a_claimant lists the devices that competed."),
+        "parameters": {"type": "object", "properties": {
+            "device_name": {"type": "string", "description": "The device that should have answered, e.g. Living."}},
+            "required": ["device_name"], "additionalProperties": False},
+    },
     "client_diagnostics": {
         "name": "client_diagnostics",
         "description": (
@@ -221,6 +232,17 @@ def make_handlers(hub: Any) -> dict[str, Callable[..., Any]]:
             attachment.session.ignore_microphone(muted=False)
         return _result("ok")
 
+    async def correct_wake_device(args: dict, **kw: Any) -> str:
+        error, attachment = device()
+        if attachment is None:
+            return _result(error)
+        name = args.get("device_name")
+        if not isinstance(name, str) or not name.strip():
+            return _result("bad_device_name")
+        if attachment.correct_wake is None:
+            return _result("selection_disabled")
+        return json.dumps(await asyncio.wrap_future(attachment.correct_wake(name.strip())))
+
     async def controls(args: dict, **kw: Any) -> str:
         from .admin import _is_level
 
@@ -272,7 +294,8 @@ def make_handlers(hub: Any) -> dict[str, Callable[..., Any]]:
         result = await asyncio.wrap_future(attachment.wake_word(phrase.strip() if phrase else None))
         return json.dumps(result, ensure_ascii=False)
 
-    return {"announce": announce, "speak_this": speak_this, "play_tone": play_tone, "standby": standby,
+    return {"correct_wake_device": correct_wake_device, "announce": announce, "speak_this": speak_this,
+            "play_tone": play_tone, "standby": standby,
             "no_barge_in": no_barge_in, "command": command, "client_diagnostics": client_diagnostics,
             "set_wake_word": set_wake_word, "controls": controls, "report_false_wake": report_false_wake}
 
