@@ -153,7 +153,7 @@ class ConverseRoute:
                 from .arbitrate import LocalBus
 
                 self._arbitrator = Arbitrator(
-                    bus=LocalBus(),
+                    bus=LocalBus(), device_store=self._devices,
                     policy=settings.arbitrate_policy,
                     wake_window=settings.arbitrate_wake_window_seconds,
                 )
@@ -442,7 +442,8 @@ class ConverseRoute:
         # A configured label is a prefix: each socket needs its own candidate identity.
         device_id = f"{settings.arbitrate_device_id or 'device'}_{uuid.uuid4().hex}"
         if arbitrator is not None:
-            await arbitrator.register(device_id, device_name=device_name, session_id=session.session_id)
+            await arbitrator.register(device_id, device_name=device_name, session_id=session.session_id,
+                                      recipient_id=device.recipient_id)
         # The only place a socket's device identity meets its session id; turn and onset lines
         # carry the session id, so this is what attributes them to a device.
         logger.info("converse session: session=%s device_id=%s name=%r arbitrated=%s",
@@ -451,6 +452,14 @@ class ConverseRoute:
         socket_loop = asyncio.get_running_loop()
         attachment.controls = lambda wanted: asyncio.run_coroutine_threadsafe(
             self.admin.controls(device_name, attachment, wanted), socket_loop)
+        if arbitrator is not None:
+            async def correct_wake(target, turn_id):
+                claim_id = session.wake_origin(turn_id)
+                if claim_id is None:
+                    return {"result": "no_recent_election"}
+                return await arbitrator.correct_wake(device_id, claim_id, target)
+            attachment.correct_wake = lambda target, turn_id: asyncio.run_coroutine_threadsafe(
+                correct_wake(target, turn_id), socket_loop)
         await _serve(ws, session=session, synth=synth, cap=cap, client=client, settings=settings,
                      report=lambda frame: self.admin.reported(device_name, attachment, frame),
                      report_model=lambda model: self.admin.model_reported(device_name, attachment, model),
@@ -573,10 +582,15 @@ def _wake_message(decision: WakeDecision, *, debug: bool) -> Optional[str]:
         return None  # no election: arbitration is off, or the device was not registered
     name = " ".join((winner.device_name or "").split())
     if decision.granted:
-        text = f"{_wake_signals(claim)} 1of{decision.claimants}" if debug else ""
+        text = (f"p{decision.probability:.2f} 1of{decision.claimants}" if decision.probability is not None
+                else f"{_wake_signals(claim)} 1of{decision.claimants}") if debug else ""
     elif not debug:
         text = name
     else:
+        if decision.probability is not None:
+            numbers = f"p{decision.winner_probability:.2f} > p{decision.probability:.2f}"
+            room = MAX_WAKE_MESSAGE_CHARS - len(numbers) - 1
+            return f"{name[:max(0, room)].rstrip()} {numbers}".strip()
         decided_by = Arbitrator.deciding_input(winner, claim)
         if decided_by in ("confidence", "volume"):
             numbers = f"{_wake_signals(winner)} > {_wake_signals(claim)}"

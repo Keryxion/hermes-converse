@@ -1,7 +1,7 @@
 """Advisory wake selection for cooperating clients; never gates streamed audio.
 
-Exact wake phrases share a short collection window. Rank reported confidence,
-volume, detection time, then arrival order. A decision creates no reservation:
+Exact wake phrases share a short collection window. Bayesian selection combines
+reported confidence, volume and detection delay; legacy wake_signal ranks them. A decision creates no reservation:
 clients decide whether to stream, and every streamed utterance runs normally.
 """
 
@@ -10,8 +10,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import sqlite3
 import time
 import uuid
+from collections import deque
+
+from . import wake_model
 from dataclasses import dataclass, replace
 from typing import Any, Optional
 
@@ -22,7 +26,8 @@ logger = logging.getLogger(__name__)
 
 POLICY_FIRST_TO_ENDPOINT = "first_to_endpoint"  # legacy compatibility: grant immediately
 POLICY_WAKE_SIGNAL = "wake_signal"
-DEFAULT_POLICY = POLICY_WAKE_SIGNAL
+POLICY_BAYESIAN = "bayesian"
+DEFAULT_POLICY = POLICY_BAYESIAN
 DEFAULT_WAKE_WINDOW = 0.75
 
 
@@ -53,6 +58,7 @@ class WakeClaim:
     arrival: int = 0
     device_name: Optional[str] = None
     session_id: Optional[str] = None
+    recipient_id: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -64,6 +70,8 @@ class WakeDecision:
     claim: Optional[WakeClaim] = None  # None when the device was not registered
     winner: Optional[WakeClaim] = None
     claimants: int = 0  # claims the election ranked
+    probability: Optional[float] = None
+    winner_probability: Optional[float] = None
 
 
 @dataclass
@@ -141,30 +149,38 @@ class _WakeElection:
         self.decided_ns = self.created_ns
         self.decided_by: Optional[str] = None
         self.emitted = False
+        self.probabilities = {}
 
 
 class Arbitrator:
     """Recommend a single wake claimant without reserving a conversation or turn."""
 
     def __init__(self, *, bus: Optional[Bus] = None, policy: str = DEFAULT_POLICY,
-                 wake_window: float = DEFAULT_WAKE_WINDOW) -> None:
-        if policy not in (POLICY_WAKE_SIGNAL, POLICY_FIRST_TO_ENDPOINT):
+                 wake_window: float = DEFAULT_WAKE_WINDOW, device_store=None) -> None:
+        if policy not in (POLICY_WAKE_SIGNAL, POLICY_FIRST_TO_ENDPOINT, POLICY_BAYESIAN):
             raise ValueError(f"unknown arbitrate policy {policy!r}")
         if not math.isfinite(wake_window) or wake_window < 0:
             raise ValueError("wake_window must be finite and nonnegative")
+        self._device_store = device_store
+        self._recent = deque(maxlen=128)
+        self._models = {}
+        self._identities = {}
+        self._model_lock = asyncio.Lock()
         self.bus = bus or LocalBus()
         self.policy = policy
         self.wake_window = wake_window
         self._lock = asyncio.Lock()
         self._devices: dict[str, Device] = {}
         self._wake_open: dict[str, _WakeElection] = {}
-        self._labels: dict[str, tuple[Optional[str], Optional[str]]] = {}  # device_id -> trace names
+        self._labels: dict[str, tuple[Optional[str], Optional[str], Optional[str]]] = {}  # device_id -> trace names
         self._awaiting_sent: dict[tuple[str, str], tuple[_WakeElection, _ClaimRecord]] = {}
 
     async def register(self, device_id: str, *, device_name: Optional[str] = None,
-                       session_id: Optional[str] = None) -> Device:
+                       session_id: Optional[str] = None, recipient_id: Optional[str] = None) -> Device:
+        async with self._model_lock:
+            await self._refresh_models()
         async with self._lock:
-            self._labels[device_id] = (device_name, session_id)
+            self._labels[device_id] = (device_name, session_id, recipient_id or self._identities.get(device_name))
             device = self._devices.setdefault(device_id, Device(device_id, time.monotonic()))
         await self.bus.publish(DeviceAnnounce(device_id, device.registered_at))
         return device
@@ -215,7 +231,7 @@ class Arbitrator:
             if device_id not in self._devices:
                 return WakeDecision(False, claim_id)
             claim = WakeClaim(claim_id, device_id, wake_word, confidence, heard_at, volume,
-                              time.monotonic(), time.time_ns(), 0, *self._labels.get(device_id, (None, None)))
+                              time.monotonic(), time.time_ns(), 0, *self._labels.get(device_id, (None, None, None)))
             if self.policy == POLICY_FIRST_TO_ENDPOINT:
                 election = _WakeElection(wake_word, claim.claimed_at)
                 election.immediate = True
@@ -258,7 +274,9 @@ class Arbitrator:
             record.outcome = "granted" if winner is claim else "denied"
             if track_sent:
                 self._awaiting_sent[(device_id, claim_id)] = (election, record)
-            return WakeDecision(winner is claim, claim_id, claim, winner, election.claimants)
+            return WakeDecision(winner is claim, claim_id, claim, winner, election.claimants,
+                                election.probabilities.get((claim.device_id, claim.claim_id)),
+                                election.probabilities.get((winner.device_id, winner.claim_id)) if winner else None)
         except asyncio.CancelledError:
             record.outcome = record.outcome or "withdrawn"
             raise
@@ -314,6 +332,8 @@ class Arbitrator:
                          "wake.confidence": claim.confidence, "wake.volume": claim.volume,
                          "wake.heard_at": claim.heard_at, "claim.arrival": claim.arrival,
                          "claim.outcome": record.outcome or "error"}
+                if (claim.device_id, claim.claim_id) in election.probabilities:
+                    event["wake.probability"] = election.probabilities[(claim.device_id, claim.claim_id)]
                 if record.sent is not None:
                     event["decision.sent"] = record.sent
                 events.append(("wake.claim", claim.received_ns, event))
@@ -342,8 +362,15 @@ class Arbitrator:
             async with self._lock:
                 election.claimants = len(election.claims)
                 if election.claims:
-                    election.winner = min(election.claims, key=self._rank_wake_signal)
-                    election.decided_by = self._deciding_input(election)
+                    if self.policy == POLICY_BAYESIAN:
+                        probs = wake_model.probabilities(election.claims, self._models)
+                        election.probabilities = {(c.device_id, c.claim_id): p for c, p in zip(election.claims, probs)}
+                        election.winner = election.claims[max(range(len(probs)), key=probs.__getitem__)]
+                        election.decided_by = "posterior"
+                    else:
+                        election.winner = min(election.claims, key=self._rank_wake_signal)
+                        election.decided_by = self._deciding_input(election)
+                    self._recent.append((time.monotonic(), election, list(election.claims)))
                 election.decided_ns = time.time_ns()
                 logger.info(
                     "arbitrate: wake election closed election_id=%s claimants=%d "
@@ -357,6 +384,44 @@ class Arbitrator:
                 self._wake_open.pop(election.wake_word, None)
             election.done.set()
             self._emit_election(election)
+
+    async def _refresh_models(self) -> None:
+        """Refresh on connection/correction, never on the election decision path."""
+        if self._device_store is None or self.policy != POLICY_BAYESIAN:
+            return
+        try:
+            stored = await asyncio.to_thread(self._device_store.wake_models)
+            self._models = {name: model for name, (_, model) in stored.items()}
+            self._identities = {name: recipient for name, (recipient, _) in stored.items()}
+        except (OSError, sqlite3.Error):
+            logger.exception("wake model load failed; retaining last model")
+
+    async def correct_wake(self, device_id: str, claim_id: str, device_name: str) -> dict:
+        """Correct the exact wake claim of the caller's current exchange, never a guessed election."""
+        if self.policy != POLICY_BAYESIAN or self._device_store is None:
+            return {"result": "selection_not_bayesian"}
+        async with self._model_lock:
+            match = next(((e, claims) for created, e, claims in reversed(self._recent)
+                          if time.monotonic() - created <= 600
+                          and any(c.device_id == device_id and c.claim_id == claim_id for c in claims)), None)
+            if match is None:
+                return {"result": "no_recent_election"}
+            election, claims = match
+            names = [c.device_name for c in claims]
+            if device_name not in names:
+                return {"result": "not_a_claimant", "devices": names}
+            if len(claims) < 2 or None in names or len(set(names)) != len(names):
+                return {"result": "insufficient_candidates"}
+            samples = [(c.device_name, c.recipient_id, wake_model.features(c, claims), c.device_name == device_name)
+                       for c in claims]
+            try:
+                updated = await asyncio.to_thread(self._device_store.correct_wake, election.election_id, samples)
+            except (OSError, ValueError, sqlite3.Error):
+                logger.exception("wake correction could not be saved")
+                return {"result": "save_failed"}
+            await self._refresh_models()
+            return {"result": "ok" if updated else "already_corrected", "election_id": election.election_id,
+                    "device_name": device_name}
 
     def _deciding_input(self, election: _WakeElection) -> Optional[str]:
         """The first ranking input on which the winner beat the best other claim (trace only)."""

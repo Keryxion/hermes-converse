@@ -224,7 +224,7 @@ plugin settings form):
 | `approval_choice` | `deny` | what a voice turn answers when the agent asks for a command approval |
 | `api_base_url` | `""` | loopback URL of the API server when it cannot be derived from the listener |
 | `arbitrate_enabled` | `false` | enable advisory wake selection for cooperating clients |
-| `arbitrate_policy` | `wake_signal` | rank wake claims with `wake_signal` |
+| `arbitrate_policy` | `bayesian` | combine wake evidence and learn from device corrections |
 | `arbitrate_device_id` | `""` | optional label prefix for server-generated unique socket identifiers |
 | `arbitrate_wake_window_seconds` | `0.75` | how long the arbitrator collects concurrent wake claims for the same wake word before electing the primary device |
 | `countdown_ring_timeout_seconds` | `900` | how long a countdown alarm rings if nobody ends it; sent to the device as `ring_seconds` |
@@ -235,11 +235,12 @@ plugin settings form):
 STT and TTS come from your normal Hermes `stt.*` and `tts.*` configuration.
 
 **Cooperative wake selection.** With `arbitrate_enabled: true` and the default
-`wake_signal` policy, devices send a `wake` frame with a client-generated `claim_id`,
+`bayesian` policy, devices send a `wake` frame with a client-generated `claim_id`,
 the exact detected `wake_word` phrase, and optional `confidence` (0–1), normalized
 RMS `volume` (0–1), and `heard_at` (Unix milliseconds). Reports for the same phrase
-within a 750 ms window compete: highest confidence, then highest volume, then
-earliest detection time, then arrival order. The server echoes the request ID
+within a 750 ms window compete using Bayesian evidence from confidence, log RMS,
+and relative detection delay. Say “Living should have answered” to train selection
+with the `correct_wake_device` server tool. Corrections persist per device. The server echoes the request ID
 in `wake_grant` or `wake_deny`. A decision may carry a short `message` for the
 device to show as sent: on `wake_deny` the name of the device that is answering, and
 with `HERMES_VOICE_DEBUG=1` the election's numbers on both. Different phrases and claims arriving after the

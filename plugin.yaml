@@ -31,7 +31,7 @@ python_dependencies:
 # test_manifest.py holds this list equal to those registrations; `hermes plugins validate`
 # fails catalog admission when the two drift.
 provides_tools: [speak_this, play_tone, standby, controls, no_barge_in, command, countdown,
-                 client_diagnostics, set_wake_word, announce, report_false_wake, request_review]
+                 client_diagnostics, set_wake_word, announce, report_false_wake, request_review, correct_wake_device]
 provides_hooks: [on_stream_start, on_stream_delta, pre_tool_call, post_tool_call, accept_empty_reply, post_api_request, transform_llm_output, on_session_end]
 config_schema:
   web_redirect_uri:
@@ -99,9 +99,9 @@ config_schema:
     description: "Enable advisory wake selection for cooperating clients; streamed audio is always processed."
   arbitrate_policy:
     type: str
-    choices: [first_to_endpoint, wake_signal]
-    default: wake_signal
-    description: "wake_signal ranks exact-phrase wake claims by confidence, normalized volume, detection time, then arrival order. Legacy first_to_endpoint grants immediately."
+    choices: [bayesian, first_to_endpoint, wake_signal]
+    default: bayesian
+    description: "bayesian combines wake evidence and learns from correct_wake_device. wake_signal ranks exact-phrase wake claims by confidence, normalized volume, detection time, then arrival order. Legacy first_to_endpoint grants immediately."
   arbitrate_device_id:
     type: str
     default: ""

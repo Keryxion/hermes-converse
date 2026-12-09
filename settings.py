@@ -10,11 +10,11 @@ import math
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
-from .arbitrate import DEFAULT_WAKE_WINDOW, POLICY_FIRST_TO_ENDPOINT, POLICY_WAKE_SIGNAL
+from .arbitrate import DEFAULT_WAKE_WINDOW, POLICY_FIRST_TO_ENDPOINT, POLICY_WAKE_SIGNAL, POLICY_BAYESIAN
 from .speech_detector import DEFAULT_VAD_MODEL
 
 # ── cross-device voice arbitration ────────────────────────────────────────────────────────
-DEFAULT_ARBITRATE_POLICY = POLICY_WAKE_SIGNAL
+DEFAULT_ARBITRATE_POLICY = POLICY_BAYESIAN
 DEFAULT_ARBITRATE_DEVICE_ID = None  # ''/None = auto-generate from socket
 DEFAULT_ARBITRATE_ENABLED = False
 # How long a countdown alarm rings if nobody ends it; sent to the device as ring_seconds.
@@ -90,7 +90,7 @@ def _arbitrate_enabled(raw: Any) -> bool:
 def _arbitrate_policy(raw: Any) -> str:
     """Coerce *raw* to a known arbitrate policy, falling back to the default on anything unknown."""
     policy = str(raw or DEFAULT_ARBITRATE_POLICY).strip()
-    if policy not in (POLICY_FIRST_TO_ENDPOINT, POLICY_WAKE_SIGNAL):
+    if policy not in (POLICY_FIRST_TO_ENDPOINT, POLICY_WAKE_SIGNAL, POLICY_BAYESIAN):
         return DEFAULT_ARBITRATE_POLICY
     return policy
 
