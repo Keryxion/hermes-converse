@@ -508,15 +508,30 @@ def test_cleanup_removes_abandoned_turn_log_copies(tmp_path, monkeypatch):
 def test_cleanup_waits_for_live_turn_log_compaction(tmp_path, monkeypatch):
     configure(monkeypatch, tmp_path)
     monkeypatch.setattr(recording, 'TURN_LOG_MAX_BYTES', 512)
+    recording.ROOT.mkdir(parents=True)
+    expired = recording.ROOT / 'input-expired.wav'
+    expired.write_bytes(b'')
+    os.utime(expired, (0, 0))
     rename, cleanup, seen = os.rename, threading.Thread(target=recording._cleanup), []
+    lock, waiting = threading.Lock(), threading.Event()
+
+    class IndexLock:
+        def __enter__(self):
+            if threading.current_thread() is cleanup:
+                waiting.set()
+            lock.acquire()
+
+        def __exit__(self, *exc):
+            lock.release()
 
     def publish(source, target, **kwargs):
-        # The compactor's copy is complete but not yet renamed: cleanup must leave it alone.
+        # The compactor's copy is complete but not yet renamed: cleanup must leave it alone,
+        # having finished the other retention before it waits for the index lock.
         cleanup.start()
-        cleanup.join(.2)
-        seen.append(cleanup.is_alive() and (recording.ROOT / source).exists())
+        seen.append(waiting.wait(5) and not expired.exists() and (recording.ROOT / source).exists())
         rename(source, target, **kwargs)
 
+    monkeypatch.setattr(recording, '_turn_log_lock', IndexLock())
     monkeypatch.setattr(recording.os, 'rename', publish)
     rows = [{'event': 'turn', 'turn_id': str(index), 'reply': 'x' * 100} for index in range(6)]
     assert all(recording.append_turn_log(row) for row in rows)

@@ -120,16 +120,21 @@ def _prune_staging():
                 os.close(fd)
 
 
+def _prune_recordings():
+    with _locked_directory() as directory:
+        _prune(directory)
+        _prune_staging()
+
+
 def _cleanup():
-    try:
-        _prune_turn_log_copies()
-        with _locked_directory() as directory:
-            _prune(directory)
-            _prune_staging()
-    except (FileNotFoundError, BlockingIOError):
-        pass
-    except OSError:
-        log.warning('diagnostic retention cleanup failed', exc_info=True)
+    # Turn log copies go last: waiting for the index lock must not delay other retention.
+    for prune in (_prune_recordings, _prune_turn_log_copies):
+        try:
+            prune()
+        except (FileNotFoundError, BlockingIOError):
+            pass
+        except OSError:
+            log.warning('diagnostic retention cleanup failed', exc_info=True)
 
 
 async def maintenance(app):
