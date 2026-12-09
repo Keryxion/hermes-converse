@@ -125,6 +125,7 @@ def _cleanup():
         with _locked_directory() as directory:
             _prune(directory)
             _prune_staging()
+            _prune_turn_log_temps(directory)
     except (FileNotFoundError, BlockingIOError):
         pass
     except OSError:
@@ -848,6 +849,27 @@ TURN_LOG_MAX_BYTES = 16 * 1024 * 1024
 _turn_log_lock = threading.Lock()
 
 
+def _prune_turn_log_temps(directory):
+    # The caller holds the directory lock, also used while creating a writer's lease.
+    for name in os.listdir(directory):
+        if not re.fullmatch(r'turns-[a-f0-9]{32}\.tmp', name):
+            continue
+        fd = None
+        try:
+            if not stat.S_ISREG(os.stat(name, dir_fd=directory, follow_symlinks=False).st_mode):
+                continue
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                continue
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.unlink(name, dir_fd=directory)
+        except (FileNotFoundError, BlockingIOError):
+            pass
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+
 def _turn_log_has_space(directory, size):
     space = os.fstatvfs(directory)
     allocation = math.ceil(size / space.f_frsize) * space.f_frsize
@@ -886,10 +908,20 @@ def _compact_turn_log(directory):
         tail = window[min(cut, newest):]
         if not _turn_log_has_space(directory, len(tail)):
             return False
-        with _open_private(directory, name, 'wb') as target:
+        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            target = _open_private(directory, name, 'wb')
+            try:
+                fcntl.flock(target.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BaseException:
+                target.close()
+                raise
+        finally:
+            fcntl.flock(directory, fcntl.LOCK_UN)
+        with target:
             if target.write(tail) != len(tail):
                 raise OSError('incomplete turn log compaction')
-        os.rename(name, 'turns.jsonl', src_dir_fd=directory, dst_dir_fd=directory)
+            os.rename(name, 'turns.jsonl', src_dir_fd=directory, dst_dir_fd=directory)
         return True
     finally:
         with suppress(OSError):

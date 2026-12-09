@@ -509,3 +509,50 @@ async def test_preroll_trimming_keeps_split_packet_samples_aligned(tmp_path, mon
     rows = [__import__('json').loads(line) for line in next(recording.ROOT.glob('*.jsonl')).read_text().splitlines()]
     audio = [row for row in rows if row.get('event') == 'audio' and row.get('direction') == 'input']
     assert audio[0]['input_start_sample'] == first_sample
+
+
+def test_cleanup_reclaims_abandoned_index_temps_but_keeps_live_writer(tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    recording.ROOT.mkdir()
+    abandoned = recording.ROOT / ('turns-' + 'a' * 32 + '.tmp')
+    active = recording.ROOT / ('turns-' + 'b' * 32 + '.tmp')
+    canonical = recording.ROOT / 'turns.jsonl'
+    unrelated = recording.ROOT / 'turns-other.tmp'
+    symlink = recording.ROOT / ('turns-' + 'c' * 32 + '.tmp')
+    for path in (abandoned, active, canonical, unrelated):
+        path.write_bytes(b'synthetic transcript')
+    symlink.symlink_to(canonical)
+    with active.open('rb') as lease:
+        fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        recording._cleanup()
+        assert not abandoned.exists()
+        assert active.exists()
+        assert canonical.exists() and unrelated.exists() and symlink.is_symlink()
+    recording._cleanup()
+    assert not active.exists()
+    assert canonical.read_bytes() == b'synthetic transcript'
+
+
+def test_compaction_protects_temp_during_creation_and_until_publish(tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    recording.append_turn_log({'event': 'turn', 'text': 'synthetic'})
+    open_private = recording._open_private
+    rename = recording.os.rename
+    observed = []
+    def create(directory, name, mode):
+        handle = open_private(directory, name, mode)
+        recording._cleanup()  # Directory lease protects the gap before the file lease.
+        assert (recording.ROOT / name).exists()
+        observed.append('created')
+        return handle
+    def publish(name, *args, **kwargs):
+        recording._cleanup()  # File lease protects the completed temporary copy.
+        assert (recording.ROOT / name).exists()
+        observed.append('published')
+        return rename(name, *args, **kwargs)
+    monkeypatch.setattr(recording, '_open_private', create)
+    monkeypatch.setattr(recording.os, 'rename', publish)
+    with recording._locked_directory(lock=False) as directory:
+        assert recording._compact_turn_log(directory)
+    assert observed == ['created', 'published']
+    assert not list(recording.ROOT.glob('turns-*.tmp'))

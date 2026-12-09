@@ -609,6 +609,7 @@ def test_partial_compaction_keeps_original_log(tmp_path, monkeypatch):
         def __enter__(self): return self
         def __exit__(self, *args): self.handle.close()
         def write(self, data): return self.handle.write(data[:3])
+        def fileno(self): return self.handle.fileno()
     monkeypatch.setattr(recording, '_open_private', lambda *args: Partial(open_private(*args)))
     assert recording.append_turn_log(second)  # The primary append committed despite retention failure.
     path = recording.ROOT / 'turns.jsonl'
