@@ -853,28 +853,33 @@ def append_turn_log(row):
         fd = os.open('turns.jsonl', os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW,
                      0o600, dir_fd=directory)
         with os.fdopen(fd, 'ab', buffering=0) as log_file:
+            original_end = log_file.seek(0, os.SEEK_END)
             data = (json.dumps(row) + '\n').encode()
-            if log_file.write(data) != len(data):
-                raise OSError('incomplete turn log write')
-            oversized = os.fstat(log_file.fileno()).st_size > TURN_LOG_MAX_BYTES
-        name = None
-        try:
-            if oversized:
-                fd = os.open('turns.jsonl', os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
-                with os.fdopen(fd, 'rb') as source:
-                    source.seek(max(0, os.fstat(source.fileno()).st_size - TURN_LOG_MAX_BYTES // 2))
-                    source.readline()  # discard a partial first line
-                    tail = source.read()
-                name = 'turns-' + uuid.uuid4().hex + '.tmp'
-                with _open_private(directory, name, 'wb') as target:
-                    target.write(tail)
-                os.rename(name, 'turns.jsonl', src_dir_fd=directory, dst_dir_fd=directory)
-        except OSError:
-            log.warning('turn log compaction failed after append', exc_info=True)
-        finally:
-            if name is not None:
-                with suppress(OSError):
-                    os.unlink(name, dir_fd=directory)
+            try:
+                if log_file.write(data) != len(data):
+                    raise OSError('incomplete turn log write')
+            except BaseException:
+                log_file.truncate(original_end)
+                raise
+            name = None
+            try:
+                if os.fstat(log_file.fileno()).st_size > TURN_LOG_MAX_BYTES:
+                    fd = os.open('turns.jsonl', os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+                    with os.fdopen(fd, 'rb') as source:
+                        source.seek(max(0, os.fstat(source.fileno()).st_size - TURN_LOG_MAX_BYTES // 2))
+                        source.readline()  # discard a partial first line
+                        tail = source.read()
+                    name = 'turns-' + uuid.uuid4().hex + '.tmp'
+                    with _open_private(directory, name, 'wb') as target:
+                        if target.write(tail) != len(tail):
+                            raise OSError('incomplete turn log compaction')
+                    os.rename(name, 'turns.jsonl', src_dir_fd=directory, dst_dir_fd=directory)
+            except OSError:
+                log.warning('turn log compaction failed after append', exc_info=True)
+            finally:
+                if name is not None:
+                    with suppress(OSError):
+                        os.unlink(name, dir_fd=directory)
     return True
 
 
@@ -1096,7 +1101,9 @@ class ServerRecording:
         if not wait_for_samples:
             return
         while self._preservations:
-            await asyncio.gather(*tuple(self._preservations), return_exceptions=True)
+            pending = tuple(self._preservations)
+            await asyncio.gather(*pending, return_exceptions=True)
+            self._preservations.difference_update(pending)
 
 
 def record_for_sessions(session_ids, frame):

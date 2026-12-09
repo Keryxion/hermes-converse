@@ -540,3 +540,186 @@ async def test_marker_ack_and_preservation_do_not_wait_for_source_mirror(den, tm
         den.session.stop()
         recorder.close()
         await recorder.wait_closed()
+
+
+@pytest.mark.parametrize('failure', ['short', 'error'])
+def test_partial_turn_log_append_rolls_back_before_retry(tmp_path, monkeypatch, failure):
+    configure(monkeypatch, tmp_path)
+    first, second = {'event': 'turn', 'turn_id': 'first'}, {'event': 'false_wake', 'capture_id': 'a' * 32}
+    assert recording.append_turn_log(first)
+    path = recording.ROOT / 'turns.jsonl'
+    original = path.read_bytes()
+    fdopen = recording.os.fdopen
+    class Partial:
+        def __init__(self, handle): self.handle = handle
+        def __enter__(self): return self
+        def __exit__(self, *args): self.handle.close()
+        def __getattr__(self, name): return getattr(self.handle, name)
+        def write(self, data):
+            count = self.handle.write(data[:7])
+            if failure == 'error':
+                raise OSError('synthetic write failure after prefix')
+            return count
+    with monkeypatch.context() as patch:
+        patch.setattr(recording.os, 'fdopen', lambda fd, mode, **kw:
+                      Partial(fdopen(fd, mode, **kw)) if mode == 'ab' else fdopen(fd, mode, **kw))
+        with pytest.raises(OSError):
+            recording.append_turn_log(second)
+    assert path.read_bytes() == original
+    assert recording.append_turn_log(second)
+    assert [json.loads(line) for line in path.read_text().splitlines()] == [first, second]
+
+
+def test_post_commit_size_failure_does_not_reject_marker(tmp_path, monkeypatch):
+    import stat
+    configure(monkeypatch, tmp_path)
+    fstat = recording.os.fstat
+    def fail_regular_file(fd):
+        info = fstat(fd)
+        if stat.S_ISREG(info.st_mode):
+            raise OSError('synthetic post-commit stat failure')
+        return info
+    row = {'event': 'false_wake', 'capture_id': 'a' * 32}
+    with monkeypatch.context() as patch:
+        patch.setattr(recording.os, 'fstat', fail_regular_file)
+        assert recording.append_turn_log(row)
+    assert json.loads((recording.ROOT / 'turns.jsonl').read_text()) == row
+
+
+def test_partial_compaction_keeps_original_log(tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    first, second = {'event': 'turn', 'turn_id': 'first', 'transcript': 'x' * 160}, {'event': 'turn', 'turn_id': 'second'}
+    assert recording.append_turn_log(first)
+    monkeypatch.setattr(recording, 'TURN_LOG_MAX_BYTES', 128)
+    open_private = recording._open_private
+    class Partial:
+        def __init__(self, handle): self.handle = handle
+        def __enter__(self): return self
+        def __exit__(self, *args): self.handle.close()
+        def write(self, data): return self.handle.write(data[:3])
+    monkeypatch.setattr(recording, '_open_private', lambda *args: Partial(open_private(*args)))
+    assert recording.append_turn_log(second)  # The primary append committed despite retention failure.
+    path = recording.ROOT / 'turns.jsonl'
+    assert [json.loads(line) for line in path.read_text().splitlines()] == [first, second]
+    assert not list(recording.ROOT.glob('turns-*.tmp'))
+
+
+@pytest.mark.parametrize('new_wake', [False, True])
+async def test_older_utterance_cannot_take_newer_wake_ownership(den, new_wake):
+    import threading
+    session = den.session
+    wake(session, 'wake-A')
+    session.start()
+    try:
+        session.feed_audio(np.concatenate([pcm_block(level) for level in SPEECH + [60] * 200]).tobytes(), lambda pcm: None)
+        async with asyncio.timeout(5):
+            while session.transcripts.empty():
+                await asyncio.sleep(.01)
+        utterance = session.transcripts.get_nowait()
+        assert session.take_origin(utterance) == ('wake-A', 'wake')
+        if new_wake:
+            wake(session, 'wake-B')
+        session.reserve_turn('turn-A', threading.Event(), utterance)
+        session.begin_turn('turn-A')  # The driver binds it again when generation begins.
+        assert session.end_exchange('turn-A') is (not new_wake)
+        if new_wake:
+            assert session._wake_report_deadline is None
+            assert session._wake_standby_sample_end is None
+            assert session._claim_id == 'wake-B'
+        else:
+            assert session._wake_report_deadline is not None
+    finally:
+        session.stop()
+
+
+@pytest.mark.parametrize('released', [False, True])
+async def test_review_question_on_released_turn_returns_busy(den, tmp_path, monkeypatch, released):
+    configure(monkeypatch, tmp_path)
+    recorder = recording.ServerRecording(den.session)
+    den.session._active_turn_id = 'requester'
+    den.turn.barged = not released
+    den.turn.released = asyncio.Event()
+    if released:
+        den.turn.released.set()
+    den.turn.on_delta = lambda text: None  # GatewayTurns.release() discards this callback.
+    before = den.session.playback_until
+    den.session.start()
+    try:
+        async with asyncio.timeout(1):
+            result = json.loads(await make_handlers(den.hub)['request_review']({}))
+        assert result['result'] == 'busy'
+        assert den.session.answer_hook is None and den.session.playback_until == before
+        assert not (recording.ROOT / 'turns.jsonl').exists()
+    finally:
+        den.session.stop()
+        recorder.close()
+        await recorder.wait_closed()
+
+
+@pytest.mark.parametrize('replacement', ['turn', 'wake'])
+async def test_false_wake_effects_stay_with_original_requester(den, tmp_path, monkeypatch, replacement):
+    import threading
+    configure(monkeypatch, tmp_path)
+    recorder = recording.ServerRecording(den.session)
+    session = den.session
+    session._wake_capture = {'capture_id': 'a' * 32, 'claim_id': 'wake-A', 'wake_word': 'Arya'}
+    session._wake_claim_id = 'wake-A'
+    session.begin_turn('reporter')
+    entered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    append = recording.append_turn_log
+    def paused(row):
+        loop.call_soon_threadsafe(entered.set)
+        if not release.wait(5):
+            raise TimeoutError('test did not release append')
+        return append(row)
+    monkeypatch.setattr(recording, 'append_turn_log', paused)
+    unmutes = []
+    monkeypatch.setattr(session, 'unmute', lambda: unmutes.append(True))
+    successor = SimpleNamespace(started=True, outcome=None, stopped=False, exclusive=False, standby=False)
+    task = asyncio.create_task(den.report(reason='old activation'))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        if replacement == 'turn':
+            den.hub.gateway._turns['den'] = successor
+            session.begin_turn('successor')
+        else:
+            wake(session, 'wake-B')
+        release.set()
+        assert await asyncio.wait_for(task, 2) == 'ok'
+        assert not den.turn.exclusive and not den.turn.standby
+        assert not successor.exclusive and not successor.standby
+        assert unmutes == []
+        rows = [json.loads(line) for line in (recording.ROOT / 'turns.jsonl').read_text().splitlines()]
+        assert len(rows) == 1 and rows[0]['claim_id'] == 'wake-A'
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        recorder.close()
+        await recorder.wait_closed()
+
+
+async def test_review_question_can_use_reattached_followup_callback(den, tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    recorder = recording.ServerRecording(den.session)
+    den.session._active_turn_id = 'followup'
+    den.turn.released = asyncio.Event()
+    den.turn.released.set()
+    den.turn.barged = False
+    den.turn.after = SimpleNamespace()  # GatewayTurns reattached this run's output to a follow-up.
+    questions = []
+    def deliver(text):
+        questions.append(str(text))
+        den.session.answer_hook('the last reply')
+    den.turn.on_delta = deliver
+    den.session.start()
+    try:
+        result = json.loads(await make_handlers(den.hub)['request_review']({}))
+        assert result['result'] == 'ok'
+        assert questions == ['What should I look at?\n']
+        rows = [json.loads(line) for line in (recording.ROOT / 'turns.jsonl').read_text().splitlines()]
+        assert rows[-1]['reason'] == 'the last reply'
+    finally:
+        den.session.stop()
+        recorder.close()
+        await recorder.wait_closed()

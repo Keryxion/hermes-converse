@@ -257,7 +257,9 @@ class Relay:
 
     async def wait_recordings(self):
         while self._recording_tasks:
-            await asyncio.gather(*tuple(self._recording_tasks), return_exceptions=True)
+            pending = tuple(self._recording_tasks)
+            await asyncio.gather(*pending, return_exceptions=True)
+            self._recording_tasks.difference_update(pending)
 
     async def send_bytes(self, data: bytes) -> None:
         ws = self.ws

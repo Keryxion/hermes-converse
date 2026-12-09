@@ -496,6 +496,7 @@ class ConverseSession:
         self._state_lock = threading.RLock()
         self._diagnostic_disarmed = False
         self._diagnostic_recordings = set()
+        self._wake_claim_id: Optional[str] = None
         self._wake_word: Optional[str] = None  # of the latest granted claim
         self._wake_capture: Optional[dict] = None  # the latest capture a wake opened
         self._wake_report_deadline: Optional[float] = None
@@ -796,6 +797,7 @@ class ConverseSession:
         self._mic = None  # a new activation is the person's, whatever the last turn asked for
         self._wake_pending = True
         if claim_id is not None and claim_id == self._claim_id:
+            self._wake_claim_id = claim_id
             self._wake_capture = None
             self._wake_report_deadline = None
             self._exchange_turn_id = None
@@ -964,6 +966,7 @@ class ConverseSession:
                 recorder = PhaseRecorder(input_rate=self._input_rate, session_mode=self._quiet_interval > 0,
                                          **{"session.id": self.session_id, "input.continuation": busy,
                                             "input.gain_db": round(self._level.gain_db, 1)})
+                recorder.exchange_claim = self._wake_claim_id
                 recorder.origin = (self._claim_id, "wake" if self._claim_granted and not self._claim_used else "speech")
                 self._start_capture_diagnostic(recorder, wake)
                 if wake:
@@ -1134,7 +1137,9 @@ class ConverseSession:
         if self._active_turn_id != turn_id or not self._turn_active.is_set():
             self._generation += 1
         self._active_turn_id = turn_id
-        self._exchange_turn_id = turn_id
+        captured = getattr(self._active_utterance, "recorder", None)
+        if captured is None or getattr(captured, "exchange_claim", self._wake_claim_id) == self._wake_claim_id:
+            self._exchange_turn_id = turn_id
         self._tts_stop = tts_stop
         self._interrupt_callback = on_interrupt
         self._turn_active.set()

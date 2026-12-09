@@ -158,6 +158,12 @@ def make_handlers(hub: Any) -> dict[str, Callable[..., Any]]:
         adapter = hub.gateway
         return adapter._server_turns.get(attachment.conversation_id) if adapter is not None else None
 
+    def voice_turn_available(turn):
+        released = getattr(turn, 'released', None)
+        unavailable = released is not None and released.is_set() and getattr(turn, 'after', None) is None
+        return (turn.started and turn.outcome is None and not turn.stopped
+                and not getattr(turn, 'barged', False) and not unavailable)
+
     def speak_this(args: dict, **kw: Any) -> str:
         error, attachment = device()
         if attachment is None:
@@ -211,13 +217,28 @@ def make_handlers(hub: Any) -> dict[str, Callable[..., Any]]:
         error, attachment = device()
         if attachment is None:
             return _result(error)
+        session = attachment.session
+        voice_turn = turn_of(attachment)
+        server_turn = server_turn_of(attachment)
+        with session._state_lock:
+            turn_id, claim_id = session._active_turn_id, session._wake_claim_id
         reason = args.get("reason")
-        result = await attachment.session.report_false_wake(
+        result = await session.report_false_wake(
             attachment.conversation_id, reason if isinstance(reason, str) else "")
         if result != "ok":
             return _result(result)
-        speak_this({"text": ""})  # nothing is spoken over the sample
-        return standby({})
+        with session._state_lock:
+            if (hub.attachment(attachment.conversation_id) is not attachment
+                    or session._active_turn_id != turn_id or session._wake_claim_id != claim_id
+                    or turn_of(attachment) is not voice_turn or server_turn_of(attachment) is not server_turn):
+                return _result("ok")  # The marker committed; its requester no longer owns the exchange.
+            if server_turn is not None:
+                server_turn.speak("")
+                server_turn.standby = True
+            elif voice_turn is not None and voice_turn_available(voice_turn):
+                voice_turn.exclusive = voice_turn.standby = True
+                session.unmute()
+        return _result("ok")
 
     def no_barge_in(args: dict, **kw: Any) -> str:
         error, attachment = device()
@@ -257,6 +278,8 @@ def make_handlers(hub: Any) -> dict[str, Callable[..., Any]]:
                 try:
                     turn = turn_of(attachment)
                     if turn is not None:
+                        if not voice_turn_available(turn):
+                            return "busy", ""
                         session.playback_until = float('inf')
                         turn.on_delta(Aside("What should I look at?\n"))
                         accepted = True

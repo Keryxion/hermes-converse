@@ -48,7 +48,9 @@ until another wake is granted or 30 seconds after the exchange ends, whichever c
 The client's existing `state: standby` report ends a quiet exchange; quiet ticks only report
 elapsed received silence. Standby applies only to its matching exchange and preserves the
 claim on committed and captured speech until its turn starts, keeping the original standby
-deadline. Later manual speech stays unlinked. Server sign-off is bound to its requesting turn
+deadline. A captured utterance also retains its activation identity, so starting an older turn
+after another wake is granted cannot take ownership of the newer exchange. Later manual
+speech stays unlinked. Server sign-off is bound to its requesting turn
 so an older turn cannot end a newer wake or discard its queued speech.
 Explicit sign-off still ends the exchange. A successful false-wake
 report suppresses the spoken reply and requests standby, so the device goes quiet and stops
@@ -58,7 +60,8 @@ Say “please review this” to append a review marker. `request_review` asks �
 when no reason was given inline, stores the answer as the reason, and saves an empty reason if
 there is no answer within 20 seconds. If the question cannot be queued, the tool returns
 `busy` without waiting or writing an empty-reason marker; the answer hook and playback guard
-are restored. A review request does not request standby or stop listening.
+are restored. A released or interrupted turn whose question cannot reach the device also
+returns `busy`. A review request does not request standby or stop listening.
 
 `turns.jsonl` is the append-only index of completed turns and report markers. Each turn line
 includes its session, conversation and device, timestamps, transcript, reply text, recording name, capture/turn
@@ -67,7 +70,9 @@ all source sets for a split reply. Completion records the full normalized reply 
 including buffered and detached text. A turn finishing while detached writes its summary after
 the old recorder drains; no audio files are opened or captured while detached.
 Markers identify the target capture and reporting turn.
-At 16 MiB the index is compacted atomically to its newest complete lines (about 8 MiB).
+A failed or partial append is rolled back under the index lock before retry. Once appended,
+a size-check failure cannot reject the marker. At 16 MiB the index is compacted atomically to
+its newest complete lines (about 8 MiB); a short compaction write keeps the original log.
 The turn log has no age-based expiry: its transcript and reply copies can outlive seven days
 even when no clips have been exported.
 The source recordings still follow ordinary retention; review markers do not retain audio.
@@ -91,7 +96,9 @@ maintenance also remove abandoned staging folders, skipping live builds by their
 and retaining published negative samples. Reporting tools return success only after the marker
 is appended to `turns.jsonl`; a later source-timeline mirror or compaction failure cannot
 undo that commit or prevent preservation from starting. A rejected primary append can be
-retried and does not request standby. Temporary root-lock contention during staging creation
+retried and does not request standby. Successful false-wake silence and standby stay bound
+to the original requesting turn; if it is replaced during the acknowledgement wait, the
+committed marker remains valid and the successor receives no effects. Temporary root-lock contention during staging creation
 retries asynchronously for up to five seconds, checking mute and free space on every attempt.
 
 Review requests remain marker-only. The debugger's **Export audio** selects about the preceding
