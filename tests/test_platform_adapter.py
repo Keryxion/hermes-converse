@@ -59,7 +59,7 @@ async def test_connect_links_the_hub_and_disconnect_unlinks(rig):
 
 
 async def test_hermes_auto_tts_does_not_apply_to_converse_chats(rig):
-    # voice.auto_tts ("Read replies aloud") and /voice on would otherwise send an MP3 this
+    # voice.auto_tts ("Read replies aloud") would otherwise send an MP3 this
     # adapter cannot deliver, and the device would hear the failure notice instead.
     rig.adapter._auto_tts_default = True
     rig.adapter._auto_tts_enabled_chats.add("den")
