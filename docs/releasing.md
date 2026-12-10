@@ -59,9 +59,11 @@ refuses a pinned one without an explicit `--ref`:
 hermes plugins install Keryxion/hermes-converse --force --ref <newer SHA>
 ```
 
-which replaces the plugin's code and carries the user's own files across
+which replaces the plugin's code and carries the user's own untracked files across
 (`"install --force --ref is the documented way to move a pin, so a reinstall of the same source is
-an update: it replaces the plugin's code, never the user's state."`).
+an update: it replaces the plugin's code, never the user's state."`). Edits to tracked plugin files
+are the exception: the installer stashes them under `plugins-backup/<plugin>-<old sha>` instead of
+carrying them into the new checkout, and tells you to re-apply them by hand.
 
 ## Cutting a version
 
@@ -77,9 +79,12 @@ an update: it replaces the plugin's code, never the user's state."`).
    (`.crow/arya-test.yaml`, `Keryxion/arya-test` against penny) runs only on a deployment, so a plain
    `main` commit has usually never seen it — check
    `gh api "repos/Keryxion/hermes-converse/deployments?environment=penny"` for the commit before you
-   claim a version is validated. Prefer a commit the live suite has actually run green against. When
-   there is none, cut the tag anyway rather than leave `/start/` tracking `main`, but say in the
-   changelog entry which suites did and did not run — that is what v0.1.0 does.
+   claim a version is validated. A deployment record only proves the deploy happened: the suite's
+   own result is the Crow pipeline run of `.crow/arya-test.yaml` for that commit, and the report the
+   suite posts as a comment on the deployed pull request. Prefer a commit the live suite has
+   actually run green against. When there is none, cut the tag anyway rather than leave `/start/`
+   tracking `main`, but say in the changelog entry which suites did and did not run — that is what
+   v0.1.0 does.
 3. Tag and release that commit:
 
    ```bash
@@ -98,5 +103,5 @@ an update: it replaces the plugin's code, never the user's state."`).
    `Keryxion/keryxion.dev`, `site/start/index.html`), and the `CHANGELOG.md` entry — record the
    tagged SHA and which suites ran against it (step 2's Test run, and the live suite only if it
    actually ran). On the site the merge is the publication.
-5. Check that the `requires_hermes` floor quoted on `/start/` still matches `plugin.yaml` at the new
-   tag.
+5. Check that the `requires_hermes` floor quoted on `/start/` and in `README.md`'s Requirements
+   paragraph both still match `plugin.yaml` at the new tag.
