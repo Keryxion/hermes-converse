@@ -1,5 +1,7 @@
 # hermes-converse
 
+![Converse: give your agent a voice](docs/banner.png)
+
 Server-owned realtime voice for [Hermes Agent](https://github.com/NousResearch/hermes-agent), as a
 plugin. It adds `GET /v1/audio/converse` to the Hermes API server: a client streams microphone PCM
 up one WebSocket and the server does the rest — voice activity detection, endpointing, speech to

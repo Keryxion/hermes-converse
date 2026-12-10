@@ -5,16 +5,16 @@ manifest_version: 2
 api_version: 1
 kind: standalone
 description: >-
-  Off-device realtime voice: GET /v1/audio/converse on the API server. A client streams
-  microphone PCM16 up one WebSocket; the plugin owns VAD, endpointing, STT, the agent turn
-  (a gateway session on the plugin's converse platform, so the session, tools, scheduling
-  and approvals stay Hermes's) and per-sentence streaming TTS back down the same socket,
-  with barge-in. Built for an ESP32 or a browser that has a microphone and a speaker and
-  nothing else.
+  Give your Hermes agent a voice. Talk to it hands-free from an ESP32 speaker, an Echo, a phone,
+  a Mac or a browser tab, with wake words, barge-in and replies spoken sentence by sentence as they
+  stream. One WebSocket (GET /v1/audio/converse) carries microphone audio up and speech back
+  down; the plugin owns VAD, endpointing, STT, the agent turn and streaming TTS, and every
+  conversation is an ordinary gateway session, so tools, memory, scheduling and approvals stay
+  Hermes's.
 author: "Darrell (@DTTerastar)"
 license: MIT
 homepage: https://github.com/Keryxion/hermes-converse
-tags: [voice, api_server, realtime, websocket, esp32]
+tags: [voice, api_server, realtime, websocket, esp32, wake-word, tts, stt]
 requires_hermes: ">=0.21.6"
 # ONNX Runtime supports default Silero VAD and optional Smart Turn endpointing.
 python_dependencies:
