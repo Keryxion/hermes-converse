@@ -58,6 +58,15 @@ async def test_connect_links_the_hub_and_disconnect_unlinks(rig):
     assert rig.hub.gateway is None
 
 
+async def test_hermes_auto_tts_does_not_apply_to_converse_chats(rig):
+    # voice.auto_tts ("Read replies aloud") would otherwise send an MP3 this
+    # adapter cannot deliver, and the device would hear the failure notice instead.
+    rig.adapter._auto_tts_default = True
+    rig.adapter._auto_tts_enabled_chats.add("den")
+    assert rig.adapter._should_auto_tts_for_chat("den") is False
+    assert rig.adapter._should_auto_tts_for_chat("kitchen") is False
+
+
 async def test_streamed_reply_is_spoken_once_and_final_is_the_result(rig):
     turns, key = await _turns(rig)
     seen = {}

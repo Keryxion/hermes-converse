@@ -141,6 +141,12 @@ class ConverseAdapter(BasePlatformAdapter):
     async def send_typing(self, chat_id: str, metadata=None) -> None:
         return None  # the socket's own ``thinking`` frames report progress
 
+    def _should_auto_tts_for_chat(self, chat_id: str) -> bool:
+        # The device speaks every reply itself. Hermes's ``voice.auto_tts`` would synthesize a second
+        # copy as an attachment this adapter cannot send, and the device would hear
+        # "Couldn't deliver the audio attachment" instead.
+        return False
+
     def set_message_handler(self, handler) -> None:
         @wraps(handler)
         async def handle(event):
