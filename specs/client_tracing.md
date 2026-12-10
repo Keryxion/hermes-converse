@@ -44,14 +44,23 @@ Late or mismatched decisions do not change the outcome.
 
 ## Export and privacy
 
-The connected Converse server supplies its collector destination through the
-existing authenticated connection. Clients use authenticated TLS to that collector;
-credentials never appear in URLs, traces or diagnostic reports. If discovery or
-export fails, keep only bounded local diagnostics and retry without blocking voice;
-never fall back to an unauthenticated or unrelated collector. Export is asynchronous
-and bounded; drop telemetry when the queue is full. Tracing never delays audio or
-wake decisions. Never export audio, transcripts, reply text, credentials or hardware
-identifiers. Device labels, session and turn IDs, timing and state are sensitive
+`ready` carries `"trace_export":"/v1/audio/converse/traces"` while the server [relays client
+traces](server_tracing.md#client-export): a path at the socket's origin, `https` for `wss`. Without
+it export is `disabled`. `POST` each batch there as uncompressed OTLP/HTTP JSON of at most 256 KiB
+and 512 spans, with `Authorization: Bearer` and the connection's key, never in the URL:
+
+| Answer | Meaning |
+|---|---|
+| `200` | Accepted. A body of `{"partialSuccess":{"rejectedSpans":2}}` instead of `{}` is `partial_acceptance`; do not resend. |
+| `401` | `authentication`; reconnecting supplies the path again. |
+| `429` or `503` | Retry the batch no sooner than `Retry-After` seconds. |
+| Anything else | `http_rejection`; drop the batch. |
+
+If discovery or export fails, keep only bounded local diagnostics and retry without blocking voice;
+never fall back to an unauthenticated or unrelated collector. Export is asynchronous and bounded;
+drop telemetry when the queue is full. Tracing never delays audio or wake decisions. Never export
+audio, transcripts, reply text, credentials or hardware identifiers; keep credentials out of URLs,
+traces and diagnostic reports. Device labels, session and turn IDs, timing and state are sensitive
 metadata; limit collector access and retention to operational diagnostics.
 
 ## Export diagnostics
