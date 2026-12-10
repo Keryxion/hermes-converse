@@ -47,11 +47,11 @@ _ATTRIBUTE_KEYS = frozenset({
 })
 
 
-def _monitoring_provider() -> Any:
-    """Reuse the host's explicit OTLP opt-in without depending on its private provider.
+def monitoring_otlp() -> Optional[tuple[str, dict[str, str]]]:
+    """The host's opted-in OTLP destination as ``(endpoint, headers)``, or None when there is none.
 
-    Imports stay lazy and never install packages or write configuration. Exporter secrets
-    come from the same headers_env mapping as Hermes monitoring, and are never logged.
+    Exporter secrets come from the same headers_env mapping as Hermes monitoring, and are never
+    logged. Reads configuration from disk: call it off the event loop.
     """
     from hermes_cli.config import load_config_readonly
     config = load_config_readonly()
@@ -60,7 +60,19 @@ def _monitoring_provider() -> Any:
         return None
     headers = {str(name): os.environ[env] for name, env in (otlp.get("headers_env") or {}).items()
                if isinstance(env, str) and os.environ.get(env)}
-    key = (str(otlp["endpoint"]), tuple(sorted(headers.items())))
+    return str(otlp["endpoint"]), headers
+
+
+def _monitoring_provider() -> Any:
+    """Reuse the host's explicit OTLP opt-in without depending on its private provider.
+
+    Imports stay lazy and never install packages or write configuration.
+    """
+    destination = monitoring_otlp()
+    if destination is None:
+        return None
+    key = (destination[0], tuple(sorted(destination[1].items())))
+    headers = destination[1]
     with _provider_lock:
         if key not in _providers:
             from opentelemetry.sdk.trace import TracerProvider

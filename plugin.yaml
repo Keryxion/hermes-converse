@@ -84,6 +84,10 @@ config_schema:
     type: float
     default: 5
     description: "Drop a partial capture after this many seconds without incoming audio; 0 disables. Received silence and idle quiet accounting are unaffected."
+  client_trace_export:
+    type: bool
+    default: true
+    description: "Relay client traces to the host's monitoring OTLP collector. Off: clients are not offered an export path."
   approval_choice:
     type: str
     choices: [deny, once, ask]
