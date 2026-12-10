@@ -45,6 +45,7 @@ class ConversationHub:
             if conversation_id in self._attachments:
                 raise ValueError("conversation_in_use")
             item = Attachment(session, conversation_id, assistant_name=assistant_name)
+            session.conversation_id = conversation_id
             self._attachments[conversation_id] = item
             return item
 
@@ -76,6 +77,8 @@ class ConversationHub:
                 expires_at: float, next_action: Optional[str] = None, unheard: bool = False,
                 no_barge_in: bool = False,
                 after_playback: Optional[Callable[[], Awaitable[None]]] = None,
+                on_dequeue: Optional[Callable[[], Optional[bool]]] = None,
+                on_drop: Optional[Callable[[], None]] = None,
                 transient: bool = False, tones: tuple[str, ...] = ()) -> str:
         with self._lock:
             item = self._attachments.get(conversation_id)
@@ -94,9 +97,12 @@ class ConversationHub:
             output = ConversationOutput(text, event_id, next_action=next_action, unheard=unheard,
                                         transient=transient, no_barge_in=no_barge_in, tones=tones)
             output.after_playback = after_playback
+            output.on_drop = on_drop
             def consumed():
                 with self._lock:
                     item.pending -= 1
+                if on_dequeue is not None:
+                    return on_dequeue()
             output.on_dequeue = consumed
             output.expires_at = expires_at
             item.session.transcripts.put(output)
