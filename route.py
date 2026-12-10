@@ -76,6 +76,8 @@ from .loop import (ConversationOutput, ConverseSession, TypedMessage, drive_conv
 from .settings import Settings, load_settings
 from .vad import voice_debug
 from .tracing import ConnectionTrace, emit_span, force_flush
+from .trace_relay import ROUTE_PATH as TRACE_ROUTE_PATH
+from .trace_relay import TraceRelay
 from .wake_words import ENGINES as WAKE_WORD_FORMATS
 from .wake_words import ROUTE_PREFIX as WAKE_ROUTE_PREFIX
 from .wake_words import WakeWordLink, WakeWords, device_wake_words
@@ -143,6 +145,8 @@ class ConverseRoute:
         self.admin = Admin(self._devices, self.hub, base_url_resolver, _model_options)
         from .device_oauth import DeviceOAuth
         self._oauth = oauth or DeviceOAuth()
+        self.traces = TraceRelay(authorized=self._bearer_ok,
+                                 enabled=lambda: self._settings().client_trace_export)
 
     async def _arbitrator_for_settings(self, settings: Settings) -> Optional[Arbitrator]:
         """Lazily create the shared arbitrator when arbitration is enabled."""
@@ -173,6 +177,7 @@ class ConverseRoute:
         app.router.add_get(ROUTE_PATH, self.handle)
         app.router.add_get(ADMIN_ROUTE_PATH, self.admin.handle)
         app.router.add_get(WAKE_ROUTE_PREFIX + "/{slug}/{file}", self.wake_file)
+        app.router.add_post(TRACE_ROUTE_PATH, self.traces.handle)
         app.cleanup_ctx.append(diagnostic.maintenance)
         app.on_startup.append(self.admin.run_purge)
         app.on_cleanup.append(self.admin.close)
@@ -194,14 +199,20 @@ class ConverseRoute:
     def _settings(self) -> Settings:
         return load_settings(self._settings_getter)
 
+    async def _bearer_ok(self, request: web.Request) -> bool:
+        """Whether the request carries a credential a device may connect with: a voice token or
+        the profile API key, as ``Authorization: Bearer``."""
+        scheme, _, key = request.headers.get("Authorization", "").partition(" ")
+        if scheme.lower() != "bearer":
+            return False
+        async with ClientSession(timeout=HTTP_TIMEOUT) as http:
+            return bool(await self._oauth.validate(key.strip()) or
+                        await verify_api_key(self._base_url(), key.strip(), http=http))
+
     async def wake_file(self, request: web.Request) -> web.StreamResponse:
         """``GET /v1/audio/wake/<slug>/<file>``: a cached wake-word model file, for the voice API key."""
-        scheme, _, key = request.headers.get("Authorization", "").partition(" ")
-        async with ClientSession(timeout=HTTP_TIMEOUT) as http:
-            if scheme.lower() != "bearer" or not (
-                    await self._oauth.validate(key.strip()) or
-                    await verify_api_key(self._base_url(), key.strip(), http=http)):
-                raise web.HTTPUnauthorized()
+        if not await self._bearer_ok(request):
+            raise web.HTTPUnauthorized()
         path = await asyncio.to_thread(self._wake_words.file, request.match_info["slug"],
                                        request.match_info["file"])
         if path is None:
@@ -397,6 +408,8 @@ class ConverseRoute:
         }
         if offered is not None:
             ready["wake_word"] = offered
+        if await self.traces.available():
+            ready["trace_export"] = TRACE_ROUTE_PATH
         if audio is not None and audio.encoder is not None:
             ready["input"].update(format="opus", block_ms=20)
             ready["output"].update(format="opus", block_ms=20)

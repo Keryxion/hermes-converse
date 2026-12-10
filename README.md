@@ -224,6 +224,7 @@ plugin settings form):
 | `approval_choice` | `deny` | what a voice turn answers when the agent asks for a command approval |
 | `api_base_url` | `""` | loopback URL of the API server when it cannot be derived from the listener |
 | `arbitrate_enabled` | `false` | enable advisory wake selection for cooperating clients |
+| `client_trace_export` | `true` | relay client traces to the host's monitoring OTLP collector; `false` stops offering clients an export path |
 | `arbitrate_policy` | `wake_signal` | rank wake claims with `wake_signal` |
 | `arbitrate_device_id` | `""` | optional label prefix for server-generated unique socket identifiers |
 | `arbitrate_wake_window_seconds` | `0.75` | how long the arbitrator collects concurrent wake claims for the same wake word before electing the primary device |
@@ -356,6 +357,14 @@ This fallback requires the installed OTLP/HTTP exporter; it never installs depen
 changes the global provider, or writes configuration. It uses `service.name=hermes-gateway`
 and `telemetry.scope=voice`. No plugin-specific collector settings are needed.
 
+**Client traces.** With that monitoring OTLP destination configured, `ready` carries
+`trace_export` and clients post OTLP/HTTP JSON to `POST /v1/audio/converse/traces` with the key
+they connect with ([client tracing](specs/client_tracing.md#export-and-privacy)). The server
+relays bounded span metadata to the collector with the host's own headers, so devices never hold
+the collector's address or credentials ([what is relayed](specs/server_tracing.md#client-export)).
+`client_trace_export: false` turns it off. A global tracer provider alone gives the relay no
+address, so clients are then not offered export.
+
 Capture/STT timestamps survive the handoff from capture to turn and remain children of the right
 turn, even when turns queue. Smart Turn decisions appear as `endpoint.decision` events with
 probabilities, thresholds, and hold/commit reasons. Spans carry only allowlisted metadata
@@ -395,6 +404,7 @@ API-server client.
 | `client_diagnostics.py` | fresh diagnostic requests and responses on one client socket |
 | `named.py` | named-device routing records and public Hermes conversation lookup/continuation |
 | `turn_detector.py`, `tracing.py` | the optional Smart Turn endpointer and host-configured OTEL tracing backend |
+| `trace_relay.py` | client trace export: checks the caller, bounds the batch and relays it to the host's collector |
 
 `speech.py` imports a handful of core helpers that are not yet on Hermes's public plugin API
 (`transcribe_audio`, `resolve_streaming_provider`, `text_to_speech_tool` and the sentence chunker);

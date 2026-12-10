@@ -69,6 +69,8 @@ class Settings:
     arbitrate_device_id: Optional[str] = DEFAULT_ARBITRATE_DEVICE_ID
     arbitrate_wake_window_seconds: float = DEFAULT_ARBITRATE_WAKE_WINDOW_SECONDS
     countdown_ring_timeout_seconds: int = DEFAULT_COUNTDOWN_RING_TIMEOUT_SECONDS
+    # Offer clients the trace export route when the host has a collector (specs/server_tracing.md).
+    client_trace_export: bool = True
 
 
 def _number(raw: Any, default: float) -> float:
@@ -142,4 +144,5 @@ def load_settings(get: Getter) -> Settings:
         countdown_ring_timeout_seconds=_milliseconds(
             get("countdown_ring_timeout_seconds", DEFAULT_COUNTDOWN_RING_TIMEOUT_SECONDS),
             DEFAULT_COUNTDOWN_RING_TIMEOUT_SECONDS),
+        client_trace_export=_arbitrate_enabled(get("client_trace_export", True)),
     )
