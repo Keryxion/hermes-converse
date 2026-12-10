@@ -34,17 +34,34 @@ on Debian/Ubuntu, `brew install opus` on macOS). PCM sessions do not load it.
 
 ## Talk to it
 
-Dial `ws://<host>:<port>/v1/audio/converse` and send one `start` frame first:
+For a new client, use the [OAuth device flow](specs/client.md#sign-in-with-oauth):
+request codes with public `client_id=arya`, show or speak the verification URL and code,
+then poll for a voice access token. The person signs in to the Hermes dashboard and approves on
+its **Voice devices** tab, which also lists and revokes issued credentials. Set
+an HTTPS `dashboard.public_url` so the server can tell clients where that tab is. Linking requires Hermes plugin RPC support and a profile `API_SERVER_KEY`, which the dashboard backend supplies automatically.
+For Arya Web or Capacitor Android, set the plugin's `web_redirect_uri` or `android_redirect_uri`
+to the application's exact HTTPS callback. For Web previews, append each exact callback to
+`web_redirect_uri`, separated by spaces. Android uses its verified App Link. Add each Web
+origin or Capacitor's `https://localhost` to the API server's `cors_origins` allowlist.
+The [browser authorization contract](specs/client.md#sign-in-with-oauth)
+uses the same dashboard sign-in and individually revocable voice credentials.
+
+Tokens survive restarts, need no refresh, and expire after one year without use.
+The OAuth endpoints require HTTPS. A TLS proxy on loopback must preserve `Host` and overwrite
+`X-Forwarded-Proto: https`; forwarding headers from remote peers are not trusted.
+
+Dial `wss://<host>/v1/audio/converse` and send one `start` frame first.
+`<KEY>` is the issued voice token or the existing `API_SERVER_KEY`:
 
 ```json
-{"type": "start", "key": "<API_SERVER_KEY>", "input_rate": 16000, "output_rate": 24000,
+{"type": "start", "key": "<KEY>", "input_rate": 16000, "output_rate": 24000,
  "quiet_interval": 0, "assistant_name": "Arya", "device_name": "Den Echo"}
 ```
 
 A browser client can put the key in the WebSocket subprotocols instead (`hermes-voice-v1` plus
-`hermes-key.<API_SERVER_KEY>`); the server accepts only `hermes-voice-v1` and never echoes the key.
-Either way the key is verified against the API server itself, so your existing key is the only
-secret.
+`hermes-key.<KEY>`); the server accepts only `hermes-voice-v1` and never echoes the key.
+Profile keys are verified by the API server; voice tokens are validated against their
+signature and active credential record. Revocation disconnects that credential's sockets.
 
 `assistant_name` is what you call the assistant. `device_name` is the microphone/speaker label,
 unique within this server/profile. The server opens the Hermes conversation titled
@@ -79,7 +96,7 @@ A non-wake client may stream after `ready`. The server answers:
 | `speaking` + binary frames | the reply as PCM16 at `output_rate` |
 | `interrupted` | you spoke over the reply: stop playing, the turn is cancelled |
 | `error` | the turn failed (the message is spoken-safe text) |
-| `turn_done` | the reply is fully sent; optional `next_action: "standby"` ends the exchange after drain, `"mute"` mutes the device at once |
+| `turn_done` | the reply is fully sent; optional `next_action: "standby"` ends the exchange after drain |
 | `quiet` | session mode: the stream has been silent for another `quiet_interval` seconds |
 | `client_diagnostics` | requests a fresh snapshot of the client's installed version, build, and diagnostic state; reply with the same `request_id` ([contract](specs/client.md#client-diagnostics)) |
 | `set_wake_word` | switch to this wake phrase and its models, then answer `wake_word_set` ([contract](specs/client.md#the-wake-word)) |
@@ -123,7 +140,7 @@ Keep streaming through playback drain, then follow `next_action`. An open socket
 require sending idle ambient audio. See [the client spec](specs/client.md#handling-turn_donenext_action)
 for the full action contract.
 
-Named clients send names and the API key, without a conversation override or another credential.
+Named clients send names and their voice token or profile API key, without a conversation override.
 `ready.session_id` identifies this socket; `ready.recipient_id` identifies the
 device for routing. A replacement closes the old socket with `4409 attachment_replaced` and
 settles its run before accepting new work. Uncertain admission or unfinished cancellation returns
@@ -138,6 +155,12 @@ See [client spec section 9](specs/client.md#9-conversation-output-without-user-i
 A countdown is a timer that ends with a tone on a device; see
 [client spec section 10](specs/client.md#10-countdowns). Spoken reminders come from a scheduler
 plugin such as Cadence and play as ordinary server-started turns.
+
+### Announcements from a chat
+
+Ask the agent from any conversation, Telegram included, to "announce dinner's ready" and every
+connected voice device speaks it. The `announce` tool is in the `converse_global` toolset; the
+other voice tools are in `converse_voice`, which is on by default for voice conversations only.
 
 ### Announcements from Home Assistant
 
@@ -367,7 +390,7 @@ API-server client.
 | `speech.py` | the only module that imports Hermes core speech helpers |
 | `settings.py` | the settings schema |
 | `admin.py` | `GET /v1/audio/admin`: the device list, announcements, and mute and volume for managing software |
-| `voice_tools.py` | the `announce`, `speak_this`, `play_tone`, `standby`, `mute`, approved `command`, `client_diagnostics`, and `set_wake_word` agent tools |
+| `voice_tools.py` | the `announce`, `speak_this`, `play_tone`, `standby`, `controls`, approved `command`, `client_diagnostics`, `set_wake_word`, and debug-only `report_false_wake` agent tools |
 | `wake_words.py` | wake-word dictionaries, the verified model cache behind `GET /v1/audio/wake/<slug>/<file>`, and live switches |
 | `client_diagnostics.py` | fresh diagnostic requests and responses on one client socket |
 | `named.py` | named-device routing records and public Hermes conversation lookup/continuation |

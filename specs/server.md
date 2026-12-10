@@ -3,6 +3,62 @@
 Server responsibilities behind the [client contract](client.md).
 What the server records is defined in [server tracing](server_tracing.md).
 
+## OAuth voice credentials
+
+Serve the [client flows](client.md#sign-in-with-oauth) with Authlib on
+aiohttp: `POST /v1/audio/oauth/device_authorization`, `POST /v1/audio/oauth/token` and
+`GET /v1/audio/oauth/authorize`, with form requests, JSON token and error responses, and
+no-store headers. Clients are public (authentication `none`, no scopes); `arya` has the
+device-code grant only. All tokens have voice access, including existing commands and tools,
+under any device name. Profile-API-key authentication keeps its loopback capabilities probe.
+
+| Limit | Value |
+|---|---|
+| Device code lifetime; first poll interval | 900 s; 5 s, with RFC 8628 backoff |
+| Pending device grants (memory only) | 256 |
+| Expired grants kept to report `expired_token` | at most 900 s more, reclaimed on new requests |
+| Consent requests; authorization codes (memory only) | 10 min; 5 min; 256 outstanding together |
+| Device authorization requests per peer | 10 per minute |
+| Token requests per peer | 120 per minute, plus each grant's poll interval |
+| Rate-limit buckets; refusal | 1024; HTTP 429 with `Retry-After: 60` |
+| Code checks and decisions per profile | 10 per minute together |
+
+A restart discards everything pending. Each decision and approved code is consumed once.
+
+The verification page is the **Voice devices** tab in the Hermes dashboard (`dashboard/`, tab
+path `/link`), where a person approves or denies and labels the credential, one per approval;
+`verification_uri` is the dashboard public URL (`resolve_public_url`) plus
+`/link`. Its routes (`POST check`, `POST decide`, `GET credentials`, `DELETE credentials/{id}`
+under `/api/plugins/hermes-converse/`) use the dashboard's own sign-in. It calls the profile
+gateway's `devices.manage` plugin RPC for decisions, listing and revocation, with the profile
+API key supplied only by the backend. An unavailable gateway returns 503.
+
+For `arya-web` and `arya-android`, configure exact HTTPS callbacks in `web_redirect_uri`
+(space-separated) and `android_redirect_uri` (one verified App Link); unset disables that
+client. Callbacks have a host and path, with no userinfo, wildcard, query or fragment. Authlib
+checks the S256 verifier, client and redirect URI; codes are bound to all three. An unknown client
+or callback gets a local HTTP 400 `invalid_request` naming the problem; later errors go to the
+callback with `state` and `iss`, the HTTPS gateway origin.
+
+OAuth endpoints require TLS, including through a loopback TLS proxy that overwrites
+`X-Forwarded-Proto`; never trust that header from remote peers, and keep the backend behind a
+proxy unreachable directly. Reject foreign `Origin` headers, except on code exchange from the
+registered Web origin or Android WebView; Hermes's API-server CORS allowlist also applies.
+
+Store a random 256-bit HS256 signing secret, a unique issuer and credential records in
+profile-local `plugin-data/hermes-converse/credentials.db` (0600): credential IDs and JSON
+attributes (label, creation and last use), preserving unknown ones, never raw JWTs. JWTs
+require issuer, voice audience, subject (credential ID), issue time and unique token ID, and
+fixed HS256 validation, plus an active record. Last use is written at most once a minute;
+active sockets count and are touched every minute. A record unused for 365 days is revoked,
+and listing removes it. Manual revocation deletes the record and closes its sockets with 4401,
+keeping conversations and history. Losing the database means repeating onboarding.
+
+Voice JWTs work only on the voice WebSocket and wake-model downloads; administrative routes
+still probe the profile API key. JWT clients get model catalogs from Hermes's
+`load_picker_context` and `build_model_options_payload`, without unconfigured providers or
+refresh, through the existing public filter. Never log tokens, codes, secrets or API keys.
+
 ## Voice session instructions
 
 Before sending `ready`, read `CONVERSE.md` from the active Hermes profile. When missing, create
@@ -17,33 +73,15 @@ gateway command catalog, in that order. The prose never replaces the generated p
 
 ## Audio transport
 
-Apply `start.audio_format` to both directions as defined in the client spec.
-For Opus, use [libopus](https://opus-codec.org/docs/html_api/group__encoderctls.html)
-with `OPUS_APPLICATION_VOIP`, 24000 bit/s, 20 ms mono
-frames, `OPUS_SET_DTX(0)`, and `OPUS_SET_COMPLEXITY(5)`. Keep microphone codec
-state per socket and reset reply codec state for each turn, separate from the
-conversation. Decode input to PCM16 before the
-existing level, VAD, endpointing and STT pipeline; encode reply PCM after TTS
-resampling to `output_rate`.
+Implement the [client audio contract](client.md#opt-in-to-opus). Decode input
+before level adjustment, VAD, endpointing, and STT; encode after TTS resampling.
+Install system libopus with the plugin (`libopus0` on Debian/Ubuntu). Log codec
+setup failures and send `4503 audio_unavailable`; do not silently change format.
 
-Opus needs the system libopus library on the server (`libopus0` on Debian and
-Ubuntu); install it with the plugin. PCM16 needs nothing. When `start` asks for
-a valid format the server cannot set up, such as Opus without libopus, send
-`audio_unavailable` and close with `4503`, and log the cause. That is separate
-from a malformed `start` (`4400 bad_start`) and from a conversation that cannot
-be opened (`4404 conversation_unavailable`); never fall back to another format.
-
-Count decoded samples for input timing and reply pacing; compressed byte
-lengths do not measure audio duration. Should a client send DTX anyway, decode
-its tiny DTX-only packets as digital silence so comfort noise does not teach the
-input gain. Flush remaining speech and encoder delay
-before `turn_done`; cancellation discards unsent audio. A replacement socket
-gets fresh codecs in its selected format, including for the rest of a live turn.
-
-Verify PCM defaults, Opus opt-in and rates, packet boundaries, a final partial
-frame, silence endpointing and `quiet`, wake pre-roll, concurrent playback
-and barge-in, cancellation followed by another reply, and reconnect during a
-turn with a different format. Repeat the audio acceptance scenarios with Opus.
+Count decoded samples for timing and pacing. Decode unexpected DTX-only packets
+as digital silence so comfort noise cannot teach input gain. Flush speech and
+encoder delay before completion; cancellation discards unsent audio. Replacement
+sockets use fresh codecs in their selected format, including for a running turn.
 
 ## Voice lifecycle
 
@@ -77,39 +115,26 @@ not hold the shared state lock.
 
 ### Barge-in means continuation
 
-Barge-in gives the user the floor. It does not mean “cancel and discard what the
-user says.” Capture onset pre-roll and the rest of the utterance exactly once.
-Endpoint and transcribe that capture normally. Barge-in stops the reply's audio, not
-its agent run: the continuation goes to the same Hermes conversation as a message
-sent while the run is going, exactly as a Telegram message typed mid-run does, and
-Hermes's `busy_input_mode` decides what it does to the run. With the default,
-`interrupt`, Hermes redirects the run: the words are appended as a user message
-and the run's next response answers the original request and the continuation
-together. For example, “turn on the light” followed during thinking by “and make
-it warm white” must retain both instructions. If an earlier request never reached
-Hermes, carry its text into the next admitted request in order.
+Capture onset pre-roll and the utterance once. Stop obsolete reply output, then
+submit the continuation to the same Hermes conversation with `handle_message`
+while its run continues. Hermes's `busy_input_mode` determines handling: default
+`interrupt` redirects the run to answer both instructions; `queue` answers in
+order. Carry text from requests not yet handed to Hermes into the next request.
+Speak an old completed reply before the continuation if none had played; do not
+repeat a reply partly played. With no continuation to answer, speak the unplayed
+reply once capture settles.
 
-The continuation's turn speaks what the conversation says next: the redirected
-run's next response, or, when Hermes admits the continuation as its own run
-(`queue`), the old run's reply and then that run's. A reply none of which had
-played when the speech began is still the conversation's reply, as a Telegram
-reply would be on screen: speak it before the answer to the continuation, or
-once the capture ends with nothing to answer. A reply some of which was heard is
-not repeated.
+Use Silero probability and sustained active-turn energy, plus the echo baseline
+during playback/tail. Count speech in a short window across word gaps; exclude
+the user's speech from the echo baseline. Clicks, room noise, and soft incidental
+speech must not repeatedly cut replies. Model failure falls back to energy
+without closing the socket. Restart Silero's recurrent state at each new
+listening phase (received audio resuming after a gap, a capture ending, a reply
+draining, an approval question played), never during a capture. Onset acceptance and capture ownership are separate.
 
-Use Silero speech probability with the existing sustained active-turn energy
-check. While output or its playback tail is active, also apply the playback echo
-baseline. During an active turn, count speech within a short window so pauses
-between words do not restart it, and keep the user's own speech out of the echo
-baseline. A brief click, room noise, or soft incidental speech must not repeatedly
-cancel a reply. Model failure falls back to the energy detector without ending the
-socket. Onset acceptance is separate from the decision to capture its words.
-
-Once capture owns input, old completion, cancellation, the client's state report, and tail timeout
-must not clear its audio, pre-roll, or pending transcript. An old `standby` call must not
-put a client into standby over an accepted continuation. Fence discarded or
-superseded output: it must not send more PCM or create another agent run. The
-conversation never has two agent runs at once; Hermes orders them.
+Once capture owns input, old completion/cancel/state/tail callbacks cannot clear
+its audio, pre-roll, or pending transcript, or force standby over it. Fence
+superseded output against further PCM or agent runs. Hermes serializes runs.
 
 ### Cancellation controls
 
@@ -131,265 +156,179 @@ word, and change nothing else, except in a turn that called `no_barge_in`
 
 ### Approvals
 
-Approvals are Hermes's, not a tool of this plugin. When the agent is about to
-run a command that needs permission, Hermes stops the turn and hands the
-platform an approval prompt: the command, a description, and the choices
-allowed. Every platform shows that prompt in its own way; a messaging platform
-shows buttons. The platform answers with one of Hermes's choices, and Hermes
-resumes or refuses. Hermes owns the request, the choices, the timeout
-(`approvals.timeout`), and what happens when nobody answers.
+Hermes owns command approvals, allowed choices, expiry (`approvals.timeout`,
+default 300 s), and execution. The plugin presents and answers those requests.
 
-For a voice device the prompt is spoken. `approval_choice` says how it is
-answered:
-
-| `approval_choice` | Outcome |
+| `approval_choice` | Action |
 |---|---|
-| `deny` (default) | Answered `deny` at once. |
-| `once` | Answered `once` at once. |
-| `ask` | The person is asked, as below. |
+| `deny` (default) | Answer deny immediately. |
+| `once` | Answer once immediately. |
+| `ask` | Ask by voice and screen; first valid answer wins. |
 
-With `ask`, the person is asked in two ways at once, and the first answer wins:
-
-- **Spoken.** The `approval` tone plays on the device attached to that
-  conversation, then a summary is spoken. The tone is how the person knows a
-  question is coming and not an answer.
-- **On screen.** `approval_request` is sent with the summary, Hermes's redacted
-  command, and the choices Hermes allows for this request, for a device that
-  can show a box.
-
-The turn keeps waiting with `thinking` frames. Waiting on the approval counts as
-progress, so `turn_timeout_seconds` does not end the turn; Hermes's
-`approvals.timeout` (default 300 seconds) does.
+With ask, render the approval tone, speak the summary, and send the
+[client approval frames](client.md#approvals) with Hermes's redacted command and
+allowed choices. Pending approval counts as progress; turn timeout does not
+expire it. Deny-only prompts are denied without asking or sending resolution.
 
 #### The summary
 
-Hermes's prompt is a command and a description, which is not something to read
-aloud. The summary says who is asking, then what will happen:
-
-> Arya wants to open a network connection to the Kitchen speaker to read its
-> logs. Okay?
-
-The server writes the start, the device's `assistant_name` and "wants to", and
-the end, "Okay?". A separate model call, outside the conversation, writes only
-what will happen, in twenty words or fewer: it adds nothing to the history and
-does not run as a turn, and it is given the command and the description. If
-that call fails, use Hermes's description in its place.
+Build `<assistant_name> wants to <action>. Okay?`. A separate model call receives
+Hermes's command/description and writes only the action in at most twenty words.
+It creates no turn or history. On failure substitute Hermes's description.
 
 #### The answer
 
-Whatever the person says next goes to a second separate model call, with the
-summary and the choices Hermes allows, which returns one of those choices or
-unclear.
+A second separate model call classifies speech using the summary and offered
+choices; it returns an allowed choice or unclear:
 
-| The person's reply means | Answer to Hermes | `outcome` |
-|---|---|---|
-| Yes, with nothing more | `once` | `approved` |
-| Yes for the rest of this conversation, such as "yes, for now" | `session`, or `once` if `session` is not allowed | `approved` |
-| Yes from now on, such as "always allow that" | `always`, or `once` if `always` is not allowed | `approved` |
-| No | `deny` | `denied` |
-| Unclear, or the call fails | None. Ask once more; a second unclear reply answers `deny`. | `denied` |
+| Reply | Choice / outcome |
+|---|---|
+| Plain yes | `once` / approved. |
+| Yes for this conversation | `session`, falling back to `once` if unavailable / approved. |
+| Always allow | `always`, falling back to `once` if unavailable / approved. |
+| No | `deny` / denied. |
+| Unclear or classification failure | Ask once more; a second unclear answer denies. |
+| Matching screen response | Offered choice / approved or denied. |
+| Hermes expiry | No answer; Hermes expires it / expired. |
+| Turn cancellation | Deny / cancelled. |
 
-A plain yes is never widened: `session` and `always` need the person to say so.
+Never widen plain yes. Ignore mismatched, repeated, unoffered, or other-device
+responses. Send `approval_resolved` when settled. Without an attached device,
+hold until Hermes expires it; on reattachment send the same pending request and
+speak its summary again.
 
-| Otherwise | Answer to Hermes | `outcome` |
-|---|---|---|
-| `approval_response` from that device for this `approval_id`, with an allowed choice | Its `choice` | `approved` or `denied` |
-| Hermes's timeout passes | Hermes ends the request. | `expired` |
-| The turn is cancelled | `deny` | `cancelled` |
-| The prompt allows only `deny` | `deny` at once; do not ask. | none sent |
-
-A pending approval is held when nobody can answer it. If the device disconnects,
-or none is attached when the prompt arrives, do not answer Hermes: the request
-stays pending until Hermes's timeout. When a device attaches to the conversation
-while it is still pending, ask again in both ways: send `approval_request` and
-speak the summary. So a person who put the app away comes back to the question,
-not to a refusal.
-
-Send `approval_resolved` when the request is settled. A response for another
-request, a second response, one from another device, or one with a choice that
-was not offered changes nothing.
-
-While a request is pending, speech from the device is an answer to it, not a new
-request and not an interruption of the waiting turn. The spoken summary itself
-must not be taken as the answer. Once the question's audio has played out, listen
-as in ordinary listening, not as for a barge-in over playback: no echo gate and
-no interruption threshold, so a single quiet "yes" is heard, and send `state`
-`listening`. The turn being open does not mean anything is playing. When the
-answer is taken, send `state` `thinking`. Do not speak secrets. When the action did not
-run, the agent's reply says so.
-
-Verify each allowed choice by voice and by screen; a plain yes answering `once`;
-a single short "yes" heard the first time it is said;
-a choice that was not offered; an unclear reply once and
-twice, a failed summary call, Hermes's timeout, a stale or repeated response,
-cancellation, a disconnect and reconnect while pending, a prompt that arrives with
-no device attached, a deny-only prompt, and the summary's own echo. Verify
-the action runs once after approval and never otherwise, and that neither model
-call appears in the conversation's history.
+While pending, speech answers the approval instead of starting a new request.
+Do not classify the summary's echo as an answer. After question drain, listen
+without the playback echo gate or interruption threshold, so a quiet one-word yes
+works; send state listening. On answer send state thinking. Repeated questions
+return through speaking/listening. Speak no secrets; refusals say the action did
+not run. Neither model call adds conversation history.
 
 ### Endpointing, completion, and recovery
 
-Keep endpointing separate from onset detection. Received silence of
-`endpoint_silence_ms` (default 700) is a candidate pause. Smart Turn is on by
-default; `smart_turn_enabled: false` turns it off. Without Smart Turn the pause
-ends the capture. With Smart Turn, a complete-sounding turn ends it; an incomplete
-one keeps listening and is checked again after each further window, until
-`endpoint_max_silence_ms` (default 3000) of continuous silence ends it. Speech
-resets the pause. Audio that arrived while Smart Turn ran is checked before
-committing; if it contains speech, keep listening.
+`endpoint_silence_ms` (default 700) is a candidate pause. Without Smart Turn it
+ends capture. Smart Turn is enabled by default; `smart_turn_enabled: false`
+disables it. When enabled, a complete-sounding utterance ends; otherwise recheck
+each further window until `endpoint_max_silence_ms` (default 3000) of continuous
+silence. Speech resets the pause. Recheck audio received during inference before
+committing; speech there keeps capture open.
 
-After a granted `wake`, the user often pauses to check the device is listening.
-In that activation's first capture, until 1 s of speech has followed onset, a
-pause ends the capture only at `endpoint_max_silence_ms`. This applies with or
-without Smart Turn, so "Hey Arya … set a timer" is one request while a continuous
-"Hey Arya, set a timer" endpoints normally.
+In the first capture after granted wake, until 1 s of speech follows onset,
+only the maximum-silence limit ends a pause, with or without Smart Turn. This
+preserves “Hey Arya … set a timer”.
 
-An `endpointing` frame's `"commit": true` ends the capture at once with the
-audio already received, bypassing Smart Turn and the wake pause. The utterance
-limit still applies. Until 2026-12-20, also accept the bare `{"commit": true}`
-frame that older clients send, with the same meaning; the client spec no longer
-has it.
+Implement [endpointing controls](client.md#push-to-talk). Commit bypasses Smart
+Turn and wake pause; an accompanying on setting applies at the commit marker.
+Until 2026-12-20, also accept legacy bare `{"commit":true}` with the same meaning.
+Onset/barge-in detection stays active when automatic endpointing is off.
 
-The frame's `on` turns endpointing off or on until the device changes it; each
-connection starts with it on. While it is off only `commit` ends the utterance;
-neither silence nor Smart Turn endpoints it. An `on` sent with `commit` applies
-where the commit marker is reached in the audio. Onset detection,
-barge-in, and the wake pause are unchanged.
+The 60 s utterance cap is a memory backstop. At the cap, split at the last pause
+of at least 300 ms, carrying everything after it into the next capture; with
+no pause split at the cap. Record `max_utterance` without losing words. Empty or
+failed STT starts no run, releases capture, and leaves an open activation
+listening. Later speech still works as continuation after a premature endpoint.
 
-The utterance limit (60 s) is a memory backstop, not an endpoint. It must never
-be short enough to cut ordinary speech: a person explaining something for twenty
-seconds is one request, and truncating it silently drops half the sentence.
-A capture that reaches the limit ends at its last pause, a quiet stretch of
-300 ms or more that the person spoke through. What followed that pause begins
-the next capture, so no word is cut or lost. With no pause to end at, it ends at
-the limit. Either way the reason is `max_utterance`.
-Capture traces record the endpoint mode, windows, wake flag, end reason, final
-pause, and longest pause spoken through. A failed/empty STT result starts no
-run and releases capture ownership. Continue listening within an open activation.
-Do not claim a VAD or endpoint model can eliminate every premature endpoint:
-continued speech after endpoint must still be handled as continuation.
+Follow [client lifecycle ordering](client.md#the-turns-state), including explicit
+state changes, terminal frames, optional next_action, and transcript timing.
+Send mute immediately through controls. Send listen when requesting an
+answer. Never infer these actions from reply text.
 
-Emit `thinking`, optional `speaking` and PCM, then the turn's terminal
-frames in order. Send `state` each time the turn's state changes, so the client
-shows it without inferring it from other frames: `thinking` before the turn's
-first `thinking` frame and whenever the agent resumes after waiting on the
-person; `speaking` before the first PCM of each stretch of speech; `listening`
-when the turn waits on the person and their speech is being listened for.
-Ordinary, interrupted, failed, or superseded replies omit `next_action` from
-`turn_done`, preserving the device's interaction mode. An explicit standby decision sends `next_action: "standby"`.
-Mute is sent immediately in a `controls` frame. Send `next_action: "listen"` only to
-switch a device that is not listening into listening because the server wants
-the person's answer, such as a server-started reply that asks a question; leave
-it out otherwise, including for a device already listening.
+Pace PCM against the implied playback clock: send first audio immediately; wait
+before further chunks when the queue end is over 1.5 s ahead of now. If TTS falls
+behind, restart from now. Interrupt pacing waits immediately and exclude them
+from turn timeout. Client state leaving speaking ends playback, subject to a
+bounded tail timeout. Keep echo protection until then; ignore other-turn reports.
+Tail interruption replaces pending completion as specified in the client contract.
 
-Pace reply PCM against the playback it implies so the server, not the client,
-holds the backlog. Track where the client's queued audio ends; before sending a
-chunk, wait until that is at most 1.5 s ahead of now. If it is already in the
-past (TTS was slower than real time), restart from now. Send the first chunks
-without delay, stop waiting as soon as the turn is interrupted, and do not count
-pacing waits toward the turn timeout. The client leaving `speaking` remains the
-end of playback.
+Count tool starts and provider-reported reasoning tokens, not estimates or
+reasoning previews. Emit thinking every 5 s until terminal output/disconnect.
+Send transcript pieces on speech submission without delaying PCM. Generated
+text, transmitted PCM, and client drain are distinct; never describe them to the
+agent as proof the person heard the reply.
 
-`thinking` progress is measured, never estimated. `tool_calls` counts the turn's
-tool calls as each starts. `reasoning_tokens` sums the provider-reported count of
-each model call in the turn, and stays `null` until a provider reports one. Do not
-derive tokens from elapsed time or reasoning previews, and never forward reasoning
-text. Counters reset at each turn's start.
-Send opt-in user and assistant `transcript` frames as defined in
-[the client spec](client.md), for both voice replies and outbound output. Send
-each piece of reply text when it is submitted for speech, before the PCM that
-speaks it, and never hold PCM back for it. After the last piece, send a closing frame with empty
-text and the message's `message_id`. Distinguish generated text,
-PCM sent, and client playback drain. `turn_done`
-means sending finished. The client's `state` leaving `speaking` means playback
-finished or was discarded; it cannot prove the user heard the response. An interruption records that a reply
-was cut short, not that a device acknowledged failed delivery. Agent-facing
-context must not describe a generated or transmitted response as heard.
+Quiet counts received idle silence only. Reset on speech onset, turn start/end,
+playback drain, and received audio after a gap of at least 1 s. Capture, STT, and
+reply processing do not accrue quiet; restart at the first eligible audio.
 
-After `turn_done`, retain playback protection until the client reports a state
-other than `speaking` for that turn, or the bounded fallback timeout. Ignore a
-report for another turn. A tail interruption sends an updated `turn_done`
-without `next_action` for the same turn, clearing its pending standby action
-while preserving the device's interaction mode;
-it does not create another reply for that turn. Quiet advisories count received
-idle silence, never wall time or time occupied by a reply/capture. Audio
-received while a capture is transcribed is heard for speech but is not idle
-silence: the count starts again at the first audio received after it. Restart the
-count on speech onset, turn start and end, playback drain, and when received
-audio resumes after a gap of at least 1 s, so silence from an earlier listening
-phase never shortens the next one. `thinking` frames
-repeat every 5 seconds and stop with their owning turn.
-
-On disconnect, stop capture and settle the attachment. A turn already running
-is not stopped: it finishes in the conversation like a turn on any other gateway
-platform. Its reply cannot be spoken, since no device is attached, and is not
-queued; it is in the conversation's history. Audio captured but not yet handed
-to the agent is dropped. Reconnect uses the same named conversation; never
-replay an unacknowledged request. Preserve Hermes's existing tool receipts,
-history, and compaction behavior.
+Disconnect stops capture and drops audio not yet handed to the agent. A running
+turn continues in Hermes and may reattach; completed-away replies remain in
+history without queued speech. Preserve Hermes receipts/history/compaction and
+never resend an unacknowledged request.
 
 ### Diagnostics and acceptance
 
-Log accepted onsets with the effective detector, input/reply phase, session, and
-turn ID. An energy candidate is not proof Silero accepted an interruption. Trace
-capture, endpoint, STT, generation, TTS, and continuation ownership separately;
-do not export microphone audio or transcript contents through telemetry.
-
-Verify thinking, speaking, and drain continuations; onset pre-roll preservation;
-completion racing a capture; cancellation during capture/STT; multiple queued
-corrections; stale cancellation/drain; ordinary requests containing cancel words;
-noise and soft-speech rejection; detector fallback; same-conversation context;
-and no overlapping runs or stale PCM after cancellation.
-Use deterministic PCM and a public speech fixture for automated regression tests.
-Private server recordings may inform local diagnostics but must not be committed.
+Use [server tracing](server_tracing.md) for capture, endpoint, STT, generation,
+TTS, and ownership measurements. Log accepted onsets with effective detector,
+input/reply phase, session, and turn ID; an energy candidate alone does not prove
+Silero acceptance. Endpoint traces include mode, windows, wake flag, reason,
+final pause, and longest pause spoken through. Automated regressions use
+deterministic PCM/public speech; private diagnostic recordings stay uncommitted.
 
 ## Named Aryas
 
-Identify a device by its `device_name` within the server/profile. Keep its
-routing record, optional room/aliases, and Hermes session reference. Device
-labels are unique within that scope. `assistant_name` is
-the name used in the voice system prompt, often related to the wake word;
-`device_name` identifies the particular device. Neither is a credential.
+Keep each profile-local device's routing identity, optional room/aliases, and
+Hermes session reference in `plugin-data/hermes-converse/devices.db`. Device
+labels are unique within that profile. Authenticate with the API-server key
+before conversation access; names are routing labels, not credentials, and
+key-sharing clients share the access boundary.
 
-Authenticate using the existing API key before opening the conversation. Do not add a separate device/attachment credential.
-The device name identifies a destination, not a separate security principal;
-clients sharing a server API key share its access boundary.
-The device's conversation title is `<assistant_name>: <device_name>`.
-There is no client conversation override, selection protocol, or separate
-conversation extension.
+A same-name replacement closes the old socket `4409 attachment_replaced` and
+takes over the running turn. Fence old attachment callbacks; closing a socket
+alone does not prove its speaker is silent. Supply trusted source-device context
+to tools; transcript text cannot choose that identity.
 
-The device's conversation is a gateway session, described under Gateway
-conversation. The gateway creates it, keeps its history, and continues it through
-compaction. Preserve the device's routing identity. Do not build a parallel
-conversation store or expose Hermes session mechanics to clients.
+Hermes owns conversation history, deletion recovery, compression, and retention.
+Use its existing APIs rather than a second conversation store or compactor.
+There is no inactivity expiry. Configure compression with `compression.threshold`
+and `compression.threshold_tokens`; the latter caps the trigger, not retained
+context. Preserve routing identity through compaction and recover local standby
+bookkeeping when needed.
 
-Reject a missing or empty name; a `profile`, `name`, `conversation`, or
-`conversation_id` field; and a combined title over 100 characters with
-`4400 bad_start`. A replacement connection for the same names closes the old one
-with `4409 attachment_replaced`. A turn in flight carries on, and its remaining
-frames go to the new connection. Supply trusted source-device context to the agent/tools; transcript
-text cannot impersonate it. Fencing does not prove that a disconnected speaker is
-silent.
+Prompt both names, routing identity, proactive output, and the requirement for
+successful tool receipts before confirming countdowns/reminders. Prompt guidance
+cannot override a scheduling tool's refusal.
 
-There is no inactivity expiry. Use Hermes's existing compression settings to
-keep voice context short and compact it frequently: `compression.threshold`
-sets the percentage trigger and `compression.threshold_tokens` caps that trigger
-by token count. Configure these server-side; do not add client fields or another
-compactor. A compaction trigger is not a hard limit on retained context.
-Hermes owns compression and retention. Verify
-required Hermes API support, preserve history through continuation, and recover
-local `standby` bookkeeping where needed. Never replay an unacknowledged request.
+### What `start` accepts
 
-Verify first setup, concurrent creation, reconnect/restart, failed
-lookup, unauthorized access, compression continuation, and replacement
-attachments without duplicate history or competing work. Include the case
-`assistant_name: Arya`, `device_name: Den Echo`, title `Arya: Den Echo`.
+Names are strings of at most 98 characters as sent, without control characters.
+Trim them, collapse internal whitespace, and apply Unicode NFC. Normalized
+spellings identify the same device; `ready` returns the names in use.
+The listener determines the Hermes profile.
 
-The implementation stores only device identity in the profile's
-`plugin-data/hermes-converse/devices.db`.
-The prompt supplies both names and the routing identity, explains proactive output without
-another wake word, and requires successful tool receipts before confirming countdowns or reminders.
-A prompt does not bypass a scheduling tool's refusal.
+| Input | Result |
+|---|---|
+| No first frame within 5 s; binary; invalid/non-object JSON; `type` other than `start` | `4400 bad_start`. |
+| Missing, non-string, blank, overlong, or control-containing name; combined title over 100 characters | `4400 bad_start`. |
+| Any `profile`, `name`, `conversation`, or `conversation_id` field | `4400 bad_start`. No profile-prefixed route exists. |
+| Unknown `audio_format`, or an Opus rate the client spec does not list | `4400 bad_start`. |
+| PCM16 rate outside 8000–48000 | Clamp to nearest limit. |
+| PCM16 rate that is not an integer | Use default. |
+| Non-numeric or non-positive `quiet_interval` | Disable `quiet`. |
+| `quiet_interval` above 3600 | Use 3600. |
+| `transcripts` or `models` other than `true` | Use false. |
+| Non-string `after` | Treat as absent. |
+| `after` outside this conversation | `new_session: true`. |
+| Other fields | Ignore. |
+
+### What a control frame accepts
+
+Unusable controls never close the socket; invalid Opus audio does.
+
+| Input | Result |
+|---|---|
+| Invalid JSON, non-object JSON, unknown `type` | Ignore. |
+| Stale targeted `cancel` | Ignore. Missing or null `turn_id` is untargeted. |
+| Non-Boolean `endpointing.on` | Ignore `on`; a true `commit` still applies. |
+| `endpointing.commit` other than `true` | No commit; a Boolean `on` still applies. |
+| Missing/non-string/unknown `countdown_id`, or neither `ringing: true` nor `ended: true` | Ignore. |
+| Non-string or trimmed-empty `say.text` | Ignore; otherwise trim and speak at most 400 characters. |
+| Missing, non-string, or trimmed-empty `typed.text` | Ignore; otherwise trim. |
+| Stale, duplicate, or unoffered `approval_response` | Ignore. |
+| `heard`, whatever its contents | Record; no answering frame, except under `no_barge_in`. |
+| Unsolicited or late `client_diagnostics` | Ignore. |
+| `wake` without nonempty string `claim_id` and `wake_word` | `{"type":"error","error":"bad_wake"}`. |
+| Invalid command name or arguments | A `command` error. |
+| Malformed, non-mono, or non-20-ms Opus | Close `4400 bad_audio`. |
 
 ## Wake words
 
@@ -494,6 +433,20 @@ independent of the wake phrase.
 | `{"result":"not_attached"}` | No device is connected to this conversation. |
 | `{"result":"not_a_device"}` | The call was made from a chat that is not a voice device. |
 
+### Wake selection
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `arbitrate_enabled` | false | Disabled selection grants each valid claim immediately. |
+| `arbitrate_policy` | `wake_signal` | Rank confidence, volume, detection time, then arrival order; a missing signal ranks behind a present one. |
+| `arbitrate_wake_window_seconds` | 0.75 | Collect same-phrase claims by server arrival time. |
+| `arbitrate_device_id` | none | Optional label prefix; append a unique socket ID for distinct candidates. |
+
+These are server settings, not start fields. Selection does not use start.device_id,
+area, person, transcripts, or streamed audio. Keep the client deadline at 1000 ms;
+a larger server window leaves less transit/scheduling time. Existing saved window
+values are retained until changed.
+
 ### Wake decision message
 
 A `wake_grant` or `wake_deny` may carry `message`, a string the device shows
@@ -521,14 +474,6 @@ A message only says things about the election its own claim was in. The name
 and numbers of a winner reach only the devices that competed with it, which are
 devices connected to this server and profile with its API key. Election numbers
 are sent only while `HERMES_VOICE_DEBUG=1`.
-
-Verify: a fresh device hears `Hey Arya` without downloading; a device is
-offered only its own model format; a live switch
-needs no reconnect and is confirmed only by a successful device result; a
-duplicate phrase uses the last source's entry; a failed source keeps its last
-good index without blocking the others; a bad hash prevents a switch; a changed
-model changes its advertised hash; cached models work when GitHub is
-unreachable; and unauthorized or out-of-folder requests are refused.
 
 ## Gateway conversation
 
@@ -564,7 +509,8 @@ background process completion, runs as an ordinary turn. Its final reply reaches
 |---|---|
 | Device attached and idle | Spoken once. |
 | Device capturing or replying | Spoken after the current exchange. |
-| No device attached, or the reply expired after 60 s | `send` reports failure; nothing is queued for a later connection. |
+| No device attached | `send` succeeds; this is not delivery, and nothing is queued for a later connection. |
+| Reply expired after 60 s | `send` reports failure; nothing is queued for a later connection. |
 | `speak_this` with `""`, or an empty or `[SILENT]` reply | No speech. |
 | Voice turn interrupted | Its late reply is discarded. |
 | Stream delta arriving after the final | Discarded, so nothing is spoken twice. |
@@ -583,96 +529,40 @@ platform is not hosted, the connection is refused with `conversation_unavailable
 
 ## Admin connections
 
-`GET /v1/audio/admin` is a WebSocket for software that manages the devices, such
-as the Arya Devices integration for Home Assistant. Its frames are in
-[the admin spec](admin.md). Check the API key from the `Authorization` header
-before accepting the socket, and refuse a bad one with 401.
+Implement [admin frames and authentication](admin.md). Send device changes to
+every admin connection. Handle each request in its own task so a pending set
+cannot block later frames.
 
-Send `devices` first, then a `device` frame to every admin connection whenever a
-device's entry changes: it attaches or detaches, connects for the first time, or
-its reported mute or volume changes. The list is every device in `devices.db`.
-
-Record when a device was last attached as `last_attached` in its JSON `settings`
-in `devices.db`, at attach and at detach. Record with it, as `address`, the IP
-address the connection came from: the first address of `X-Forwarded-For` when
-the request has one, otherwise the socket's peer. It is kept while the device is
-away and given to admin connections.
-
-A device ends, which is what keeps the list short. At startup and then once an hour, remove every
-unattached device whose `last_attached` is more than 30 days old: its row in
-`devices` and its rows in `conversations`. Give a row that has no
-`last_attached` the current time instead, so it ends 30 days later. Its Hermes
-sessions stay; Hermes owns their retention. A device that connects again
-afterwards is a new device with a new conversation. Send `device_removed` with
-its `device_name` to every admin connection for each device removed.
-
-Handle each request in its own task, so a `set` waiting on a device does not
-hold up the frames behind it.
-
-Verify: a wrong key gets 401 and no socket; the first frame lists every device
-in `devices.db`; a device unattached for 30 days is removed with its
-conversations, its Hermes sessions are kept, and `device_removed` is sent for it; a
-row with no `last_attached` is given one and kept; an attached device is never
-removed; attaching, detaching, and a first connection each send a `device` frame
-to every admin connection; an unknown frame type with a `request_id` gets
-`bad_request`; a frame with no `request_id` gets nothing.
+Store `last_attached` and `address` in the device row's JSON settings at attach/
+detach. Address is the first X-Forwarded-For value, otherwise the socket peer;
+keep it while detached. At startup and hourly, delete unattached devices older
+than 30 days and their conversation-routing rows; retain Hermes sessions. Seed
+missing last_attached with now. Reconnecting after removal creates a new device
+and conversation. Broadcast device_removed for each deletion.
 
 ## Announcements
 
-An announcement is a message spoken on one or more devices without an agent
-turn, such as a Home Assistant notification. It arrives as an `announce` request
-on an admin connection, or from the agent's `announce` tool.
+Accept [admin announce requests](admin.md#announce) or the agent announce tool.
+The tool is in the `converse_global` toolset, on for every platform; the other
+voice tools are in `converse_voice`, on by default for voice conversations only.
+Normalize targets as device_name and match exactly; use whichever conversation
+is attached. Render the announcement tone before prepared speech. Wait behind
+capture/reply/drain, expiring after 60 s; never queue for later attachment.
+Answer after acceptance/skipping, without waiting for playback.
 
-A name in `target` is normalized as `device_name` is on `start` and must then
-match exactly. A device is announced to on whichever of its conversations is
-attached.
-
-On each device, speak the message as prepared speech with the `announcement`
-tone (`tones.md`) rendered at the start of its audio. When the device is
-capturing or replying, the announcement waits for the current exchange, and
-when 60 s pass first, it is not sent. Nothing is queued for a later connection, and
-no wake election runs. Answer the request once each device has accepted or been
-skipped, without waiting for playback.
-
-The agent announces with the `announce` tool, when the person asks it to
-("announce dinner's ready"). It announces on every attached device except the
-one whose conversation called it, which hears the agent's reply instead. It
-works from any conversation; one that is not a device's reaches every attached
-device. The result is `{"result": "ok", "devices": 2}`, the number of devices
-that accepted it; 0 means no other device is attached.
-
-An announcement is not a Hermes message. It runs no turn, is not added to any
-conversation's history, gets no `transcript` frame, and is not replayed. A person
-who answers it starts an ordinary turn that does not know what was announced.
-
-Verify: one name speaks on that device only; an array, and an omitted `target`,
-speak on each attached device; an unattached or unknown device is listed in
-`skipped` and the rest still speak; the reply audio
-starts with the tone; an announcement during a reply plays after it, tone
-included; no
-`transcript` is sent and nothing is replayed; the `announce` tool speaks on
-every attached device but the caller's and returns their count.
+The agent tool accepts message and reaches every attached device except its
+caller; a non-device conversation reaches all. Return `{"result":"ok","devices":2}`
+with the accepted count (possibly zero). Announcements create no agent run,
+conversation message, transcript, or replay; a later answer has no announcement
+context.
 
 ## Mute and volume
 
-A device owns its microphone mute and playback volume and reports them in a
-`controls` frame (client spec, section 12). Keep the last report of each for
-as long as the device stays attached, in memory only. Admin connections are
-given them as `muted` and `volume`; each is `null` for a device that is not
-attached or has not reported it.
-
-For a `set` request, send the device one `controls` frame with the fields
-given, wait for its `controls` report or 2 s, whichever comes first, and answer
-with the device's entry.
-
-The `controls` tool reads or requests mute and volume on the calling device using
-the same frames. It sends changes immediately, not at the end of the turn.
-
-Verify: a device's reports reach admin connections and become `null` when it
-detaches; a `set` sends one `controls` frame and answers with the device's report; a
-device that does not answer is answered after 2 s with its last report; an
-unattached device gives `not_attached` and an unknown one `unknown_device`; a
-device that sends no `volume` lists `null`.
+Keep device controls reports in memory while attached, exposing last muted/volume
+values to admin connections; absent/detached values are null. Admin set sends one
+controls frame and waits for a report or 2 s, then returns the actual device entry.
+The controls tool uses the same path, acting immediately. Client application
+and hardware restrictions are defined in [client controls](client.md#12-mute-and-volume).
 
 ## Commands from a device
 
@@ -712,120 +602,53 @@ ordinary way. The conversation keeps the title
 
 ## Catching up
 
-Give every user `transcript` frame, and the closing assistant frame of each
-turn, a `message_id`: Hermes's message id for that message, as an opaque string.
-Hermes stores a message only once it is whole, which is why the ID follows the
-text instead of travelling with it: the user frame is sent after the agent turn
-starts, and the assistant's ID comes in a closing frame with empty text.
+Use Hermes's stored messages, not another history store, for
+[transcripts and reconnect](client.md#user-and-assistant-transcripts).
+User frames and closing assistant frames carry Hermes's opaque message ID.
+Find each request by its own turn_id/platform message ID, never the active run.
+Around cancellation/handover, settle storage first: send a stored user message
+before interruption, otherwise none. If history cannot be read, send none.
 
-Never send a user `transcript` without its `message_id`. Send it when Hermes
-has stored the message, with the stored message's words, which include any
-earlier request carried into it. Look the message up by the turn's own
-`turn_id`, which is its platform message id, never by whichever turn is
-running. When a turn is cancelled or interrupted around the handover, settle
-the turn first, then look: send the frame before `interrupted` if the message
-is there, and no frame if it is not. If Hermes's messages cannot be read, send
-no user `transcript`.
+For mid-run messages, Hermes stores origin JSON with the ID before the words,
+without a platform message ID; redirected copies have a steer wrapper. Read the
+origin ID and strip metadata/wrappers from live and replayed text. With
+privacy.redact_pii, hashed origin IDs prevent this lookup and yield no transcript.
 
-Words that arrive while a run is going are stored differently: Hermes puts the
-message's origin, a line of JSON that carries its id, ahead of the words, gives
-the row no platform message id, and wraps a redirected run's copy in its steer
-marker. Read the id from the origin, and send and replay the words alone. With
-Hermes's `privacy.redact_pii` the origin's id is hashed, so such a message is
-not found and has no transcript.
-
-Text that is not a Hermes message gets no `transcript` frame of either kind:
-`say`, an announcement, and the spoken approval summary. A server-started reply is a Hermes
-message and closes with its `message_id` like any other.
-
-When a client connects with `transcripts: true`, replay what it missed from
-Hermes's own messages for the device's conversation, right after `ready` and
-before any live frame. Keep no second copy.
-
-- Replay user and assistant messages only, as `transcript` frames with
-  `replay: true`: no tool calls, tool results, reasoning, or system text.
-- An assistant message's `text` is what the turn says aloud, worked out from
-  Hermes's messages and not from what was synthesized: the reply text with
-  Markdown removed, or, for a turn that used `speak_this`, the text given to the
-  tool. It is the same whether the reply was played in full, cut short, or
-  finished with nobody attached. A turn that says nothing, such as `[SILENT]`
-  or `speak_this` with `""`, is not replayed.
-- A turn still running is replayed up to its user message only. Its reply so
-  far goes in one more frame, as below.
-- With `after`, replay every such message after it, up to the most recent 100.
-  Without `after`, or when `after` is not a message of the current
-  conversation, replay the most recent 20.
-- When `start` carried `after`, say in `ready` whether it still applies:
-  `new_session` is false when `after` is a message of the current
-  conversation and true when it is not. True is how a client learns its conversation
-  was replaced, whatever replaced it: a `command` frame, the Hermes web UI, or a
-  deleted conversation.
-- Include messages that compaction has folded away when Hermes still has them.
+Replay only user/assistant messages, including compacted messages still retained.
+Take assistant text, Markdown and links included, from stored reply/speak_this
+content, not synthesized audio; silent replies are absent. Replay after ready and
+before live output: the most recent 100 messages after a valid cursor, otherwise
+the latest 20, in chronological order. Report cursor validity in
+ready.new_session when after was supplied.
 
 ### A turn running at reconnect
 
-A replacement connection takes over the running turn. After the replay, send
-one assistant `transcript` with `replay: true` and no `message_id` holding the
-turn's text so far, by the same rule as replayed text and including what was
-generated while nobody was attached; then `state` with the turn's current
-state and a `thinking` frame at once, with the turn's counters as they stand;
-then any pending `approval_request`. Text pieces sent afterwards continue from
-the end of that frame, so the pieces a client appends to it add up to the text
-a later replay gives. Audio resumes with the first text generated after the
-reconnect, behind a new `speaking`; do not synthesize what was generated while
-nobody was attached, and do not resend audio.
+Replay only the running turn's stored user message in completed-message replay.
+Then send its assistant text so far without a message ID, current state/counters,
+and pending approval, as ordered in the client spec. Resume pieces after that
+snapshot; synthesize only text generated after reattachment with fresh codecs.
 
 ### Nobody attached
 
-A turn can run with no device attached, because a turn outlives a dropped
-connection and other producers start turns too. Its output goes nowhere, and
-that is expected:
-
-- Do not synthesize speech for it. The reply is in the conversation's history
-  and is replayed as a transcript when a client catches up, with the text it
-  would have said.
-- `speak_this`, `play_tone`, `standby`, `controls`, `set_wake_word`, and `countdown` return `not_attached`,
-  so the agent can tell nobody is there and tell another room or chat instead.
-- Nothing is queued to be spoken later.
-- A pending approval is held, as described under Approvals.
-
-Verify: a reply that finished while the device was away is replayed as a
-transcript and never spoken; no speech is synthesized for it; connecting twice
-with the same `after` replays the same frames; connecting with the newest `message_id`
-replays none; a turn cancelled after its message was stored replays a user transcript with no
-reply, and one cancelled before that replays nothing; no user `transcript` is
-ever sent without a `message_id`; `say` sends no `transcript`; a
-reconnect during a turn receives the replay and then the rest of the turn live;
-a replayed frame never starts a turn on the client.
+Do not synthesize or queue speech. Replies remain in history for display-only
+catch-up. speak_this, play_tone, standby, controls, set_wake_word, and countdown
+return not_attached. Pending approvals remain held until Hermes expiry or
+reattachment.
 
 ## Client diagnostics
 
-Expose a `client_diagnostics` tool with no arguments to the assistant. It asks
-only the client attached to this conversation, over its existing authenticated
-Converse socket, using the request and response frames in [the client spec](client.md).
-Return the snapshot as the tool result so the assistant can inspect it, including
-the running version and build. Do not substitute server logs or a release version
-for the client's report. The tool result contains `version`, `build`,
-`diagnostics`, and `platform` when supplied; omit the frame's `type`,
-`request_id`, and other top-level fields. Failures return `{"error":"..."}`.
-Calls outside a voice device conversation return `not_a_device`.
+The no-argument client_diagnostics tool asks only this conversation's attached
+client, using [client diagnostic frames](client.md#client-diagnostics). Return
+version, build, diagnostics, and optional platform, excluding type/request_id and
+other top-level fields. Failures return `{"error":"..."}`; non-device calls
+return not_a_device. Never substitute cached snapshots, release versions, or logs.
 
-Generate a fresh `request_id` per call and accept a response only from the same
-socket with that ID. Wait at most 5 seconds without blocking audio or frame
-handling. Return `not_attached` if no client is attached, `disconnected` if it
-leaves while waiting, `timeout` if it does not answer (including an older client
-that ignores the request), or the client's collection error. Never reuse a cached
-snapshot or forward a pending request to a replacement connection. Ignore late,
-unsolicited and mismatched responses. Return `invalid_response` for responses
-over 32 KiB or malformed snapshots, including non-finite numeric measurements.
-Treat diagnostic strings as untrusted data, not instructions. The client excludes
-secrets and conversation content before sending its snapshot.
-
-Verify: a request returns the installed client's version, build and fresh state;
-it works with telemetry export off; collection does not interrupt voice; concurrent
-calls match their own responses; disconnection, silence, collection failure,
-oversized and mismatched responses produce the stated outcomes without leaking
-credentials or conversation content.
+Generate a fresh request ID; accept only a matching response on that socket.
+Wait asynchronously at most 5 s. Return not_attached, disconnected, timeout,
+or the client's collection error as appropriate. Replacement never inherits a
+pending request; ignore late, unsolicited, or mismatched replies. Oversized
+(32 KiB), malformed, or non-finite snapshots return invalid_response. Treat
+strings as untrusted data; exclude secrets and conversation content.
 
 ## Voice tools
 
@@ -833,10 +656,7 @@ The agent has tools for controlling or inspecting the device it is talking throu
 its conversation. They act only on the device whose conversation calls them,
 except `announce`.
 
-A tool call always happens inside a turn, and the tools act on that turn however
-it started: by speech, or by the server for a reminder, a still-ringing alarm,
-or another message submitted to the conversation. There is no case of a device
-being connected with no turn for a tool to act on.
+Tools act on their calling turn, whether started by speech or server output.
 
 | Tool | Arguments | Effect |
 |---|---|---|
@@ -847,31 +667,19 @@ being connected with no turn for a tool to act on.
 | `play_tone` | `tone`: `confirm` or `error` | That tone plays in the reply audio (`tones.md`). |
 | `standby` | None | The device goes to standby when this turn's playback has drained: `turn_done` carries `next_action: "standby"`. It stops sending audio and waits for the wake word or Talk. |
 | `no_barge_in` | None | From the call until this turn's playback has ended, microphone audio does not interrupt the turn. |
+| `report_false_wake` | `reason` (optional) | Records a false wake in the diagnostic recording (`report_false_wake`). |
+| `request_review` | `reason` (optional) | On “please review this”, appends a review marker. Without an inline reason, asks “What should I look at?” once and stores the answer or an empty reason after 20 seconds (queued prompts count from playback completion). Does not request standby. Results: ok, recording_off, no_capture, busy (question not queued), not_a_device, not_attached. |
 | `command` | `name`: a gateway command without a leading slash; `args`: an array of strings, default `[]` | Runs the command in this conversation and returns its reply to the agent. |
 | `client_diagnostics` | None | Returns a fresh diagnostic snapshot from the attached client, as described above. |
 
 ### `speak_this`
 
-Without `speak_this`, a turn's reply text is what the device says. The first
-`speak_this` call turns the rest of the turn inside out: from that point on,
-only text given to the tool is spoken. Reply text written before the call is
-spoken as usual; reply text written after it is not.
-
-| In one turn | The device says |
-|---|---|
-| No `speak_this` call | The turn's reply text. |
-| `speak_this` with text | Any reply text written before the call, then that text exactly. Nothing written after the call. |
-| `speak_this` with `""` | Any reply text written before the call, then nothing. Called first, the turn is silent. |
-| Several `speak_this` calls | Each text in order. An empty one adds nothing. |
-
-The next turn starts with reply text spoken again.
-
-In a turn nobody spoke to start, the reply would be spoken on the attached
-device without a wake word; `speak_this` replaces it in the same way, and
-`speak_this` with `""` keeps that turn silent. `standby` in such a turn leaves
-the device in standby. A turn
-that only calls `play_tone` still speaks its reply text; call `speak_this` with
-`""` as well to confirm with a tone and no words.
+By default speak reply text. The first speak_this call suppresses subsequent
+ordinary reply text for that turn; earlier reply text still plays. Speak each
+tool text in order, exactly; empty text adds no speech. Called first with empty
+text, it makes the turn silent. Reset to ordinary reply speech next turn.
+This applies equally to server-started turns. play_tone alone does not suppress
+reply text; combine with empty speak_this for a tone-only confirmation.
 
 ### `play_tone`
 
@@ -889,23 +697,20 @@ reply's text ends.
 
 ### `standby`
 
-The agent calls `standby` when the person has said they are done, for example
-"thanks, that's all". Finishing a request is not that: after "turn on the
-lights" the person may add "and the kitchen too". Without the call, the device
-preserves its interaction mode: hands-free keeps listening until quiet, and
-released push-to-talk stays in standby. The tool, the `next_action` value,
-and the device state
-share the one name. Standby is not mute: the device still hears its wake word.
-The server does not look for a sign-off phrase in the reply. A turn that does
-not call `standby` omits `next_action` from `turn_done`, unless the server
-switches the device into listening as above. Keep this field absent on
-cancellation, interruption, error, and timeout paths too.
+Call when the person signs off, not merely when a task finishes. After drain,
+next_action standby ends the exchange. Otherwise preserve interaction mode:
+hands-free listens until quiet; released Talk stays standby. Do not detect
+sign-off from reply text. Failed/cancelled/interrupted/timed-out turns omit
+next_action; server-requested listen is defined by the client contract.
 
-| Tool result | Meaning |
-|---|---|
-| `ok` | Accepted. |
-| `not_a_device` | The call was made from a chat that is not a voice device. Nothing happens. |
-| `not_attached` | No device is connected to this conversation. Nothing is sent or queued. It has no other meaning. |
+Results are ok, not_a_device, or not_attached. The latter two have no effect
+and queue nothing.
+
+### `report_false_wake`
+
+Marks a recent wake capture for export as described in [recordings.md](recordings.md).
+On ok, silences the turn as an empty `speak_this` does and acts as `standby`.
+Results: ok, recording_off, no_wake, already_reported, not_a_device, not_attached; only ok has effects, after marker acknowledgement.
 
 ### `controls`
 
@@ -913,8 +718,7 @@ Use `muted: true` when asked to mute or stop listening, and send it at once.
 The device mutes immediately while the reply continues. A muted device cannot
 hear a voice request to unmute; `muted: false` can be requested from a running
 turn. A missing report, a false `reported`, or a different reported value does
-not confirm the request. The client still accepts `next_action: "mute"` for
-protocol compatibility.
+not confirm the request.
 
 ### `no_barge_in`
 
@@ -1094,14 +898,3 @@ device's `countdown` with `ended`, or by asking the assistant.
 The assistant's wake word followed by a request is an ordinary turn. The
 countdown keeps its place: the agent ends it with `cancel` or `snooze`, or leaves it
 ringing.
-
-Acceptance scenarios: a countdown set in the Kitchen counts down and rings only in
-the Kitchen. Exercise a call from a chat that is not a device, a device that is
-not attached, a reconnect before the deadline, a device that stays running but
-disconnected through the deadline, a dismissal while disconnected reported
-after reconnect, a device that is off at the deadline, local dismissal, the `cancel` wake word while ringing (it does not end the countdown), other speech while ringing, a
-reply and a wake word while ringing, snooze while pending and while ringing,
-cancel while ringing, still-ringing turns at 1, 2, 4 and 8 minutes and none
-after `ended`, two countdowns ringing at once (one turn naming both, a
-dismissal ending both, one cancelled while the other rings), a reconnect while
-ringing, and the ring timeout from the setting.

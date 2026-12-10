@@ -43,7 +43,7 @@ async def test_reconnected_microphone_controls_the_running_audio(monkeypatch, ac
         def close(self):
             self.closed = True
 
-        async def wait_closed(self):
+        async def wait_closed(self, *, wait_for_samples=True):
             pass
 
     monkeypatch.setattr(route.diagnostic, 'ServerRecording', Recorder)

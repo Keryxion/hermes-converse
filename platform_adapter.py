@@ -77,8 +77,8 @@ class _VoiceTurn:
     streamed: str = ""  # the current model response's text already handed to TTS
     earlier: str = ""  # the last model response that carried text, once another has started
     exclusive: bool = False  # speak_this was called: only its text is spoken
+    paragraph: bool = False  # a new model response: break the line before its first delta
     standby: bool = False  # the agent called standby
-    mute: bool = False  # the agent called mute
     tool_calls: int = 0
     reasoning_tokens: Optional[int] = None
     progress_at: float = 0.0  # monotonic time the agent last did anything
@@ -353,23 +353,24 @@ class ConverseAdapter(BasePlatformAdapter):
             return SendResult(success=True, message_id=uuid.uuid4().hex)  # status text, not speech
         server_turn = self._server_turns.get(chat_id)
         text = (server_turn.reply(content or "") if server_turn is not None else content or "").strip()
-        next_action = (None if server_turn is None else "mute" if server_turn.mute
-                       else "standby" if server_turn.standby else None)
+        next_action = "standby" if server_turn is not None and server_turn.standby else None
         no_barge_in = server_turn is not None and server_turn.no_barge_in
         after_playback = server_turn.after_playback if server_turn is not None else None
         if not text or text.upper() == SILENT:
             if next_action is None and not no_barge_in and after_playback is None:
                 return SendResult(success=True, message_id=uuid.uuid4().hex)
             # A silent server-started turn still ends: its `turn_done` carries what the turn
-            # asked for, and `mute`/`no_barge_in` hold for it as for a spoken one.
+            # asked for, and `no_barge_in` holds for it as for a spoken one.
             text = ""
         event_id = f"send:{uuid.uuid4().hex}"
         status = self._hub.publish(chat_id, text, event_id, expires_at=time.time() + OUTPUT_TTL,
                                    next_action=next_action, no_barge_in=no_barge_in,
                                    after_playback=after_playback)
-        if status == "accepted":
+        if status in ("accepted", "not_attached"):
+            # The persistent channel accepts output even without a transport. Nothing is queued
+            # for later speech; this receipt does not establish device delivery or playback.
             return SendResult(success=True, message_id=event_id)
-        # No live device (or it is saturated): report it; nothing is queued for a later connection.
+        # Expired or saturated output still fails; do not hide an attached device's refusal.
         return SendResult(success=False, error=f"converse device {status}", retryable=status == "busy")
 
     @staticmethod
@@ -446,6 +447,7 @@ class ConverseAdapter(BasePlatformAdapter):
             turn.progress_at = time.monotonic()
             if turn.streamed.strip():
                 turn.earlier = turn.streamed
+                turn.paragraph = not turn.skip_stream  # nothing to part from if that one was skipped
             turn.streamed = ""
             turn.skip_stream = False
 
@@ -460,6 +462,9 @@ class ConverseAdapter(BasePlatformAdapter):
             return
         turn.streamed += delta
         if not turn.skip_stream:
+            if turn.paragraph:
+                turn.paragraph = False
+                turn.on_delta("\n\n")
             turn.on_delta(delta)
 
     def on_tool_call(self, *, session_id=None, **_: Any) -> None:
@@ -534,10 +539,6 @@ class GatewayTurns:
         return any(t is not None and t.standby for t in (self._following, self._turn))
 
     @property
-    def mute(self) -> bool:
-        return any(t is not None and t.mute for t in (self._following, self._turn))
-
-    @property
     def reasoning_tokens(self) -> Optional[int]:
         run = self._run()
         return run.reasoning_tokens if run is not None else None
@@ -559,7 +560,7 @@ class GatewayTurns:
         event = MessageEvent(
             text=text, message_type=MessageType.TEXT, source=self._source, message_id=turn_id,
             channel_prompt=instructions,
-            # A transcript is speech, never a gateway command.
+            # Device input stays conversational, including text that starts with a slash.
             allow_gateway_control=False)
         turn = _VoiceTurn(event, on_delta, self._session_key)
         earlier, self._turn = self._run(), turn
@@ -572,7 +573,7 @@ class GatewayTurns:
                 # if Hermes admits it as one.
                 earlier.barged = False
                 earlier.on_delta = on_delta
-                earlier.skip_stream = True
+                earlier.skip_stream, earlier.paragraph = True, False
                 earlier.after = turn
                 self._following = earlier
             else:
@@ -657,6 +658,7 @@ class GatewayTurns:
         return live.get(self._session_key) or self._adapter._session_store.get_model_override(self._session_key) or {}
 
     async def apply_voice_default(self, model, provider):
+        self._voice_default = (model, provider)
         if model and not await asyncio.to_thread(self.model_override):
             args = f"{model} --provider {provider}" if provider else model
             await self.run_command(f"/model {args} --session", stop=False)
@@ -665,6 +667,11 @@ class GatewayTurns:
         from .reasoning import capability, gateway_levels, level
 
         override = self.model_override()
+        # The configured voice model is applied as a session override, but is still the default.
+        # ponytail: compared by name, so a `voice_model` alias Hermes renames reads as an override.
+        voice_model, voice_provider = getattr(self, "_voice_default", (None, None))
+        is_default = override.get("model") == voice_model and voice_provider in (None, override.get("provider"))
+        chosen = None if is_default else override.get("model")
         if override.get("model"):
             model, provider = override["model"], override.get("provider")
         else:
@@ -684,7 +691,7 @@ class GatewayTurns:
         state = peek(self._session_key) if peek else None
         preference = level(state.conversation.reasoning_override) if state else None
         effective = level(resolve(source=self._source, session_key=self._session_key, model=model or "")) if resolve else None
-        return {"model": model, "provider": provider, "reasoning_support": support, "reasoning_levels": levels,
+        return {"model": model, "provider": provider, "model_override": chosen, "reasoning_support": support, "reasoning_levels": levels,
                 "reasoning_override": preference, "reasoning_level": effective,
                 "pending": False}
 

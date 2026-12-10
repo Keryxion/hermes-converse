@@ -77,6 +77,14 @@ class SpeechDetector:
             logger.warning("converse VAD: %s; using energy", self.fallback_reason)
             return None
 
+    def reset(self) -> None:
+        """A new listening phase: Silero restarts from its initial state. The energy floor, echo
+        baseline and input gain stay warm."""
+        if self._stream is not None:
+            self._stream.reset()
+        self._in_speech, self._speech_ms = False, 0.0
+        self._voiced.clear()
+
     def _energy_quiet(self, block: Any) -> bool:
         threshold = max(float(vad.SILENCE_RMS_THRESHOLD),
                         self._energy.quiet_floor * vad.CONVERSE_ENDPOINT_FLOOR_MULT)

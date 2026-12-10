@@ -71,7 +71,7 @@ async def test_complete_interaction_past_one_minute(tmp_path, monkeypatch):
     with wave.open(str(next(p for p in paths if p.stem.endswith('-output')))) as wav:
         assert wav.getnframes() == 2400
         assert wav.getframerate() == 24000
-    events = [json.loads(line) for line in next(recording.ROOT.glob('*.jsonl')).read_text().splitlines()]
+    events = [json.loads(line) for line in next(recording.ROOT.glob('input-*.jsonl')).read_text().splitlines()]
     assert events[-1]['frame']['text'] == 'hello'
     audio = [e for e in events if e['event'] == 'audio']
     assert audio[-2]['offset_samples'] == 60 * s._input_rate
@@ -119,7 +119,7 @@ async def test_preroll_burst_keeps_audio_and_following_turn_events(tmp_path, mon
     path = next(p for p in recording.ROOT.glob('*.wav') if not p.stem.endswith('-output'))
     with wave.open(str(path)) as wav:
         assert wav.getnframes() == 200 * 320
-    events = [json.loads(line) for line in next(recording.ROOT.glob('*.jsonl')).read_text().splitlines()]
+    events = [json.loads(line) for line in next(recording.ROOT.glob('input-*.jsonl')).read_text().splitlines()]
     assert events[-3]['frame']['type'] == 'stt_completed'
     assert events[-2]['frame']['type'] == 'turn_done'
     assert events[-1]['event'] == 'recording_ended'
@@ -135,8 +135,11 @@ async def test_overflow_records_why_capture_stopped(tmp_path, monkeypatch):
     r.diagnostic({'type': 'capture_started', 'capture_id': 'capture'})
     r.audio(bytes(640))
     r.audio(bytes(640))
+    # Further callbacks before the close sentinel must not fill its reserved queue slots.
+    r.audio(bytes(640))
+    r.audio(bytes(640))
     await r.wait_closed()
-    events = [json.loads(line) for line in next(recording.ROOT.glob('*.jsonl')).read_text().splitlines()]
+    events = [json.loads(line) for line in next(recording.ROOT.glob('input-*.jsonl')).read_text().splitlines()]
     assert events[-2]['event'] == 'recording_stopped'
     assert events[-1]['event'] == 'recording_ended'
     assert events[-1]['reason'] == 'queue_full'

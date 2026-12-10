@@ -47,13 +47,22 @@ def test_persistence_history_provides_user_message_ids_for_live_and_replay():
     assert replay_frames(history.rows(), None)[0]["text"] == "Question"
 
 
-def test_replay_is_user_and_assistant_text_for_speech():
+def test_replay_is_user_and_assistant_text_as_written():
     frames = replay_frames(ROWS, None)
     assert [(f["message_id"], f["role"], f["text"]) for f in frames] == [
-        ("1", "user", "What is on today?"), ("2", "assistant", "Two things today."),
+        ("1", "user", "What is on today?"), ("2", "assistant", "Two things **today**."),
         ("3", "user", "Remind me"), ("6", "assistant", "Done, Sam."), ("7", "user", "Anything else?")]
     assert all(f["replay"] and f["type"] == "transcript" for f in frames)
     assert frames[1]["turn_id"] == "t1"
+
+
+def test_replay_keeps_the_links_the_reply_was_written_with():
+    rows = [row(1, "user", "Which PR?", platform_message_id="t1"),
+            row(2, "assistant", "That is #181: [it](https://github.com/Keryxion/arya-macos/pull/181) — "
+                                "or https://sakura.z13.org/voice-debugger/ for the debugger.")]
+    assert replay_frames(rows, None)[1]["text"] == (
+        "That is #181: [it](https://github.com/Keryxion/arya-macos/pull/181) — "
+        "or https://sakura.z13.org/voice-debugger/ for the debugger.")
 
 
 def test_after_replays_only_what_follows_and_unknown_after_gets_recent():
@@ -125,7 +134,7 @@ def test_output_id_is_the_stored_reply_that_said_it():
     rows = [row(1, "user", "hi", platform_message_id="t1"), row(2, "assistant", "Your **timer** is done."),
             row(3, "user", "[wake]"), row(4, "assistant", "Dinner at six.")]
     asyncio, ids = _ids(rows)
-    assert asyncio.run(ids.output_id("Your timer is done.")) == "2"
+    assert asyncio.run(ids.output_id("Your **timer** is done.")) == "2"
     assert asyncio.run(ids.output_id("something reworded")) == "4"
     asyncio, ids = _ids([])
     assert asyncio.run(ids.output_id("anything")) is None
@@ -196,3 +205,10 @@ async def test_relay_drops_encoding_finished_for_replaced_socket(monkeypatch, ki
     assert old_frames == new_frames == []
     await relay.send_bytes(b'pcm')
     assert new_frames == [b'new-format']
+
+
+def test_replay_keeps_line_breaks_within_and_between_messages():
+    rows = [{"id": 1, "role": "user", "content": "List them"},
+            {"id": 2, "role": "assistant", "content": "Checking."},
+            {"id": 3, "role": "assistant", "content": "Found:\n\n- one\n- two"}]
+    assert replay_frames(rows, None)[1]["text"] == "Checking.\n\nFound:\n\n- one\n- two"

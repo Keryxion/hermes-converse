@@ -11,6 +11,7 @@ permissions:
 jobs:
   pytest:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -22,7 +23,8 @@ jobs:
           cd hermes-agent
           source ./activate --test-extras all,voice
           cd ..
-          python -m pip install pytest pytest-asyncio numpy av pyyaml
-          python -m pytest
+          python -m pip install pytest pytest-asyncio numpy av pyyaml 'Authlib>=1.9.10,<2' 'PyJWT>=2.10,<3'
+          # A test stuck for two minutes dumps every thread's stack and ends the run.
+          python -m pytest -v -o faulthandler_timeout=120 -o faulthandler_exit_on_timeout=true
         env:
           HERMES_AGENT_ROOT: ${{ github.workspace }}/hermes-agent

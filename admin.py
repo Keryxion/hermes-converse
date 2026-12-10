@@ -1,8 +1,8 @@
 """``GET /v1/audio/admin``: one WebSocket for software that manages the devices (specs/admin.md).
 
 An admin connection is sent every device and each change to one, and can announce on devices
-and set their mute and volume. A device's mute and volume are the device's own last reports,
-kept only while it is attached.
+and set their mute, volume, model and reasoning level. A device's mute and volume are the device's
+own last reports, kept only while it is attached.
 """
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import contextlib
 import json
 import ipaddress
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
@@ -18,6 +19,7 @@ from typing import Any, Callable, Optional
 from aiohttp import ClientSession, ClientTimeout, web
 
 from .auth import verify_api_key
+from .model_selection import parse_model_selection, public_model_catalog
 from .named import DeviceStore, normalize_name
 
 logger = logging.getLogger(__name__)
@@ -26,6 +28,7 @@ ROUTE_PATH = "/v1/audio/admin"
 REMOVE_AFTER = 30 * 86400  # seconds unattached before a device is removed
 PURGE_INTERVAL = 3600.0  # seconds between removals of devices that have ended
 SET_TIMEOUT = 2.0  # seconds a `set` waits for the device's report
+MODEL_TIMEOUT = 5.0  # seconds a `set` waits for a model or reasoning change
 HTTP_TIMEOUT = ClientTimeout(total=30, connect=5)
 
 
@@ -40,6 +43,7 @@ class _Attached:
     ws: Any
     muted: Optional[bool] = None
     volume: Optional[float] = None
+    current_model: Optional[dict] = None
     reports: dict = field(default_factory=lambda: {"muted": 0, "volume": 0})
     waiters: list[asyncio.Future] = field(default_factory=list)  # `set` requests awaiting its next report
 
@@ -66,9 +70,35 @@ def client_address(request: web.Request) -> Optional[str]:
     return None
 
 
+def _model_command(model: Any, provider: Any, reasoning: Any) -> Optional[dict]:
+    """The ``/model`` or ``/reasoning`` command a `set` asks for; None when it asks for neither."""
+    if model is None and provider is None and reasoning is None:
+        return None
+    try:
+        parse_model_selection({"model": model, "provider": provider})
+    except ValueError:
+        raise BadRequest from None
+    # The words are joined into one command line: none may add words or flags of its own.
+    if any(value is not None and (value.split() != [value] or value.startswith("-")) for value in (model, provider)):
+        raise BadRequest
+    if reasoning is not None and not (isinstance(reasoning, str) and re.fullmatch(r"[a-z]{1,20}", reasoning)):
+        raise BadRequest
+    if model is None:
+        return {"type": "command", "name": "reasoning", "args": [reasoning]}
+    if model == "reset":
+        if provider is not None or reasoning is not None:
+            raise BadRequest
+        return {"type": "command", "name": "model", "args": ["reset"]}
+    args = [model, *(["--provider", provider] if provider else []),
+            *(["--reasoning", reasoning] if reasoning else []), "--session"]
+    return {"type": "command", "name": "model", "args": args}
+
+
 class Admin:
-    def __init__(self, devices: DeviceStore, hub: Any, base_url: Callable[[], str]) -> None:
+    def __init__(self, devices: DeviceStore, hub: Any, base_url: Callable[[], str],
+                 model_options: Optional[Callable] = None) -> None:
         self._devices, self._hub, self._base_url = devices, hub, base_url
+        self._model_options = model_options
         self._attached: dict[str, _Attached] = {}  # device_name -> its voice connection
         self._seen: dict[str, dict] = {}  # device_name -> its stored last_attached and address
         self._sockets: set[web.WebSocketResponse] = set()
@@ -77,8 +107,9 @@ class Admin:
 
     # ── the voice route's side ──
 
-    def attach(self, device_name: str, attachment: Any, ws: Any, address: Optional[str]) -> None:
-        self._attached[device_name] = _Attached(attachment, ws)
+    def attach(self, device_name: str, attachment: Any, ws: Any, address: Optional[str],
+               current_model: Optional[dict] = None) -> None:
+        self._attached[device_name] = _Attached(attachment, ws, current_model=current_model)
         self._seen[device_name] = {"address": address}
         self._record(device_name)
         self._changed(device_name)
@@ -154,6 +185,13 @@ class Admin:
         if changed:
             self._changed(device_name)
 
+    def model_reported(self, device_name: str, attachment: Any, current_model: dict) -> None:
+        """The device's model and reasoning level as read after a command."""
+        entry = self._attached.get(device_name)
+        if entry is not None and entry.attachment is attachment and entry.current_model != current_model:
+            entry.current_model = current_model
+            self._changed(device_name)
+
     @staticmethod
     def _settle(entry: _Attached) -> None:
         for waiter in entry.waiters:
@@ -167,7 +205,8 @@ class Admin:
         entry = self._attached.get(device_name)
         return {"device_name": device_name, "attached": entry is not None,
                 "muted": entry.muted if entry else None, "volume": entry.volume if entry else None,
-                "address": self._seen.get(device_name, {}).get("address")}
+                "address": self._seen.get(device_name, {}).get("address"),
+                "current_model": entry.current_model if entry else None}
 
     def _changed(self, device_name: str) -> None:
         for ws in self._sockets:
@@ -208,23 +247,34 @@ class Admin:
                 except (ValueError, TypeError):
                     continue
                 if isinstance(frame, dict) and isinstance(frame.get("request_id"), str):
-                    self._spawn(self._request(ws, frame))  # a `set` waiting on a device holds up nothing
+                    self._spawn(self._request(ws, frame, key.strip()))  # a `set` waiting on a device holds up nothing
         finally:
             self._sockets.discard(ws)
         return ws
 
-    async def _request(self, ws: web.WebSocketResponse, frame: dict) -> None:
+    async def _request(self, ws: web.WebSocketResponse, frame: dict, key: str) -> None:
         try:
-            handler = {"announce": self._announce, "set": self._set}.get(frame.get("type"))
-            if handler is None:
-                raise BadRequest
-            outcome = await handler(frame)
+            if frame.get("type") == "models":
+                outcome = await self._models(key)
+            else:
+                handler = {"announce": self._announce, "set": self._set}.get(frame.get("type"))
+                if handler is None:
+                    raise BadRequest
+                outcome = await handler(frame)
         except BadRequest:
             outcome = {"error": "bad_request"}
         except Exception:
             logger.exception("converse admin: %s failed", frame.get("type"))
             return
         self._send(ws, {"type": "result", "request_id": frame["request_id"], **outcome})
+
+    async def _models(self, key: str) -> dict:
+        try:
+            async with ClientSession(timeout=HTTP_TIMEOUT) as http:
+                return public_model_catalog(await self._model_options(self._base_url(), key, http))
+        except Exception:
+            logger.warning("converse admin: model catalog unavailable", exc_info=True)
+            return {"error": "failed"}
 
     async def _announce(self, frame: dict) -> dict:
         message, target = frame.get("message"), frame.get("target", sorted(self._attached))
@@ -269,7 +319,8 @@ class Admin:
     async def _set(self, frame: dict) -> dict:
         name = frame.get("device_name")
         wanted = {key: frame[key] for key in ("muted", "volume") if key in frame}
-        if (not isinstance(name, str) or not wanted
+        command = _model_command(frame.get("model"), frame.get("provider"), frame.get("reasoning"))
+        if (not isinstance(name, str) or not (wanted or command)
                 or not isinstance(wanted.get("muted", False), bool) or not _is_level(wanted.get("volume", 0))):
             raise BadRequest
         name = normalize_name(name)
@@ -277,5 +328,26 @@ class Admin:
         if entry is None:
             await self._load()
             return {"error": "not_attached" if name in self._seen else "unknown_device"}
-        await self._send_controls(entry, wanted)
-        return {"device": self._device(name)}
+        outcome = {}
+        if command is not None:
+            change = getattr(entry.attachment, "change_model", None)
+            task = change(command) if change else None
+            if task is None:
+                return {"error": "change_pending" if change else "not_attached"}
+        if wanted:
+            await self._send_controls(entry, wanted)
+        if command is not None:
+            # A change waits for the running turn; past this it is answered as still pending.
+            await asyncio.wait([task], timeout=MODEL_TIMEOUT)
+            if not task.done():
+                outcome["pending"] = True
+                # Sent even when nothing changed: it is how the admin learns the wait is over.
+                task.add_done_callback(lambda _: self._changed(name))
+            elif task.cancelled() or task.result() is None:
+                return {"error": "not_attached"}
+            elif "error" in task.result():
+                # Any mute or volume in the same request has already gone to the device.
+                return {"error": task.result()["error"], "device": self._device(name)}
+            else:
+                outcome["reply"] = task.result()["reply"]
+        return {"device": self._device(name), **outcome}
