@@ -63,7 +63,10 @@ which replaces the plugin's code and carries the user's own untracked files acro
 (`"install --force --ref is the documented way to move a pin, so a reinstall of the same source is
 an update: it replaces the plugin's code, never the user's state."`). Edits to tracked plugin files
 are the exception: the installer stashes them under `plugins-backup/<plugin>-<old sha>` instead of
-carrying them into the new checkout, and tells you to re-apply them by hand.
+carrying them into the new checkout, and tells you to re-apply them by hand. Carried files also win
+over same-path files in the new revision, so if the new release adds a file where you keep an
+untracked one, your copy shadows the pinned code — check for and resolve such collisions before
+reinstalling.
 
 ## Cutting a version
 
@@ -83,8 +86,8 @@ carrying them into the new checkout, and tells you to re-apply them by hand.
    own result is the Crow pipeline run of `.crow/arya-test.yaml` for that commit, and the report the
    suite posts as a comment on the deployed pull request. Prefer a commit the live suite has
    actually run green against. When there is none, cut the tag anyway rather than leave `/start/`
-   tracking `main`, but say in the changelog entry which suites did and did not run — that is what
-   v0.1.0 does.
+   tracking `main`, but say in the changelog entry which suites ran and how each ended — a failed
+   live suite is recorded as failed, not merely as run. That is what v0.1.0 does.
 3. Tag and release that commit:
 
    ```bash
@@ -101,7 +104,7 @@ carrying them into the new checkout, and tells you to re-apply them by hand.
    header, `README.md` (the SHA, the `v<version>` tag link, the snapshot date, and the notes on what
    the pin lacks), the install command on <https://keryxion.dev/start/> (in
    `Keryxion/keryxion.dev`, `site/start/index.html`), and the `CHANGELOG.md` entry — record the
-   tagged SHA and which suites ran against it (step 2's Test run, and the live suite only if it
-   actually ran). On the site the merge is the publication.
+   tagged SHA and each suite's result (step 2's Test run, and the live suite only if it actually
+   ran — a failure is recorded as a failure). On the site the merge is the publication.
 5. Check that the `requires_hermes` floor quoted on `/start/` and in `README.md`'s Requirements
    paragraph both still match `plugin.yaml` at the new tag.
