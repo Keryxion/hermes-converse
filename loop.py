@@ -760,9 +760,10 @@ class ConverseSession:
         if self._endpointing_at_commit is not None:
             self._endpointing, self._endpointing_at_commit = self._endpointing_at_commit, None
 
-    def attach_device(self, device_name: Optional[str]) -> None:
-        """The device this session's microphone belongs to: its input gain starts from what was learned before."""
-        self._level.attach(device_name)
+    def attach_device(self, device_name: Optional[str], store: Any = None) -> None:
+        """The device this session's microphone belongs to: its input gain starts from what was learned before.
+        ``store`` (the DeviceStore) keeps it."""
+        self._level.attach(device_name, store)
 
     @_session_state
     def feed_audio(self, pcm: bytes, record: Callable[[bytes], None]) -> None:
