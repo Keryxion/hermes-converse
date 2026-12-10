@@ -5,9 +5,25 @@ import threading
 import pytest
 
 from hermes_converse import route, tracing
+from tests.test_arbitrate import _arbitrator
 from tests.test_arbitrate_integration import _audio_turn, _connect, _patch, _speech_seams
 from tests.test_route import Harness, _speech_then_silence_pcm
 from tests.test_tracing import otel
+
+
+@pytest.mark.asyncio
+async def test_election_records_model_per_claim(otel):
+    arb = await _arbitrator()
+    wake = {'type': 'wake', 'wake_word': 'Hey Arya'}
+    replies = await asyncio.gather(*(
+        route._wake_response(dict(wake, claim_id=device, model_sha256=digest, confidence=score),
+                       arbitrator=arb, device_id=device)
+        for device, digest, score in [('d1', 'f' * 64, .4), ('d2', '0' * 64, .9)]))
+    assert [reply['type'] for reply in replies] == ['wake_deny', 'wake_grant']
+    election, = otel[2].get_finished_spans()
+    assert election.name == 'voice.wake.election'
+    claims = [event.attributes for event in election.events if event.name == 'wake.claim']
+    assert {e['claim_id']: e['wake.model.sha256'] for e in claims} == {'d1': 'f' * 64, 'd2': '0' * 64}
 
 
 @pytest.mark.asyncio

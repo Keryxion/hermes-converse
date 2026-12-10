@@ -41,21 +41,6 @@ async def test_rank_and_echo_client_ids(first, second, winner):
     assert [r[2] for r in results] == ['client-1', 'client-2']
 
 
-@pytest.mark.asyncio
-async def test_election_records_model_per_claim(monkeypatch):
-    claims = []
-    monkeypatch.setattr('hermes_converse.arbitrate.emit_span',
-                        lambda *args, events: claims.extend(event for _, _, event in events))
-    arb = await _arbitrator()
-    wake = {'type': 'wake', 'wake_word': 'Hey Arya'}
-    replies = await asyncio.gather(*(
-        _wake_response(dict(wake, claim_id=device, model_sha256=digest, confidence=score),
-                       arbitrator=arb, device_id=device)
-        for device, digest, score in [('d1', 'f' * 64, .4), ('d2', '0' * 64, .9)]))
-    assert [reply['type'] for reply in replies] == ['wake_deny', 'wake_grant']
-    assert {e['claim_id']: e['wake.model.sha256'] for e in claims} == {'d1': 'f' * 64, 'd2': '0' * 64}
-
-
 @pytest.mark.parametrize('metadata,expected', [
     ({'model_sha256': 'ab' * 32}, 'ab' * 32), ({}, None),
     ({'model_sha256': 42}, None), ({'model_sha256': 'A' * 64}, None),

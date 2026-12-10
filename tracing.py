@@ -38,7 +38,7 @@ _ATTRIBUTE_KEYS = frozenset({
     # election and its claim events
     "election_id", "election.policy", "election.window_ms", "election.claims", "election.decided_by",
     "election.immediate", "election.winner_claim_id", "wake_word", "wake.confidence", "wake.volume",
-    "wake.heard_at", "claim.arrival", "claim.outcome", "decision.sent",
+    "wake.heard_at", "wake.model.sha256", "claim.arrival", "claim.outcome", "decision.sent",
     # barge-in: the interrupt event, then the per-turn summary
     "interrupt.cause", "interrupt.phase", "interrupt.result", "interrupt.next_turn_id",
     "vad.probability", "vad.level", "vad.threshold", "input.gain_db",
