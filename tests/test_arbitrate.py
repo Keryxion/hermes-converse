@@ -6,7 +6,7 @@ import pytest
 from hermes_converse.arbitrate import (
     Arbitrator, DeviceAnnounce, LocalBus, POLICY_FIRST_TO_ENDPOINT, WakeClaim,
 )
-from hermes_converse.route import MAX_WAKE_MESSAGE_CHARS, _wake_response
+from hermes_converse.route import MAX_WAKE_MESSAGE_CHARS, _trace_immediate_wake, _wake_response
 from hermes_converse.settings import load_settings
 
 
@@ -39,6 +39,38 @@ async def test_rank_and_echo_client_ids(first, second, winner):
     assert sum(r[0] for r in results) == 1
     assert [r[1] for r in results] == [winner, winner]
     assert [r[2] for r in results] == ['client-1', 'client-2']
+
+
+@pytest.mark.asyncio
+async def test_election_records_model_per_claim(monkeypatch):
+    claims = []
+    monkeypatch.setattr('hermes_converse.arbitrate.emit_span',
+                        lambda *args, events: claims.extend(event for _, _, event in events))
+    arb = await _arbitrator()
+    wake = {'type': 'wake', 'wake_word': 'Hey Arya'}
+    replies = await asyncio.gather(*(
+        _wake_response(dict(wake, claim_id=device, model_sha256=digest, confidence=score),
+                       arbitrator=arb, device_id=device)
+        for device, digest, score in [('d1', 'f' * 64, .4), ('d2', '0' * 64, .9)]))
+    assert [reply['type'] for reply in replies] == ['wake_deny', 'wake_grant']
+    assert {e['claim_id']: e['wake.model.sha256'] for e in claims} == {'d1': 'f' * 64, 'd2': '0' * 64}
+
+
+@pytest.mark.parametrize('metadata,expected', [
+    ({'model_sha256': 'ab' * 32}, 'ab' * 32), ({}, None),
+    ({'model_sha256': 42}, None), ({'model_sha256': 'A' * 64}, None),
+    ({'model_sha256': '0' * 63}, None),
+])
+def test_immediate_wake_model_is_optional(monkeypatch, metadata, expected):
+    claims = []
+    monkeypatch.setattr('hermes_converse.route.emit_span',
+                        lambda *args, events: claims.extend(event for _, _, event in events))
+    _trace_immediate_wake(dict(metadata, claim_id='one', wake_word='Arya'), session=None, sent=True)
+    assert claims[0]['claim.outcome'] == 'granted'
+    if expected is None:
+        assert 'wake.model.sha256' not in claims[0]
+    else:
+        assert claims[0]['wake.model.sha256'] == expected
 
 
 @pytest.fixture

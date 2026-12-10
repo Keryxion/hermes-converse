@@ -53,6 +53,7 @@ class WakeClaim:
     arrival: int = 0
     device_name: Optional[str] = None
     session_id: Optional[str] = None
+    model_sha256: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -209,13 +210,15 @@ class Arbitrator:
         self, device_id: str, *, claim_id: str, wake_word: str,
         confidence: Optional[float] = None, heard_at: Optional[float] = None,
         volume: Optional[float] = None, track_sent: bool = False,
+        model_sha256: Optional[str] = None,
     ) -> WakeDecision:
         """:meth:`claim_wake`, returning the claim and the winning claim of its election."""
         async with self._lock:
             if device_id not in self._devices:
                 return WakeDecision(False, claim_id)
             claim = WakeClaim(claim_id, device_id, wake_word, confidence, heard_at, volume,
-                              time.monotonic(), time.time_ns(), 0, *self._labels.get(device_id, (None, None)))
+                              time.monotonic(), time.time_ns(), 0, *self._labels.get(device_id, (None, None)),
+                              model_sha256=model_sha256)
             if self.policy == POLICY_FIRST_TO_ENDPOINT:
                 election = _WakeElection(wake_word, claim.claimed_at)
                 election.immediate = True
@@ -314,6 +317,8 @@ class Arbitrator:
                          "wake.confidence": claim.confidence, "wake.volume": claim.volume,
                          "wake.heard_at": claim.heard_at, "claim.arrival": claim.arrival,
                          "claim.outcome": record.outcome or "error"}
+                if claim.model_sha256 is not None:
+                    event["wake.model.sha256"] = claim.model_sha256
                 if record.sent is not None:
                     event["decision.sent"] = record.sent
                 events.append(("wake.claim", claim.received_ns, event))
