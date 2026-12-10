@@ -669,6 +669,7 @@ After ready, send immediately on local detection and buffer microphone audio:
 |---|---|
 | `claim_id` | Required nonempty string, unique per detection on this socket, including after timeout. |
 | `wake_word` | Required exact nonempty detected phrase. Spelling/case must match to compete; Arya and Hey Arya elect separately. |
+| `model_sha256` | Optional lowercase SHA-256 of the loaded model bytes that produced this detection. Used only for tracing. |
 | `confidence` | Optional numeric 0–1 detector confidence; higher wins. |
 | `volume` | Optional numeric 0–1 wake RMS (PCM16 RMS / 32768), not dB; higher wins. |
 | `heard_at` | Optional numeric Unix ms at detection; earlier wins. Requires comparable clocks. |

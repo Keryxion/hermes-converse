@@ -525,6 +525,11 @@ def _wake_number(raw: Any, *, maximum: Optional[float] = None) -> Optional[float
     return number
 
 
+def _wake_model_sha256(frame: dict) -> Optional[str]:
+    value = frame.get("model_sha256")
+    return value if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) else None
+
+
 async def _wake_response(frame: dict, *, arbitrator: Optional[Arbitrator], device_id: str,
                          track_sent: bool = False) -> dict:
     """Answer a cooperative claim without changing any audio/turn state."""
@@ -538,7 +543,8 @@ async def _wake_response(frame: dict, *, arbitrator: Optional[Arbitrator], devic
             device_id, claim_id=claim_id, wake_word=wake_word,
             confidence=_wake_number(frame.get("confidence"), maximum=1),
             heard_at=_wake_number(frame.get("heard_at")),
-            volume=_wake_number(frame.get("volume"), maximum=1), track_sent=track_sent)
+            volume=_wake_number(frame.get("volume"), maximum=1), track_sent=track_sent,
+            model_sha256=_wake_model_sha256(frame))
     reply = {"type": "wake_grant" if decision.granted else "wake_deny",
              "claim_id": claim_id, "wake_word": wake_word}
     if not decision.granted and decision.winner is not None:
@@ -619,6 +625,8 @@ def _trace_immediate_wake(frame: dict, *, session: Any, sent: bool) -> None:
              "wake.volume": _wake_number(frame.get("volume"), maximum=1),
              "wake.heard_at": _wake_number(frame.get("heard_at")), "claim.arrival": 1,
              "claim.outcome": "granted", "decision.sent": sent}
+    if (digest := _wake_model_sha256(frame)) is not None:
+        claim["wake.model.sha256"] = digest
     emit_span("voice.wake.election", now, now, {
         "election_id": uuid.uuid4().hex, "election.policy": "off", "election.window_ms": 0,
         "election.claims": 1, "election.immediate": True, "election.winner_claim_id": frame.get("claim_id"),

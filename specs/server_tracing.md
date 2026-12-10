@@ -77,9 +77,8 @@ token and first PCM, and `next_action`.
 
 ## Wake elections
 
-Record one `voice.wake.election` span for each election, from its first claim
-to its decision, with the policy and the window. Record each claim as an event
-on it:
+Record one `voice.wake.election` span for each election, from first claim to decision.
+Include the policy, window, and a `wake.claim` event for each claim:
 
 | For each claim | Value |
 |---|---|
@@ -87,6 +86,7 @@ on it:
 | `session.id` | Its socket's session. |
 | `claim_id` | As received. |
 | `wake_word` | As received. |
+| `wake.model.sha256` | The claim’s `model_sha256`, when it is a valid lowercase SHA-256. |
 | Ranking inputs | Confidence, volume, and `heard_at`, when the client sent them. |
 | Arrival order | Its position among the claims received. |
 | Outcome | `granted`, `denied`, `withdrawn`, or `error`. |
