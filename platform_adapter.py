@@ -284,6 +284,11 @@ class ConverseAdapter(BasePlatformAdapter):
             return
         turn = self._own(event)
         if turn is None:
+            waiting = self._turns.get(chat_id)
+            if waiting is not None and not waiting.started and waiting.outcome is None:
+                # Its reply would be dropped as status text until the turn times out.
+                logger.warning("converse: gateway message %s is not the waiting voice turn %s",
+                               event.message_id, waiting.event.message_id)
             self._server_turns[chat_id] = ServerTurn()
             return
         turn.started = True
