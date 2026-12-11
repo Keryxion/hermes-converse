@@ -1753,12 +1753,15 @@ def test_outbound_question_explicitly_opens_listening():
     assert _turn_done_frame(sent)["next_action"] == "listen"
 
 
-def test_driver_does_not_speak_a_silent_reply():
+@pytest.mark.parametrize("marker", ["[SILENT]", "NO_REPLY"])
+def test_driver_does_not_speak_a_silent_reply(marker):
     assert _spoken_bytes(_run_driver(_FakeConverseSession(["hi"]), [], ["Hello."])) == b"Hello."
-    sent = _run_driver(_FakeConverseSession(["never mind"]), [], ["[SILENT]"])
-    assert _spoken_bytes(sent) == b""
-    assert not any(isinstance(f, dict) and f.get("type") == "transcript" and f.get("role") == "assistant"
-                   for f in sent)
+    sent = _run_driver(_FakeConverseSession(["never mind", "what time is it"]), [], [marker, "Noon."],
+                       transcripts=True)
+    assert _spoken_bytes(sent) == b"Noon."
+    assert [f["text"] for f in sent if isinstance(f, dict) and f.get("type") == "transcript"
+            and f.get("role") == "assistant"] == ["Noon."]
+    assert _types(sent).count("turn_done") == 2 and "error" not in _types(sent)
 
 
 def test_a_synthesis_failure_ends_the_turn_as_a_failure():

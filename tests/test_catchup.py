@@ -65,6 +65,12 @@ def test_replay_keeps_the_links_the_reply_was_written_with():
         "or https://sakura.z13.org/voice-debugger/ for the debugger.")
 
 
+def test_replay_drops_a_silence_marker_that_follows_text():
+    rows = [row(1, "user", "Check it", platform_message_id="t1"),
+            row(2, "assistant", "Checking."), row(3, "assistant", "NO_REPLY")]
+    assert replay_frames(rows, None)[1]["text"] == "Checking."
+
+
 def test_after_replays_only_what_follows_and_unknown_after_gets_recent():
     assert [f["message_id"] for f in replay_frames(ROWS, "2")] == ["3", "6", "7"]
     assert replay_frames(ROWS, "7") == []
