@@ -38,35 +38,42 @@ _session: Any = None
 _failure: Optional[str] = None
 
 
-def _model_path() -> Path:
+def model_path(name: str) -> Path:
     from hermes_constants import get_hermes_home
 
-    return get_hermes_home() / "cache" / "voice" / _MODEL_FILE
+    return get_hermes_home() / "cache" / "voice" / name
+
+
+def _model_path() -> Path:
+    return model_path(_MODEL_FILE)
 
 
 def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _ensure_model() -> Path:
-    """Return the verified model path, downloading it once."""
-    path = _model_path()
-    if path.is_file() and _sha256(path) == _MODEL_SHA256:
+def ensure_model(path: Path, url: str, sha256: str) -> Path:
+    """Return the verified model at *path*, downloading it once."""
+    if path.is_file() and _sha256(path) == sha256:
         return path
     path.parent.mkdir(parents=True, exist_ok=True)
-    logger.info("silero vad: downloading %s (one-time, ~1.3 MB)", _MODEL_FILE)
+    logger.info("voice model: downloading %s (one-time)", path.name)
     # Unique temporary files avoid races between gateway/doctor processes. Bound network waits.
-    fd, tmp_name = tempfile.mkstemp(prefix=_MODEL_FILE, suffix=".part", dir=path.parent)
+    fd, tmp_name = tempfile.mkstemp(prefix=path.name, suffix=".part", dir=path.parent)
     tmp = Path(tmp_name)
     try:
-        with os.fdopen(fd, "wb") as target, urllib.request.urlopen(_MODEL_URL, timeout=15) as source:
+        with os.fdopen(fd, "wb") as target, urllib.request.urlopen(url, timeout=15) as source:
             target.write(source.read())
-        if _sha256(tmp) != _MODEL_SHA256:
-            raise RuntimeError("silero vad model checksum mismatch")
+        if _sha256(tmp) != sha256:
+            raise RuntimeError(f"voice model checksum mismatch: {path.name}")
         os.replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
     return path
+
+
+def _ensure_model() -> Path:
+    return ensure_model(_model_path(), _MODEL_URL, _MODEL_SHA256)
 
 
 def load_silero_session() -> tuple[Any, Optional[str]]:

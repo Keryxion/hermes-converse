@@ -47,6 +47,11 @@ config_schema:
     choices: [silero, energy]
     default: silero
     description: "Speech detection: Silero with automatic energy fallback, or energy only. Smart Turn is configured separately."
+  denoise_model:
+    type: str
+    choices: [none, dtln]
+    default: none
+    description: "Noise suppression for speech detection and transcription while listening (16 kHz input only). Replies are interrupted on raw audio."
   name:
     type: str
     default: "Arya"
