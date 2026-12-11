@@ -1,6 +1,8 @@
 """The session's input gain (level.py, specs/audio.md): a quiet device's speech is heard, a normal one
 is left alone, and the gain holds still while a turn is under way."""
 import asyncio
+import json
+import time
 import wave
 from pathlib import Path
 
@@ -10,6 +12,7 @@ import pytest
 from hermes_converse import level
 from hermes_converse.level import InputLevel
 from hermes_converse.loop import ConverseSession
+from hermes_converse.named import DeviceStore
 from hermes_converse.silero_vad import load_silero_session as real_silero  # before conftest stubs it
 
 JFK = Path(__file__).parent / "fixtures" / "jfk-4s.wav"
@@ -104,22 +107,52 @@ async def test_quiet_speech_is_heard_on_an_echo_floor(monkeypatch, attenuation_d
 
 def test_a_devices_floor_carries_over_to_its_next_session(monkeypatch, tmp_path):
     """An Echo reconnects on every server restart: its next session starts from the floor it had."""
-    store = tmp_path / "input-levels.json"
-    monkeypatch.setattr(level, "_store_path", lambda: store)
+    monkeypatch.setattr(level, "_store_path", lambda: None)
+    devices = DeviceStore(tmp_path / "devices.db")
+    devices.reserve("Hermes", "Den Echo")
     monkeypatch.setattr(level, "_floors", None)
     first = InputLevel(np)
-    first.attach("Den Echo")
+    first.attach("Den Echo", devices)
     for i in range(40):
         first.apply(block(3, i), learn=True)
     learned = first.gain
-    assert learned > 5 and store.is_file()
-    monkeypatch.setattr(level, "_floors", None)            # a server restart: read back from the file
+    saved = devices.settings()["Den Echo"]["input_floor"]
+    assert learned > 5 and saved["rms"] > 0 and saved["blocks"] >= 10 and time.time() - saved["at"] < 60
+    monkeypatch.setattr(level, "_floors", None)            # a server restart: read back from the database
     second = InputLevel(np)
-    second.attach("Den Echo")
+    second.attach("Den Echo", DeviceStore(tmp_path / "devices.db"))
     assert second.gain == pytest.approx(learned, rel=0.2)
     other = InputLevel(np)
-    other.attach("Kitchen")
+    other.attach("Kitchen", devices)
     assert other.gain == 1.0
+
+
+def test_a_floor_not_learned_for_a_month_is_not_a_starting_point(monkeypatch, tmp_path):
+    monkeypatch.setattr(level, "_store_path", lambda: None)
+    monkeypatch.setattr(level, "_floors", None)
+    devices = DeviceStore(tmp_path / "devices.db")
+    devices.reserve("Hermes", "Den Echo")
+    devices.update_settings("Den Echo", input_floor={"rms": 3.0, "at": int(time.time()) - 31 * 86400, "blocks": 600},
+                            other="kept")
+    lv = InputLevel(np)
+    lv.attach("Den Echo", devices)
+    assert lv.gain == 1.0
+    for i in range(40):
+        lv.apply(block(3, i), learn=True)
+    settings = devices.settings()["Den Echo"]
+    assert settings["other"] == "kept" and time.time() - settings["input_floor"]["at"] < 60
+
+
+def test_a_floor_saved_by_an_earlier_release_is_still_read(monkeypatch, tmp_path):
+    legacy = tmp_path / "input-levels.json"
+    legacy.write_text(json.dumps({"Den Echo": 3.0}))
+    monkeypatch.setattr(level, "_store_path", lambda: legacy)
+    monkeypatch.setattr(level, "_floors", None)
+    devices = DeviceStore(tmp_path / "devices.db")
+    devices.reserve("Hermes", "Den Echo")
+    lv = InputLevel(np)
+    lv.attach("Den Echo", devices)
+    assert lv.gain > 5
 
 
 def test_a_sentence_nobody_detected_yet_does_not_lower_the_gain():

@@ -434,7 +434,7 @@ class ConverseRoute:
         device_name = device.device_name
         session.device_name = device_name
         if hasattr(session, "attach_device"):
-            session.attach_device(device_name)
+            await asyncio.to_thread(session.attach_device, device_name, self._devices)
         connection_trace = _connection_trace(ws)
         if connection_trace is not None:
             connection_trace.set(**{"session.id": session.session_id, "device_name": device_name})
