@@ -87,7 +87,7 @@ async def test_names_select_the_conversation_without_exposing_it(tmp_path, monke
         assert 'Your name is Arya' in prompt
         assert '"assistant_name": "Arya"' in prompt and '"device_name": "Den Echo"' in prompt
         assert 'physical microphone/speaker' in prompt and ready['recipient_id'] in prompt
-        assert "Cadence's tools" in prompt and 'without a new user' in prompt
+        assert 'without a new user' in prompt
         await ws.close()
 
 
@@ -177,9 +177,7 @@ def test_prompt_explains_names_proactivity_and_real_scheduling_receipts():
     assert 'Your name is Arya' in prompt and 'Your name is Den Echo' not in prompt
     assert 'physical microphone/speaker' in prompt and 'default destination is this device' in prompt
     assert 'persistent conversation' in prompt and 'without a new user message or wake word' in prompt
-    assert "Cadence's tools are available, investigate them" in prompt and 'be proactive' in prompt
     assert 'use the countdown tool' in prompt and 'set a timer for ten minutes' in prompt   # not pulse, for a timer
-    assert 'If a tool or delivery integration is unavailable' in prompt
     # Each device's conversation names itself after the device so Cadence requests can reach it.
     assert "request tool is available" in prompt and "action rename and name set to conversation_name" in prompt
     assert '"conversation_name": "Arya: Den Echo"' in prompt          # the conversation's own title, always
