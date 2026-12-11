@@ -945,9 +945,9 @@ class ConverseSession:
                                    else "drain" if self._tail_active else "speaking" if playing
                                    else "thinking" if self._turn_active.is_set()
                                    else "pending" if busy else "idle")
-                    logger.info("converse onset: session=%s turn=%s detector=%s reply_phase=%s probability=%s",
-                                self.session_id, self._active_turn_id, self._detector.name, reply_phase,
-                                probability)
+                    logger.info("converse onset: session=%s turn=%s detector=%s reply_phase=%s probability=%s "
+                                "claim_id=%r", self.session_id, self._active_turn_id, self._detector.name,
+                                reply_phase, probability, self._claim_id)
                     if reply_phase in ("thinking", "speaking", "drain"):
                         interrupt = begin_speech_interrupt(self._trace_of_active_turn(), reply_phase,
                                                            self._detector, gain)
@@ -1585,6 +1585,8 @@ class _Turn:
         self.spoken_parts: list[str] = []
         self.result: dict[str, str] = {}
         self.ns: dict[str, int] = {"turn_start": time.time_ns()}
+        self.activation = "server"  # what started it: wake, speech, text or the server
+        self.claim_id: Optional[str] = None
         self.output: Optional[ConversationOutput] = None
         self.transient = False  # the output is not a message of the conversation
         self.pcm_chunks = 0
@@ -1814,6 +1816,7 @@ async def drive_converse_turns(
         if tt.traceparent:
             meta["traceparent"] = tt.traceparent
         turn = _Turn(transcript, turn_id, meta)
+        turn.activation, turn.claim_id = source, claim_id
         if d.record_transcript is not None:
             d.record_transcript({'type': 'transcript', 'role': 'user', 'text': str(transcript),
                                  **meta, 'activation': {'kind': source, 'claim_id': claim_id}})
@@ -2004,17 +2007,18 @@ async def _run_turn(d: _Driver, turn: _Turn, tt: Any) -> Optional[str]:
                      "standby_tool" if next_action == "standby" else "user_turn")
     # One line per turn that says which turn it was and why it was (or was not) heard. Lengths
     # only: never the transcript or reply text. reply_chars counts streamed deltas, final_chars the
-    # run's final reply, spoken_chars what reached TTS.
+    # run's final reply, spoken_chars what reached TTS. claim_id joins it to its wake decision line.
     outcome = ("cancelled" if cancelled_before_start else "timed_out" if turn.timed_out
                else "barged" if barged else "error" if turn_err else "completed")
     logger.info(
         "converse timing: first_delta=%sms first_sentence=%sms first_pcm=%sms total=%sms "
         "deltas=%d reply_chars=%d session=%s turn=%s outcome=%s final_chars=%d spoken_chars=%d "
-        "pcm_chunks=%d next_action=%s action_source=%s",
+        "pcm_chunks=%d next_action=%s action_source=%s activation=%s claim_id=%r",
         turn.ms("first_delta"), turn.ms("first_sentence"), turn.ms("first_pcm"),
         turn.ms("pcm_done"), len(turn.reply_parts), sum(len(p) for p in turn.reply_parts),
         getattr(session, "session_id", None), turn.turn_id, outcome, len(turn.result.get("reply") or ""),
-        sum(len(p) for p in turn.spoken_parts), turn.pcm_chunks, next_action, action_source)
+        sum(len(p) for p in turn.spoken_parts), turn.pcm_chunks, next_action, action_source,
+        turn.activation, turn.claim_id)
     # Ordinary completion preserves the device's interaction mode. An explicit output question
     # asks for listening, whatever the server believes the device is doing; an ordinary or replayed
     # reply never reopens a released PTT mic. An interrupted, cancelled or failed turn carries nothing:
