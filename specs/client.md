@@ -126,7 +126,6 @@ unknown outcome: its actions may already have happened.
 | `4409 attachment_replaced` | Another socket with the same names replaced this one; stop sending. |
 | `4404 conversation_unavailable` | Show conversation-open failure; do not claim restored context. |
 | `4503 audio_unavailable` | Reconnect with PCM16, which every server provides. |
-| `4410 conversation_changed` | Reconnect immediately; `ready` reports cursor validity. |
 | `conversation_busy` before `ready` | Retry later while earlier work settles. |
 
 ## 3. Client control frames (send anytime)
@@ -149,7 +148,7 @@ Controls are JSON text objects with a `type`:
 | `{"type":"controls","muted":false,"volume":0.4}` | Report microphone mute and playback volume (section 12). |
 | `{"type":"approval_response","approval_id":"...","choice":"once"}` | Answer a screen approval (section 4). |
 
-Close the socket to end the connection. A running turn finishes in the
+Close the socket to detach. A running turn finishes in the
 conversation; send `cancel` first to stop it too. A control the server
 [cannot use](server.md#what-a-control-frame-accepts) is ignored without closing
 the socket, except a bad `wake` (section 8) or `command` (below), which get an error.
@@ -158,8 +157,8 @@ the socket, except a bad `wake` (section 8) or `command` (below), which get an e
 
 A typed message with empty or missing text is ignored. Otherwise it queues behind
 any active turn and its playback tail, then runs as an ordinary turn in the same
-device conversation as speech: a user `transcript` when enabled, then the usual
-`thinking`, reply, and `turn_done` frames. It does not open the microphone or
+device conversation as speech: the usual `thinking`, then a user `transcript`
+when enabled, reply, and `turn_done` frames. It does not open the microphone or
 switch the client to listening; reply audio plays as normal.
 
 ### Push to talk
@@ -196,8 +195,8 @@ Use a gateway command name without a slash and an optional string-array `args`
 Only `new` and its aliases, including `reset`, interrupt before dispatch.
 Other commands preserve capture and playback; `stop` during a run returns busy.
 Model/reasoning writes wait for the run (section 11). After a successful new
-conversation, the server replies then closes `4410 conversation_changed`.
-Reconnect and apply catch-up rules; the old history remains. Countdowns persist.
+conversation the socket stays open: the server replies, then sends `ready` with
+`new_session: true` (section 4). The old history remains. Countdowns persist.
 
 Request the catalog after each `ready`, rather than caching it:
 
@@ -516,20 +515,20 @@ audio work with transcripts off. A user frame is whole; assistant pieces precede
 their speech and append unchanged by turn ID, carrying their own spaces and line breaks:
 
 ```jsonl
-{"type":"transcript","role":"user","turn_id":"turn-42","message_id":"m-123","text":"What's tomorrow?"}
+{"type":"transcript","role":"user","turn_id":"turn-42","text":"What's tomorrow?"}
 {"type":"transcript","role":"assistant","turn_id":"turn-42","text":"The dentist at nine. "}
 {"type":"transcript","role":"assistant","turn_id":"turn-42","text":"Lunch with Sam."}
-{"type":"transcript","role":"assistant","turn_id":"turn-42","message_id":"m-124","text":""}
+{"type":"transcript","role":"assistant","turn_id":"turn-42","text":""}
 ```
 
-Pieces have no `message_id`. Completion adds empty text with the reply's ID,
-which becomes the catch-up cursor; a one-sentence reply still has a closing frame.
-Interrupted/failed replies have no closing frame; silent turns have no assistant
-frame. Ordinary and server-started conversation replies follow this rule.
+The `turn_id` is the only ID, on ordinary and server-started replies alike: every
+frame carries it, and none carries a message ID. Completion adds an empty closing
+frame once the reply is stored; interrupted or failed replies have none, and
+silent turns have no assistant frame.
 Announcements and spoken approval questions have no transcripts or replay.
 
-User transcripts always carry an opaque conversation-unique `message_id` and
-arrive after first thinking but before interruption/error/completion, once stored:
+User transcripts arrive after first thinking but before
+interruption/error/completion, once stored:
 
 | Request cut | Live and replay |
 |---|---|
@@ -549,32 +548,30 @@ hearing. Never send reasoning, tool payloads, credentials, or internal errors.
 
 ### Catching up
 
-Send the last displayed `message_id` as `start.after`, with transcripts enabled.
-After `ready`, before live frames, missing messages arrive whole and display-only:
+The cursor is a `turn_id`: the latest from a user transcript or closing frame,
+live or replayed; no other frame moves it. Send it as `start.after`; after
+`ready`, that turn and every later one arrive display-only, with `replay: true`.
 
-```json
-{"type":"transcript","message_id":"m-124","role":"assistant","turn_id":"turn-41","text":"The dentist at nine and lunch with Sam.","replay":true}
-```
+Replace a replayed turn's display, so the cursor's turn gains a reply it lacked
+and repeats duplicate nothing; append later turns. Without a cursor, the latest
+100 turns with a turn ID arrive. `ready.new_session` is false when `after` is a
+turn ID here, true when it is not or the conversation changed on an open socket;
+when true, clear the view and cursor first; the latest 100 turns with a turn ID
+follow.
 
-Without a cursor, receive the most recent 20. Retain the last displayed ID for
-every connection. When `start` includes `after`, `ready.new_session` tells whether
-it belongs to this conversation: false means append; true means clear the view
-and cursor before showing replay. A brand-new conversation replays nothing.
-
-Replayed replies contain their whole text, even if interrupted or never
-played because the device was away. Replace existing pieces for that turn.
-Silent replies are absent. Replay never starts a turn, timer, audio, request,
-or microphone activation. Replies completed while away are never spoken later.
+Replayed replies contain their whole text, even if interrupted or never played;
+silent replies are absent, replay starts no turn, timer, audio, request, or
+activation, replies completed while away are never spoken later, and it does
+not distinguish interrupted from failed replies — both show as incomplete.
 
 ### Reconnecting during a turn
 
 Discard queued audio on disconnect. A running turn continues on the new socket.
 After `ready`, receive in order:
 
-1. Completed-message replay, including the running request once stored.
-2. With transcripts enabled and reply text available, one assistant replay frame
-   with the running ID and text so far, **without `message_id`**. Replace pieces;
-   this is not a cursor.
+1. Turn replay, including the running request once stored.
+2. With transcripts on and reply text available, one assistant replay frame
+   with the running ID and text so far; replace pieces.
 3. Current `state`, then `thinking` with counters preserved, repeating as usual.
 4. Any pending `approval_request`, with the same approval ID.
 5. Further live text pieces, speech, closing transcript, and `turn_done`.
