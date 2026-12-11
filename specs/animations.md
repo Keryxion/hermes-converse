@@ -146,12 +146,6 @@ screens. Thinking is orange at 1.2 s/lap. Other travelling states use their own
 colors/periods. Keep the center readable; breathing stays breathing, faults pulse.
 The microphone-off badge stays continuously visible alongside compatible motion.
 
-### Hero presentation
-
-Before conversation, an optional larger orb/bars/rings can accompany a configure,
-connect, or talk invitation. Use the compact indicator's rules. The hero can
-scroll away; the compact indicator stays visible.
-
 ## Device adaptations
 
 | Device | Rendering |

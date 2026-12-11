@@ -261,8 +261,7 @@ Use [server tracing](server_tracing.md) for capture, endpoint, STT, generation,
 TTS, and ownership measurements. Log accepted onsets with effective detector,
 input/reply phase, session, and turn ID; an energy candidate alone does not prove
 Silero acceptance. Endpoint traces include mode, windows, wake flag, reason,
-final pause, and longest pause spoken through. Automated regressions use
-deterministic PCM/public speech; private diagnostic recordings stay uncommitted.
+final pause, and longest pause spoken through.
 
 ## Named Aryas
 
@@ -753,15 +752,7 @@ A person at a device with no screen cannot type a command or tap a button for
 one, so they ask: "start over", "compress this, you're getting slow". The agent
 runs a gateway command for its own conversation. `name` is the command without
 a leading slash. `args` is an array of strings, one per argument; omit it for
-no arguments, the same as `[]`. For example:
-
-```json
-{"name":"new","args":[]}
-```
-
-```json
-{"name":"compress","args":["here","3"]}
-```
+no arguments, the same as `[]`: `{"name":"compress","args":["here","3"]}`.
 
 The commands and aliases are the ones listed by the `commands` frame (Commands
 from a device), including plugin commands; there is no separate allowlist. Unknown commands return
@@ -887,14 +878,3 @@ The turn is an ordinary message submitted to the gateway session. Its reply is
 spoken on the device like any other, or not at all when the agent calls
 `speak_this` with `""`. A snooze starts the sequence again once the countdown
 rings again.
-
-### Stopping by voice
-
-The `cancel` wake word does not end a countdown (client spec, section 10).
-The server does not listen for a stop phrase. A person ends a ringing
-countdown with the device's button or tap, which the server learns from the
-device's `countdown` with `ended`, or by asking the assistant.
-
-The assistant's wake word followed by a request is an ordinary turn. The
-countdown keeps its place: the agent ends it with `cancel` or `snooze`, or leaves it
-ringing.

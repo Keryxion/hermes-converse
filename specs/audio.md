@@ -36,6 +36,3 @@ when audio is sent, buffered, and muted.
   and the silence after it counts.
 
 Speech detection must tolerate device-level differences of 30 dB or more.
-At original corpus level, -30 dB, and -40 dB, requests must retain equivalent
-onset, endpoint, and transcript; quiet must not end spoken requests. Speech
-over replies must interrupt at all three levels while reply echo alone does not.
