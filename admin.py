@@ -103,9 +103,54 @@ class Admin:
         self._seen: dict[str, dict] = {}  # device_name -> its stored last_attached and address
         self._sockets: set[web.WebSocketResponse] = set()
         self._tasks: set[asyncio.Task] = set()
+        self._device_locks: dict[str, asyncio.Lock] = {}
         self._purger: Optional[asyncio.Task] = None  # the hourly removal
 
     # ── the voice route's side ──
+
+    def device_lock(self, name: str) -> asyncio.Lock:
+        return self._device_locks.setdefault(name, asyncio.Lock())
+
+    def _removed(self, name: str) -> None:
+        self._seen.pop(name, None)
+        for ws in self._sockets:
+            self._send(ws, {"type": "device_removed", "device_name": name})
+
+    async def _forget(self, frame: dict, *, expired_before: Optional[float] = None) -> dict:
+        name = frame.get("device_name")
+        if not isinstance(name, str) or not name.strip():
+            raise BadRequest
+        name = normalize_name(name)
+        async with self.device_lock(name):
+            if expired_before is not None:
+                settings = (await asyncio.to_thread(self._devices.settings)).get(name, {})
+                last = settings.get("last_attached")
+                if not settings.get("temporary") or not isinstance(last, (int, float)) or last >= expired_before:
+                    return {}
+            chats = await asyncio.to_thread(self._devices.owned_chats, name)
+            if name in self._attached or any(self._hub.attachment(chat) for chat in chats):
+                return {"error": "attached"}
+            try:
+                if not chats or self._hub.gateway is None:
+                    raise RuntimeError("session ownership unavailable; cannot verify deletion")
+                async def cleanup():
+                    for chat in chats:
+                        if self._hub.countdowns is not None:
+                            self._hub.countdowns.forget(chat)
+                        await self._hub.gateway.forget_chat(chat)
+                    await asyncio.to_thread(self._devices.forget, name)
+                # Cancellation must not release the device lock while a DB worker still deletes.
+                task = asyncio.create_task(cleanup())
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    await task
+                    raise
+            except Exception:
+                logger.warning("converse: device cleanup failed", exc_info=True)
+                return {"error": "failed"}
+            self._removed(name)
+            return {"device_name": name}
 
     def attach(self, device_name: str, attachment: Any, ws: Any, address: Optional[str],
                current_model: Optional[dict] = None) -> None:
@@ -135,8 +180,21 @@ class Admin:
 
     async def purge(self) -> None:
         """Remove the devices that have ended, and tell admin connections of each."""
-        removed = await asyncio.to_thread(self._devices.remove_stale, time.time() - REMOVE_AFTER,
-                                          set(self._attached))
+        settings = await asyncio.to_thread(self._devices.settings)
+        for name, values in settings.items():
+            last = values.get("last_attached")
+            if values.get("temporary") and isinstance(last, (int, float)) and last < time.time() - 3600:
+                await self._forget({"device_name": name}, expired_before=time.time() - 3600)
+        # Use the same lock as setup and explicit deletion, including across DB awaits.
+        removed = []
+        for name in settings:
+            async with self.device_lock(name):
+                chats = await asyncio.to_thread(self._devices.owned_chats, name)
+                attached = set()
+                if name in self._attached or any(self._hub.attachment(chat) for chat in chats):
+                    attached.add(name)
+                removed.extend(await asyncio.to_thread(
+                    self._devices.remove_stale, time.time() - REMOVE_AFTER, attached, only=name))
         for name in removed:
             if name in self._attached:  # it attached while the pass ran: it is a new device now
                 continue
@@ -257,7 +315,7 @@ class Admin:
             if frame.get("type") == "models":
                 outcome = await self._models(key)
             else:
-                handler = {"announce": self._announce, "set": self._set}.get(frame.get("type"))
+                handler = {"announce": self._announce, "set": self._set, "forget": self._forget}.get(frame.get("type"))
                 if handler is None:
                     raise BadRequest
                 outcome = await handler(frame)

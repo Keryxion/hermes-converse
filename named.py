@@ -45,6 +45,7 @@ class DeviceConversation:
     recipient_id: str
     device_name: str
     assistant_name: str
+    temporary: bool = False
 
     @property
     def title(self) -> str:
@@ -86,15 +87,30 @@ class DeviceStore:
                     title TEXT NOT NULL UNIQUE,
                     PRIMARY KEY(recipient_id, assistant_name));
             ''')
+            self._db.execute('CREATE TABLE IF NOT EXISTS session_owners ('
+                             'device_name TEXT NOT NULL, chat_id TEXT PRIMARY KEY)')
+            # Backfill before ordinary expiry can discard these routing rows.
+            for name, recipient, assistant in self._db.execute(
+                    'SELECT d.device_name, d.recipient_id, c.assistant_name FROM devices d '
+                    'JOIN conversations c ON c.recipient_id=d.recipient_id').fetchall():
+                chat = DeviceConversation(recipient, name, assistant).candidate_id.removeprefix('voice_')
+                self._db.execute('INSERT OR IGNORE INTO session_owners (device_name, chat_id) VALUES (?, ?)',
+                                 (name, chat))
+            self._db.commit()
             if 'settings' not in [row[1] for row in self._db.execute('PRAGMA table_info(devices)')]:
                 with self._db:
                     self._db.execute("ALTER TABLE devices ADD COLUMN settings TEXT NOT NULL DEFAULT '{}'")
         return self._db
 
-    def reserve(self, assistant_name: str, device_name: str) -> DeviceConversation:
+    def reserve(self, assistant_name: str, device_name: str, temporary: bool = False) -> DeviceConversation:
+        if not isinstance(temporary, bool):
+            raise NamedError('bad_start', 4400)
         with self._lock:
             db = self._connection()
             with db:
+                row = db.execute('SELECT settings FROM devices WHERE device_name=?', (device_name,)).fetchone()
+                if row is not None and (_settings(row[0]).get('temporary', False) is not temporary):
+                    raise NamedError('bad_start', 4400)
                 # Named columns: a branch deployed to the same host may have added columns since.
                 db.execute('INSERT OR IGNORE INTO devices (device_name, recipient_id) VALUES (?, ?)',
                            (device_name, str(uuid.uuid4())))
@@ -106,8 +122,11 @@ class DeviceStore:
                               (recipient, assistant_name)).fetchone() is None:
                     raise NamedError()
                 # A device that is connecting is not stale: the hourly removal leaves it alone.
-                self._merge(db, device_name, last_attached=time.time())
-            return DeviceConversation(recipient, device_name, assistant_name)
+                self._merge(db, device_name, last_attached=time.time(), temporary=temporary)
+                device = DeviceConversation(recipient, device_name, assistant_name, temporary)
+                db.execute('INSERT OR IGNORE INTO session_owners (device_name, chat_id) VALUES (?, ?)',
+                           (device_name, device.candidate_id.removeprefix('voice_')))
+            return device
 
     def settings(self) -> dict[str, dict]:
         """Every device that has ever connected, with its settings."""
@@ -129,7 +148,7 @@ class DeviceStore:
             db.execute('UPDATE devices SET settings=? WHERE device_name=?',
                        (json.dumps({**_settings(row[0]), **values}), device_name))
 
-    def remove_stale(self, before: float, attached: set[str]) -> list[str]:
+    def remove_stale(self, before: float, attached: set[str], *, only: str | None = None) -> list[str]:
         """Remove every device last attached earlier than *before* and not in *attached*, with its
         conversations; the names removed. A row with no ``last_attached`` is given the current
         time, so it ends a full period later."""
@@ -138,15 +157,30 @@ class DeviceStore:
             removed = []
             with db:
                 for name, recipient, raw in db.execute(
-                        'SELECT device_name, recipient_id, settings FROM devices').fetchall():
+                        'SELECT device_name, recipient_id, settings FROM devices WHERE (? IS NULL OR device_name=?)',
+                        (only, only)).fetchall():
                     last = _settings(raw).get('last_attached')
                     if not isinstance(last, (int, float)):
                         self._merge(db, name, last_attached=time.time())
-                    elif last < before and name not in attached:
+                    elif last < before and name not in attached and not _settings(raw).get('temporary', False):
                         db.execute('DELETE FROM conversations WHERE recipient_id=?', (recipient,))
                         db.execute('DELETE FROM devices WHERE device_name=?', (name,))
                         removed.append(name)
             return removed
+
+    def owned_chats(self, name: str) -> list[str]:
+        with self._lock:
+            return [row[0] for row in self._connection().execute(
+                'SELECT chat_id FROM session_owners WHERE device_name=?', (name,))]
+
+    def forget(self, name: str) -> None:
+        """Remove routing after verified deletion; keep ownership receipts for idempotent retries."""
+        with self._lock:
+            db = self._connection()
+            with db:
+                db.execute('DELETE FROM conversations WHERE recipient_id IN '
+                           '(SELECT recipient_id FROM devices WHERE device_name=?)', (name,))
+                db.execute('DELETE FROM devices WHERE device_name=?', (name,))
 
     def close(self):
         with self._lock:

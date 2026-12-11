@@ -138,7 +138,6 @@ class ConverseRoute:
         self._arbitrator: Optional[Arbitrator] = None
         self._arbitrator_lock = asyncio.Lock()
         self._devices = device_store or DeviceStore()
-        self._named_locks: dict[tuple[str, str], asyncio.Lock] = {}  # per device: one device's setup never waits on another's
         self._named_connections: dict[str, _NamedConnection] = {}
         self.admin = Admin(self._devices, self.hub, base_url_resolver, _model_options)
         from .device_oauth import DeviceOAuth
@@ -301,9 +300,9 @@ class ConverseRoute:
         attachment = None
         audio = None
         try:
-            lock = self._named_locks.setdefault(tuple(names), asyncio.Lock())
+            lock = self.admin.device_lock(names[1])
             async with lock:
-                device = await asyncio.to_thread(self._devices.reserve, *names)
+                device = await asyncio.to_thread(self._devices.reserve, *names, frame.get('temporary', False))
                 old = self._named_connections.get(device.recipient_id)
                 if old is not None:
                     if not old.done.is_set():
@@ -395,6 +394,8 @@ class ConverseRoute:
             "server_recv_unix_ms": server_recv_unix_ms,
             "server_send_unix_ms": int(time.time() * 1000),
         }
+        if device.temporary:
+            ready["temporary"] = True
         if offered is not None:
             ready["wake_word"] = offered
         if audio is not None and audio.encoder is not None:
