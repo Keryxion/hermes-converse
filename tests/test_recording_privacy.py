@@ -1,9 +1,11 @@
 """Synthetic-only privacy and retention checks for the debug implementation."""
 import asyncio
 import fcntl
+import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from types import SimpleNamespace
 import wave
@@ -487,6 +489,57 @@ def test_retention_removes_only_abandoned_staging(tmp_path, monkeypatch):
     recording._cleanup()
     assert not active.exists()
     assert (published / 'microphone.wav').read_bytes() == b'synthetic data'
+
+
+def test_cleanup_removes_abandoned_turn_log_copies(tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    recording.ROOT.mkdir(parents=True)
+    abandoned = recording.ROOT / ('turns-' + 'a' * 32 + '.tmp')
+    kept = [recording.ROOT / name
+            for name in ('turns.jsonl', 'turns-notes.tmp', 'turns-' + 'A' * 32 + '.tmp')]
+    for path in (abandoned, *kept):
+        path.write_bytes(b'synthetic data\n')
+    monkeypatch.setenv('HERMES_CONVERSE_SERVER_RECORDING', '0')  # deletion needs no recording gate
+    recording._cleanup()
+    assert not abandoned.exists()
+    assert all(path.read_bytes() == b'synthetic data\n' for path in kept)
+
+
+def test_cleanup_waits_for_live_turn_log_compaction(tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path)
+    monkeypatch.setattr(recording, 'TURN_LOG_MAX_BYTES', 512)
+    recording.ROOT.mkdir(parents=True)
+    expired = recording.ROOT / 'input-expired.wav'
+    expired.write_bytes(b'')
+    os.utime(expired, (0, 0))
+    rename, cleanup, seen = os.rename, threading.Thread(target=recording._cleanup), []
+    lock, waiting = threading.Lock(), threading.Event()
+
+    class IndexLock:
+        def __enter__(self):
+            if threading.current_thread() is cleanup:
+                waiting.set()
+            lock.acquire()
+
+        def __exit__(self, *exc):
+            lock.release()
+
+    def publish(source, target, **kwargs):
+        # The compactor's copy is complete but not yet renamed: cleanup must leave it alone,
+        # having finished the other retention before it waits for the index lock.
+        cleanup.start()
+        seen.append(waiting.wait(5) and not expired.exists() and (recording.ROOT / source).exists())
+        rename(source, target, **kwargs)
+
+    monkeypatch.setattr(recording, '_turn_log_lock', IndexLock())
+    monkeypatch.setattr(recording.os, 'rename', publish)
+    rows = [{'event': 'turn', 'turn_id': str(index), 'reply': 'x' * 100} for index in range(6)]
+    assert all(recording.append_turn_log(row) for row in rows)
+    cleanup.join(5)
+    assert seen == [True] and not cleanup.is_alive()
+    lines = (recording.ROOT / 'turns.jsonl').read_text().splitlines()
+    assert json.loads(lines[-1]) == rows[-1] and len(lines) < len(rows)
+    assert not list(recording.ROOT.glob('turns-*.tmp'))
 
 
 @pytest.mark.parametrize('first_sample', [0, 1])

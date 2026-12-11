@@ -83,6 +83,9 @@ its newest complete lines (about 8 MiB), always retaining the latest row when it
 16 MiB cap. Oversized rows are rejected before append; a short compaction write keeps the original log.
 After a committed append leaves the index over cap, further appends require successful
 compaction first, limiting growth during repeated failures to at most twice the cap.
+A gateway that stops during compaction can leave its temporary copy of the index behind;
+startup and hourly cleanup delete it. Run one gateway process per recording root: the index
+is serialized inside that process.
 The turn log has no age-based expiry: its transcript and reply copies can outlive seven days
 even when no clips have been exported.
 The source recordings still follow ordinary retention; review markers do not retain audio.

@@ -120,15 +120,21 @@ def _prune_staging():
                 os.close(fd)
 
 
+def _prune_recordings():
+    with _locked_directory() as directory:
+        _prune(directory)
+        _prune_staging()
+
+
 def _cleanup():
-    try:
-        with _locked_directory() as directory:
-            _prune(directory)
-            _prune_staging()
-    except (FileNotFoundError, BlockingIOError):
-        pass
-    except OSError:
-        log.warning('diagnostic retention cleanup failed', exc_info=True)
+    # Turn log copies go last: waiting for the index lock must not delay other retention.
+    for prune in (_prune_recordings, _prune_turn_log_copies):
+        try:
+            prune()
+        except (FileNotFoundError, BlockingIOError):
+            pass
+        except OSError:
+            log.warning('diagnostic retention cleanup failed', exc_info=True)
 
 
 async def maintenance(app):
@@ -894,6 +900,16 @@ def _compact_turn_log(directory):
     finally:
         with suppress(OSError):
             os.unlink(name, dir_fd=directory)
+
+
+def _prune_turn_log_copies():
+    # Compaction holds _turn_log_lock from creating its copy through the rename, so a copy
+    # that is still here once the lock is held was left by a process that stopped.
+    with _turn_log_lock, _locked_directory(lock=False) as directory:
+        for name in os.listdir(directory):
+            if re.fullmatch(r'turns-[a-f0-9]{32}\.tmp', name):
+                with suppress(OSError):
+                    os.unlink(name, dir_fd=directory)
 
 
 def append_turn_log(row):
