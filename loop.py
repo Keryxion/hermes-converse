@@ -376,7 +376,7 @@ class Aside(str):
         return aside
 
 
-# tones.md: (Hz, ms) notes; 0 Hz is a rest.
+# arya-specs/tones.md: (Hz, ms) notes; 0 Hz is a rest.
 TONE_NOTES = {
     "confirm": ((1047, 70),),
     "error": ((262, 70), (0, 70), (262, 70)),

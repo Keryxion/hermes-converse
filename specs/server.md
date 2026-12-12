@@ -1,11 +1,11 @@
 # Server spec
 
-Server responsibilities behind the [client contract](client.md).
+Server responsibilities behind the [client contract](https://github.com/Keryxion/arya-specs/blob/main/client.md).
 What the server records is defined in [server tracing](server_tracing.md).
 
 ## OAuth voice credentials
 
-Serve the [client flows](client.md#sign-in-with-oauth) with Authlib on
+Serve the [client flows](https://github.com/Keryxion/arya-specs/blob/main/client.md#sign-in-with-oauth) with Authlib on
 aiohttp: `POST /v1/audio/oauth/device_authorization`, `POST /v1/audio/oauth/token` and
 `GET /v1/audio/oauth/authorize`, with form requests, JSON token and error responses, and
 no-store headers. Clients are public (authentication `none`, no scopes); `arya` has the
@@ -73,7 +73,7 @@ gateway command catalog, in that order. The prose never replaces the generated p
 
 ## Audio transport
 
-Implement the [client audio contract](client.md#opt-in-to-opus). Decode input
+Implement the [client audio contract](https://github.com/Keryxion/arya-specs/blob/main/client.md#opt-in-to-opus). Decode input
 before level adjustment, VAD, endpointing, and STT; encode after TTS resampling.
 Install system libopus with the plugin (`libopus0` on Debian/Ubuntu). Log codec
 setup failures and send `4503 audio_unavailable`; do not silently change format.
@@ -166,7 +166,7 @@ default 300 s), and execution. The plugin presents and answers those requests.
 | `ask` | Ask by voice and screen; first valid answer wins. |
 
 With ask, render the approval tone, speak the summary, and send the
-[client approval frames](client.md#approvals) with Hermes's redacted command and
+[client approval frames](https://github.com/Keryxion/arya-specs/blob/main/client.md#approvals) with Hermes's redacted command and
 allowed choices. Pending approval counts as progress; turn timeout does not
 expire it. Deny-only prompts are denied without asking or sending resolution.
 
@@ -217,7 +217,7 @@ In the first capture after granted wake, until 1 s of speech follows onset,
 only the maximum-silence limit ends a pause, with or without Smart Turn. This
 preserves “Hey Arya … set a timer”.
 
-Implement [endpointing controls](client.md#push-to-talk). Commit bypasses Smart
+Implement [endpointing controls](https://github.com/Keryxion/arya-specs/blob/main/client.md#push-to-talk). Commit bypasses Smart
 Turn and wake pause; an accompanying on setting applies at the commit marker.
 Until 2026-12-20, also accept legacy bare `{"commit":true}` with the same meaning.
 Onset/barge-in detection stays active when automatic endpointing is off.
@@ -228,7 +228,7 @@ no pause split at the cap. Record `max_utterance` without losing words. Empty or
 failed STT starts no run, releases capture, and leaves an open activation
 listening. Later speech still works as continuation after a premature endpoint.
 
-Follow [client lifecycle ordering](client.md#the-turns-state), including explicit
+Follow [client lifecycle ordering](https://github.com/Keryxion/arya-specs/blob/main/client.md#the-turns-state), including explicit
 state changes, terminal frames, optional next_action, and transcript timing.
 Send mute immediately through controls. Send listen when requesting an
 answer. Never infer these actions from reply text.
@@ -562,7 +562,7 @@ Keep device controls reports in memory while attached, exposing last muted/volum
 values to admin connections; absent/detached values are null. Admin set sends one
 controls frame and waits for a report or 2 s, then returns the actual device entry.
 The controls tool uses the same path, acting immediately. Client application
-and hardware restrictions are defined in [client controls](client.md#12-mute-and-volume).
+and hardware restrictions are defined in [client controls](https://github.com/Keryxion/arya-specs/blob/main/client.md#12-mute-and-volume).
 
 ## Commands from a device
 
@@ -603,7 +603,7 @@ ordinary way. The conversation keeps the title
 ## Catching up
 
 Use Hermes's stored messages, not another history store, for
-[transcripts and reconnect](client.md#user-and-assistant-transcripts).
+[transcripts and reconnect](https://github.com/Keryxion/arya-specs/blob/main/client.md#user-and-assistant-transcripts).
 User frames and closing assistant frames carry Hermes's opaque message ID.
 Find each request by its own turn_id/platform message ID, never the active run.
 Around cancellation/handover, settle storage first: send a stored user message
@@ -638,7 +638,7 @@ reattachment.
 ## Client diagnostics
 
 The no-argument client_diagnostics tool asks only this conversation's attached
-client, using [client diagnostic frames](client.md#client-diagnostics). Return
+client, using [client diagnostic frames](https://github.com/Keryxion/arya-specs/blob/main/client.md#client-diagnostics). Return
 version, build, diagnostics, and optional platform, excluding type/request_id and
 other top-level fields. Failures return `{"error":"..."}`; non-device calls
 return not_a_device. Never substitute cached snapshots, release versions, or logs.
