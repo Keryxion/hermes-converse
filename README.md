@@ -414,9 +414,12 @@ names a profile or a conversation: a `profile`, `name`, `conversation` or
 Delete any profile selector and saved per-server profile setting in a client, and
 discard legacy values instead of sending `null`, `""` or `"default"`.
 
-The [Arya specifications](https://github.com/Keryxion/arya-specs) cover the client protocol,
-device audio, tracing, animations and tones. See [the server spec](specs/server.md)
-for the voice lifecycle and server integration.
+## Specifications
+
+For this version of Hermes Converse, use the
+[Arya client contract at 6d79a30](https://github.com/Keryxion/arya-specs/tree/6d79a30b9b8d37bf430b0b948fe607e7067b066a)
+and [the server spec](specs/server.md). The [latest Arya specifications](https://github.com/Keryxion/arya-specs)
+cover the client protocol, device audio, tracing, animations and tones.
 
 ## Develop and test
 

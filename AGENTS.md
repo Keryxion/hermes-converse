@@ -52,6 +52,8 @@
 - Start changes to the [client protocol](https://github.com/Keryxion/arya-specs/blob/main/client.md),
   device audio, client tracing, animations and tones in
   [Keryxion/arya-specs](https://github.com/Keryxion/arya-specs). Link the shared rule here.
+  When adopting a contract change, update the [README revision](README.md#specifications)
+  to the Arya commit you verified.
 - Put server storage, Hermes integration, persistence, and recovery details in
   `specs/server.md`, not the client contract.
 - State intended behavior directly. Do not qualify it with "currently" or recount
