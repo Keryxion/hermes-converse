@@ -1,5 +1,7 @@
 # Arya audio
 
+## What the device sends
+
 See [device audio](https://github.com/Keryxion/arya-specs/blob/main/audio.md#what-the-device-sends)
 for capture, gain and transport requirements.
 
