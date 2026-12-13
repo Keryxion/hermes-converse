@@ -61,6 +61,7 @@ class Settings:
     endpoint_max_silence_ms: int = DEFAULT_ENDPOINT_MAX_SILENCE_MS
     capture_no_data_seconds: float = DEFAULT_CAPTURE_NO_DATA_SECONDS
     vad_model: str = DEFAULT_VAD_MODEL
+    denoise_model: str = "none"
     approval_choice: str = "deny"
     api_base_url: str = ""
     # Cooperative wake recommendations; never suppress streamed audio.
@@ -125,6 +126,7 @@ def load_settings(get: Getter) -> Settings:
         max_tts_chars=int(_number(get("max_tts_chars_per_turn", DEFAULT_MAX_TTS_CHARS), DEFAULT_MAX_TTS_CHARS)),
         smart_turn_enabled=smart_turn_enabled,
         vad_model="energy" if str(get("vad_model", DEFAULT_VAD_MODEL)).strip().lower() == "energy" else "silero",
+        denoise_model="dtln" if str(get("denoise_model", "none")).strip().lower() == "dtln" else "none",
         endpoint_threshold=min(1.0, max(0.0, _number(get("endpoint_threshold", DEFAULT_ENDPOINT_THRESHOLD),
                                                        DEFAULT_ENDPOINT_THRESHOLD))),
         endpoint_silence_ms=silence_ms,

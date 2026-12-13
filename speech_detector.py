@@ -90,10 +90,12 @@ class SpeechDetector:
                         self._energy.quiet_floor * vad.CONVERSE_ENDPOINT_FLOOR_MULT)
         return vad.rms(self._np, block) < threshold
 
-    def feed(self, block: Any, playing: bool, *, interrupting: bool = False) -> Optional[str]:
-        """Process once; interrupting selects active-turn sensitivity, even before playback."""
+    def feed(self, block: Any, playing: bool, *, interrupting: bool = False,
+             denoised: Any = None) -> Optional[str]:
+        """Process once; interrupting selects active-turn sensitivity, even before playback.
+        Silero hears *denoised* when given; levels are always *block*'s."""
         energy_phase = self._energy.feed(vad.rms(self._np, block), playing, interrupting=interrupting)
-        probability = self.probability = self._probability(block)
+        probability = self.probability = self._probability(block if denoised is None else denoised)
         self.quiet = self._energy_quiet(block) if probability is None else probability < SPEECH_OFF
         if probability is None:
             self.decision = {'reason': 'accepted' if energy_phase else 'energy_not_triggered',
@@ -149,8 +151,8 @@ class SpeechDetector:
         self._voiced.clear()
         return "playback" if playing else "generation"
 
-    def is_quiet(self, block: Any) -> bool:
+    def is_quiet(self, block: Any, *, denoised: Any = None) -> bool:
         """Process a capture block once, using the same model for candidate pauses."""
-        probability = self.probability = self._probability(block)
+        probability = self.probability = self._probability(block if denoised is None else denoised)
         self.quiet = self._energy_quiet(block) if probability is None else probability < SPEECH_OFF
         return self.quiet

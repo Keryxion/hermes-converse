@@ -35,6 +35,7 @@ from typing import Any, AsyncIterator, Awaitable, Callable, Optional
 from . import speech, vad
 from . import _server_recording as diagnostic
 from .audio_transport import on_audio_thread
+from .dtln import load_denoiser
 from .level import InputLevel
 from .speech_detector import DEFAULT_VAD_MODEL, SpeechDetector
 from .settings import (
@@ -494,6 +495,7 @@ class ConverseSession:
         endpoint_silence_ms: int = DEFAULT_ENDPOINT_SILENCE_MS,
         endpoint_max_silence_ms: int = DEFAULT_ENDPOINT_MAX_SILENCE_MS,
         vad_model: str = DEFAULT_VAD_MODEL,
+        denoise_model: str = "none",
         capture_no_data_seconds: float = DEFAULT_CAPTURE_NO_DATA_SECONDS,
     ) -> None:
         self._np = np
@@ -578,6 +580,8 @@ class ConverseSession:
         self.transcripts = AsyncQueue()
         self._block = int(self._input_rate * vad.BLOCK_MS / 1000)
         self._detector = SpeechDetector(np, model=vad_model, input_rate=self._input_rate, mult=barge_multiplier)
+        self._denoiser = load_denoiser(np, denoise_model, self._input_rate)
+        self._denoise_capture = False  # the capture under way began while listening
         self._answering = False
         self._level = InputLevel(np)  # specs/audio.md: one gain for this device, held through turns
         self._pre_roll: deque = deque(maxlen=max(1, vad.PRE_ROLL_MS // vad.BLOCK_MS))
@@ -910,7 +914,7 @@ class ConverseSession:
                 # part of this phase's quiet_interval, and the speech model starts fresh.
                 self.stream.resumed = False
                 self._reset_quiet()
-                self._detector.reset()
+                self._reset_listening()
             busy = self._turn_active.is_set() or self._pending_turn.is_set() or self._tail_active
             learn = not busy and not self.playing()
             # A pending approval whose question has played out listens for its answer as
@@ -919,7 +923,7 @@ class ConverseSession:
                          and time.monotonic() >= self.playback_until + APPROVAL_LISTEN_GRACE_SECONDS)
             playing = (self.playing() or self._tail_active) and not answering
             if answering and not self._answering:
-                self._detector.reset()  # the question has played: listening for the answer starts fresh
+                self._reset_listening()  # the question has played: listening for the answer starts fresh
             self._answering = answering
             if not busy:
                 self._mic = None  # the turn it was for is over
@@ -984,6 +988,7 @@ class ConverseSession:
                 recorder.exchange_claim = self._wake_claim_id
                 recorder.origin = (self._claim_id, "wake" if self._claim_granted and not self._claim_used else "speech")
                 self._start_capture_diagnostic(recorder, wake)
+                self._denoise_capture = self._denoiser is not None and not (playing or (busy and not answering))
                 if wake:
                     self._wake_capture = {"capture_id": recorder.capture_id, "claim_id": self._claim_id,
                                           "wake_word": self._wake_word}
@@ -995,6 +1000,11 @@ class ConverseSession:
                     self._trigger_barge_in()
                 return recorder, wake, self._generation, interrupt
         return None
+
+    def _reset_listening(self) -> None:
+        self._detector.reset()
+        if self._denoiser is not None:
+            self._denoiser.reset()
 
     def _start_capture_diagnostic(self, recorder, wake):
         recorder.capture_id = uuid.uuid4().hex
@@ -1073,11 +1083,20 @@ class ConverseSession:
     def _detect(self, blocks: list, learn: bool, playing: bool, interrupting: bool) -> list[tuple]:
         """Audio thread: each block at the session's gain through the speech detector, up to the
         first block where speech starts. One ``(data, phase, gain, level, probability, threshold)``
-        per block heard."""
+        per block heard. With a denoiser, ``data`` is the denoised block while listening; a reply
+        under way is heard raw."""
         detector, heard = self._detector, []
+        denoiser = None if playing or interrupting else self._denoiser
+        if denoiser is None and self._denoiser is not None:
+            self._denoiser.reset()
         for raw in blocks:
             data = self._level.apply(raw, learn=learn)
-            phase = detector.feed(data, playing, interrupting=interrupting)
+            if denoiser is None:
+                phase = detector.feed(data, playing, interrupting=interrupting)
+            else:
+                clean = denoiser.feed(data)
+                phase = detector.feed(data, playing, interrupting=interrupting, denoised=clean)
+                data = clean
             if self._diagnostic_recordings:
                 self._record_diagnostic({'type': 'vad', 'processed_unix_ms': int(time.time() * 1000),
                                          'phase': 'playback' if playing else 'generation',
@@ -1409,6 +1428,10 @@ class ConverseSession:
             # End at the last pause instead of mid-word; the rest is heard again as the next capture.
             self.stream.unread(np.concatenate(c.received[c.split - c.pre_roll:]))
             del c.frames[c.split:]
+            if self._denoiser is not None:
+                self._denoiser.reset()  # that audio is heard again
+        elif self._denoise_capture:
+            c.frames.append(await on_audio_thread(self._denoiser.flush))  # the 32 ms still inside it
         if self.stream.committed:
             self._commit_reached()  # a commit ends only the capture it arrived in
         if phase is not None:
@@ -1427,8 +1450,9 @@ class ConverseSession:
         return wav_path, volume
 
     def _gained(self, blocks: list) -> list:
-        """Audio thread: *blocks* at the session's gain."""
-        return [self._level.apply(raw, learn=False).copy() for raw in blocks]
+        """Audio thread: *blocks* at the session's gain, denoised if the capture is."""
+        gained = [self._level.apply(raw, learn=False).copy() for raw in blocks]
+        return [self._denoiser.feed(data) for data in gained] if self._denoise_capture else gained
 
     def _take(self, c: "_Capture", blocks: list, wake: bool, decide: bool = True) -> tuple[int, Optional[str]]:
         """Audio thread: add *blocks* to the capture. With *decide*, stop after the block that
@@ -1439,8 +1463,14 @@ class ConverseSession:
                 return i, "max_utterance"
             data = self._level.apply(raw, learn=False)
             c.received.append(raw)
-            c.frames.append(data.copy())
-            if self._detector.is_quiet(data):
+            if self._denoise_capture:
+                clean = self._denoiser.feed(data)
+                c.frames.append(clean)
+                quiet = self._detector.is_quiet(data, denoised=clean)
+            else:
+                c.frames.append(data.copy())
+                quiet = self._detector.is_quiet(data)
+            if quiet:
                 c.quiet += 1
             else:
                 c.longest_pause = max(c.longest_pause, c.quiet)  # a pause the user spoke through

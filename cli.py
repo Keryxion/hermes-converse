@@ -93,6 +93,16 @@ def doctor() -> int:
             _ok("VAD", "Silero (CPU); energy fallback on inference failure")
     else:
         _ok("VAD", "energy (configured)")
+    if settings.denoise_model == "dtln":
+        from .dtln import load_dtln_sessions
+
+        sessions, reason = load_dtln_sessions()
+        if sessions is None:
+            _bad("Denoise", f"DTLN unavailable ({reason}); using raw audio. Check ONNX Runtime and model "
+                 "cache/network, or set denoise_model: none.")
+            failures += 1
+        else:
+            _ok("Denoise", "DTLN (CPU, 16 kHz input)")
     if settings.smart_turn_enabled:
         from .turn_detector import load_turn_detector, missing_modules
 
