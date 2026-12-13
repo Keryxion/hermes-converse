@@ -1,7 +1,7 @@
 # Server tracing
 
 Optional server tracing records whole elections and turns without client export.
-[Client tracing](client_tracing.md) adds device-side decisions/playback. Voice
+[Client tracing](https://github.com/Keryxion/arya-specs/blob/main/client_tracing.md) adds device-side decisions/playback. Voice
 works identically with tracing off or a failing collector.
 
 ## Where it goes

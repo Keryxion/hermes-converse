@@ -9,7 +9,7 @@ GET /v1/audio/admin
 
 It is for software that looks after the devices, such as the Arya Devices
 integration for Home Assistant, and not for a voice device; those use
-[the client spec](client.md). An admin connection sees every device, is told
+[the client spec](https://github.com/Keryxion/arya-specs/blob/main/client.md). An admin connection sees every device, is told
 when one changes, and can announce on devices and change their settings, model and reasoning level.
 
 ## 1. Connect
@@ -43,7 +43,7 @@ not been attached for 30 days.
 | `muted` | Whether its microphone is muted. `null` while it is not attached, or when it has not said. |
 | `volume` | Its playback volume, a number from 0 to 1. `null` while it is not attached, or for a device with no volume to set. |
 | `address` | The IP address it last connected from, kept while it is away so the device can be found on the network. `null` when none is known. |
-| `current_model` | Its model and reasoning level, as in [client spec §11](client.md#11-changing-the-chat-model-on-an-attached-voice-connection). `null` while it is not attached. |
+| `current_model` | Its model and reasoning level, as in [client spec §11](https://github.com/Keryxion/arya-specs/blob/main/client.md#11-changing-the-chat-model-on-an-attached-voice-connection). `null` while it is not attached. |
 
 Whenever anything about a device changes, or a new device connects for the first
 time, the server sends that device whole:

@@ -30,7 +30,7 @@ Protocol:
            ``speaking`` means the reply's audio has played or been discarded), ``{"type":"countdown",
            "countdown_id":...,"ringing":true}`` or ``..."ended":true}`` a countdown ringing or ended,
            ``{"type":"wake","claim_id":"...","wake_word":"...", ...}`` requests an
-           advisory wake recommendation; see ``specs/client.md``. Accepted interruptions are captured as continuations.
+           advisory wake recommendation; see ``arya-specs/client.md``. Accepted interruptions are captured as continuations.
            ``{"type":"wake_word_set","phrase":"...","status":"ok"}`` the result of a wake-word switch.
            ``{"type":"controls","muted":...,"volume":...}`` the device's mute and volume.
   server → ``ready`` (rates, ``session_id``, ``wake_word``, clock-skew timestamps), ``set_wake_word``,
