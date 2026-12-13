@@ -664,7 +664,7 @@ Tools act on their calling turn, whether started by speech or server output.
 | `controls` | `muted` (optional boolean), `volume` (optional number from 0 to 1) | Reads the last reports or immediately sends the supplied fields in a `controls` frame. Waits for a report or 2 seconds; `reported` is true only if each requested field was reported since sending. Values are last reports, not proof that the request caused them. |
 | `announce` | `message` | Announces `message` on every other attached device (Announcements). |
 | `speak_this` | `text` | The device says exactly `text`, and nothing else the turn produces is spoken. |
-| `play_tone` | `tone`: `confirm` or `error` | That tone plays in the reply audio (`tones.md`). |
+| `play_tone` | `tone`: `confirm` or `error` | [Play the tone](#play_tone) in the reply audio. |
 | `standby` | None | The device goes to standby when this turn's playback has drained: `turn_done` carries `next_action: "standby"`. It stops sending audio and waits for the wake word or Talk. |
 | `no_barge_in` | None | From the call until this turn's playback has ended, microphone audio does not interrupt the turn. |
 | `report_false_wake` | `reason` (optional) | Records a false wake in the diagnostic recording (`report_false_wake`). |
@@ -683,12 +683,12 @@ reply text; combine with empty speak_this for a tone-only confirmation.
 
 ### `play_tone`
 
-Render the tone's notes (`tones.md`) into the reply audio at the point the
-agent called the tool: after the turn's speech produced before the call and
-before any after it. The agent's tool plays `confirm` and `error`; the third
-tone, `approval`, is rendered by the server itself just before it speaks an
-approval question. With no turn of the device's running, the tone is a
-transient output of its own, queued behind whatever the device has to say.
+Render the [specified notes](https://github.com/Keryxion/arya-specs/blob/main/tones.md)
+in the reply audio after all speech produced before the tool call and before
+any speech produced after it. The agent can request `confirm` or `error`.
+The server plays `approval` just before it speaks an approval question.
+When the device has no active turn, queue the tone as a separate transient
+output after any pending audio.
 
 Send a tone joined to the first audio of the speech after it, not ahead of it:
 sent alone, it plays out while that speech is still being synthesized and the

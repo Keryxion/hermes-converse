@@ -413,9 +413,10 @@ names a profile or a conversation: a `profile`, `name`, `conversation` or
 `start` missing either name. There is no profile-prefixed `/p/<profile>/` route.
 Delete any profile selector and saved per-server profile setting in a client, and
 discard legacy values instead of sending `null`, `""` or `"default"`.
-See [Arya client protocol](https://github.com/Keryxion/arya-specs/blob/main/client.md) for the client contract.
 
-The voice lifecycle and server integration contract are in [specs/server.md](specs/server.md).
+The [Arya specifications](https://github.com/Keryxion/arya-specs) cover the client protocol,
+device audio, tracing, animations and tones. See [the server spec](specs/server.md)
+for the voice lifecycle and server integration.
 
 ## Develop and test
 
