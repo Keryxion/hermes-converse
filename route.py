@@ -1044,6 +1044,7 @@ async def _serve(ws: web.WebSocketResponse, *, session: ConverseSession, synth: 
         state = await snapshot()
         result = await client.run_turn(
             text=transcript, on_delta=on_delta, turn_id=getattr(session, "_active_turn_id", None),
+            typed=isinstance(transcript, TypedMessage),
             instructions=voice_system_prompt(
                 guidance, name,
                 device_name=named_device.device_name, recipient_id=named_device.recipient_id, commands=commands,

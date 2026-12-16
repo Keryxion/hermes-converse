@@ -10,6 +10,7 @@ import json
 import queue as _queue
 import threading
 import types
+from types import SimpleNamespace
 import wave
 
 import numpy as np
@@ -1753,12 +1754,15 @@ def test_outbound_question_explicitly_opens_listening():
     assert _turn_done_frame(sent)["next_action"] == "listen"
 
 
-def test_driver_does_not_speak_a_silent_reply():
+@pytest.mark.parametrize("marker", ["[SILENT]", "NO_REPLY"])
+def test_driver_does_not_speak_a_silent_reply(marker):
     assert _spoken_bytes(_run_driver(_FakeConverseSession(["hi"]), [], ["Hello."])) == b"Hello."
-    sent = _run_driver(_FakeConverseSession(["never mind"]), [], ["[SILENT]"])
-    assert _spoken_bytes(sent) == b""
-    assert not any(isinstance(f, dict) and f.get("type") == "transcript" and f.get("role") == "assistant"
-                   for f in sent)
+    sent = _run_driver(_FakeConverseSession(["never mind", "what time is it"]), [], [marker, "Noon."],
+                       transcripts=True)
+    assert _spoken_bytes(sent) == b"Noon."
+    assert [f["text"] for f in sent if isinstance(f, dict) and f.get("type") == "transcript"
+            and f.get("role") == "assistant"] == ["Noon."]
+    assert _types(sent).count("turn_done") == 2 and "error" not in _types(sent)
 
 
 def test_a_synthesis_failure_ends_the_turn_as_a_failure():
@@ -2014,3 +2018,28 @@ def test_stale_capture_does_not_emit_standby_for_newer_wake(new_wake):
     else:
         assert done['next_action'] == 'standby'
         assert not session.exchange_listening()
+
+
+@pytest.mark.parametrize("parts,said", [
+    (["NO_", "REPLY"], ["NO_REPLY"]),            # whole, so the speech task recognises and drops it
+    (["Let me", " look."], ["Let me", "look."]),  # ordinary text is still spoken after the pause
+])
+def test_a_pause_does_not_split_a_silence_marker(monkeypatch, parts, said):
+    monkeypatch.setattr(cl, "IDLE_POLL_SECONDS", 0.005)
+
+    async def main():
+        turn = cl._Turn("hi", "t1", {})
+        driver = SimpleNamespace(gone=lambda: False)
+
+        async def stream():
+            for part in parts:
+                turn.text_q.put(part)
+                await asyncio.sleep(0.1)  # well past IDLE_POLLS_TO_FLUSH
+            turn.text_q.put(None)
+
+        feeding = asyncio.create_task(stream())
+        heard = [str(sentence).strip() async for sentence in cl._reply_sentences(driver, turn)]
+        await feeding
+        return heard
+
+    assert asyncio.run(main()) == said
