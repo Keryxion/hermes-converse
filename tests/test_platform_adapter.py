@@ -18,7 +18,7 @@ pytest.importorskip("gateway.platforms.base")
 from gateway.config import PlatformConfig  # noqa: E402
 
 from hermes_converse.conversation import ConversationHub  # noqa: E402
-from hermes_converse.platform_adapter import ConverseAdapter, GatewayTurns, register_platform  # noqa: E402
+from hermes_converse.platform_adapter import ConverseAdapter, GatewayTurns, _VoiceTurn, register_platform  # noqa: E402
 from tests.support.fake_hermes import FakeStore  # noqa: E402
 
 NOTIFY = {"notify": True}
@@ -365,6 +365,18 @@ async def test_reply_is_judged_by_its_own_message_not_the_next_one_started(rig):
     await rig.adapter.send("den", "First turn finished.", reply_to="first", metadata=NOTIFY)
     await rig.adapter.send("den", "stale", reply_to="gone", metadata=NOTIFY)
     assert [o.text for o in rig.hub._attachments["den"].session.outputs] == ["First turn finished."]
+
+
+async def test_a_gateway_message_that_is_not_the_waiting_voice_turn_is_logged(rig, caplog):
+    """A reply the adapter cannot match to its turn is dropped as status text; the log says so
+    when it starts, not only after the turn's timeout."""
+    turns, _ = await _turns(rig)
+    rig.adapter._turns["den"] = _VoiceTurn(SimpleNamespace(message_id="voice-1", text="hi"), print, "key")
+    other = SimpleNamespace(source=turns._source, message_id="other-1", text="elsewhere",
+                            get_command=lambda: None)
+    with caplog.at_level("WARNING"):
+        await rig.adapter.on_processing_start(other)
+    assert "other-1 is not the waiting voice turn voice-1" in caplog.text
 
 
 @pytest.mark.parametrize("heard", [False, True])
