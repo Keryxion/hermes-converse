@@ -75,6 +75,18 @@ async def test_the_report_names_the_wake_capture_even_from_a_follow_up(den, tmp_
     assert path.with_suffix('.wav').exists()  # the sample's audio is in the same set
 
 
+async def test_the_onset_line_names_the_wake_claim(den, caplog):
+    den.session.start()
+    try:
+        wake(den.session, 'activation-42')
+        with caplog.at_level("INFO", logger="hermes_converse.loop"):
+            await heard(den.session)
+    finally:
+        den.session.stop()
+    (line,) = [r.getMessage() for r in caplog.records if r.getMessage().startswith("converse onset:")]
+    assert line.endswith("claim_id='activation-42'")
+
+
 async def test_without_a_recording_nothing_happens(den):
     wake(den.session)
     assert await den.report() == "recording_off"
