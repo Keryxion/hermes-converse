@@ -221,7 +221,8 @@ def test_replay_keeps_line_breaks_within_and_between_messages():
 
 
 @pytest.mark.parametrize("text,kept", [
-    ("[SILENT]", ""), ("Checking.\n\nNO_REPLY", "Checking."), ("Checking.\n\n", "Checking.\n\n"),
+    ("[SILENT]", ""), ("[SILENT]\n\n", ""),
+    ("Checking.\n\nNO_REPLY\n\n", "Checking."), ("Checking.\n\nNO_REPLY", "Checking."), ("Checking.\n\n", "Checking.\n\n"),
     ("It says NO_REPLY", "It says NO_REPLY")])
 def test_a_reconnect_snapshot_leaves_out_a_silence_marker(text, kept):
     from hermes_converse.catchup import without_marker

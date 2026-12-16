@@ -32,7 +32,7 @@ def is_silent(text: str) -> bool:
 
 def without_marker(text: str) -> str:
     """*text* without a silence marker that is all of it, or its last paragraph."""
-    head, _, tail = text.rpartition("\n\n")
+    head, _, tail = text.rstrip().rpartition("\n\n")
     return head if is_silent(tail) else text
 
 
