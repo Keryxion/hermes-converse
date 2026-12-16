@@ -5,6 +5,7 @@ capabilities have to match what ``register()`` registers: ``hermes plugins valid
 two and fails catalog admission on any difference, and ``hermes plugins info``, the catalog index
 and the dashboard's plugin list all report the manifest rather than the live registrations.
 """
+import re
 from pathlib import Path
 
 from packaging.requirements import Requirement
@@ -44,6 +45,16 @@ def test_provides_tools_matches_registrations(manifest, registered):
 
 def test_provides_hooks_matches_registrations(manifest, registered):
     assert set(manifest['provides_hooks']) == set(registered.hooks)
+
+
+def test_manifest_version_matches_changelog(manifest):
+    """The published install command pins a commit SHA, and ``docs/releasing.md`` resolves that SHA
+    through the changelog's top entry. A ``plugin.yaml`` version that drifts from it leaves two
+    different answers to "which version is this?"."""
+    changelog = (MANIFEST_PATH.parent / 'CHANGELOG.md').read_text()
+    released = re.findall(r'^## (\S+) — ', changelog, re.MULTILINE)
+    assert released, 'CHANGELOG.md has no "## <version> — <date>" entry'
+    assert str(manifest['version']) == released[0]
 
 
 def test_declared_capabilities_have_no_duplicates(manifest):
