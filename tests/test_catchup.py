@@ -218,3 +218,11 @@ def test_replay_keeps_line_breaks_within_and_between_messages():
             {"id": 2, "role": "assistant", "content": "Checking."},
             {"id": 3, "role": "assistant", "content": "Found:\n\n- one\n- two"}]
     assert replay_frames(rows, None)[1]["text"] == "Checking.\n\nFound:\n\n- one\n- two"
+
+
+@pytest.mark.parametrize("text,kept", [
+    ("[SILENT]", ""), ("Checking.\n\nNO_REPLY", "Checking."), ("Checking.\n\n", "Checking.\n\n"),
+    ("It says NO_REPLY", "It says NO_REPLY")])
+def test_a_reconnect_snapshot_leaves_out_a_silence_marker(text, kept):
+    from hermes_converse.catchup import without_marker
+    assert without_marker(text) == kept

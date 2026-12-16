@@ -10,6 +10,7 @@ import json
 import queue as _queue
 import threading
 import types
+from types import SimpleNamespace
 import wave
 
 import numpy as np
@@ -2017,3 +2018,28 @@ def test_stale_capture_does_not_emit_standby_for_newer_wake(new_wake):
     else:
         assert done['next_action'] == 'standby'
         assert not session.exchange_listening()
+
+
+@pytest.mark.parametrize("parts,said", [
+    (["NO_", "REPLY"], ["NO_REPLY"]),            # whole, so the speech task recognises and drops it
+    (["Let me", " look."], ["Let me", "look."]),  # ordinary text is still spoken after the pause
+])
+def test_a_pause_does_not_split_a_silence_marker(monkeypatch, parts, said):
+    monkeypatch.setattr(cl, "IDLE_POLL_SECONDS", 0.005)
+
+    async def main():
+        turn = cl._Turn("hi", "t1", {})
+        driver = SimpleNamespace(gone=lambda: False)
+
+        async def stream():
+            for part in parts:
+                turn.text_q.put(part)
+                await asyncio.sleep(0.1)  # well past IDLE_POLLS_TO_FLUSH
+            turn.text_q.put(None)
+
+        feeding = asyncio.create_task(stream())
+        heard = [str(sentence).strip() async for sentence in cl._reply_sentences(driver, turn)]
+        await feeding
+        return heard
+
+    assert asyncio.run(main()) == said

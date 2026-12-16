@@ -35,7 +35,7 @@ from typing import Any, AsyncIterator, Awaitable, Callable, Optional
 from . import speech, vad
 from . import _server_recording as diagnostic
 from .audio_transport import on_audio_thread
-from .catchup import is_silent
+from .catchup import is_silent, may_become_silent, without_marker
 from .level import InputLevel
 from .speech_detector import DEFAULT_VAD_MODEL, SpeechDetector
 from .settings import (
@@ -1688,8 +1688,8 @@ async def drive_converse_turns(
         if turn is None:
             return
         # Trailing whitespace stays: the pieces that follow are appended to this.
-        text = "" if turn.transient else "".join(turn.reply_parts).lstrip()
-        if not text.strip() or is_silent(text):
+        text = "" if turn.transient else without_marker("".join(turn.reply_parts).lstrip())
+        if not text.strip():
             text = ""
         # Text so far is in the snapshot: none of it is spoken after this (contract, section 4).
         turn.shown = [text] if text else []
@@ -2114,6 +2114,8 @@ async def _reply_sentences(d: _Driver, turn: _Turn) -> AsyncIterator[str]:
                 continue
             buffered = chunker.buf.strip()
             if not buffered or ("<think" in chunker.buf and "</think>" not in chunker.buf):
+                continue
+            if may_become_silent(buffered):  # a pause inside `NO_REPLY` must not speak half of it
                 continue
             if buffered.endswith((".", "!", "?", "…", ":")) or idle_polls >= IDLE_POLLS_TO_FLUSH:
                 for sentence in speech.flush_sentences(chunker):

@@ -30,6 +30,17 @@ def is_silent(text: str) -> bool:
     return text.strip().upper() in SILENT_MARKERS
 
 
+def without_marker(text: str) -> str:
+    """*text* without a silence marker that is all of it, or its last paragraph."""
+    head, _, tail = text.rpartition("\n\n")
+    return head if is_silent(tail) else text
+
+
+def may_become_silent(text: str) -> bool:
+    """Whether *text*, still streaming, is the start of a silence marker."""
+    return any(marker.startswith(text.strip().upper()) for marker in SILENT_MARKERS)
+
+
 class History:
     """The messages of one gateway conversation, read from Hermes's session store."""
 
