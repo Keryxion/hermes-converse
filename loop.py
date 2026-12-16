@@ -2349,7 +2349,7 @@ def _diagnostic_reply(turn: _Turn) -> str:
         else:
             pieces.extend(chunker.feed(delta))
     pieces.extend(speech.flush_sentences(chunker))
-    return ''.join(piece for piece in pieces if piece.strip().upper() not in ('', '[SILENT]')).lstrip()
+    return ''.join(piece for piece in pieces if piece.strip() and not is_silent(piece)).lstrip()
 
 
 def _record_history(history: list[dict[str, str]], turn: _Turn) -> str:
