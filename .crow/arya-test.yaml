@@ -15,7 +15,6 @@ steps:
       # Lets the suite post its report as a comment on the deployed pull request.
       GITHUB_TOKEN: { from_secret: arya_report_github_token }
       ARYA_URL: wss://penny.z13.org/v1/audio/converse
-      ARYA_DASHBOARD_URL: https://penny.z13.org/ui
       ARYA_DASHBOARD_USERNAME: { from_secret: arya_dashboard_username }
       ARYA_DASHBOARD_PASSWORD: { from_secret: arya_dashboard_password }
     commands:
