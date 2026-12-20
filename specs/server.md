@@ -39,6 +39,9 @@ client. Callbacks have a host and path, with no userinfo, wildcard, query or fra
 checks the S256 verifier, client and redirect URI; codes are bound to all three. An unknown client
 or callback gets a local HTTP 400 `invalid_request` naming the problem; later errors go to the
 callback with `state` and `iss`, the HTTPS gateway origin.
+The signed-in dashboard receives a unique `credential_id` from `POST login/request` before
+exchange. Revoking it cancels an approved code or removes the issued credential, so a lost
+token response can be cleaned up without guessing from shared client labels.
 
 OAuth endpoints require TLS, including through a loopback TLS proxy that overwrites
 `X-Forwarded-Proto`; never trust that header from remote peers, and keep the backend behind a

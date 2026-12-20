@@ -47,11 +47,11 @@ class CredentialStore:
     def _metadata(self):
         return dict(self._connection().execute("SELECT name, value FROM metadata"))
 
-    def issue(self, label):
+    def issue(self, label, *, identity=None):
         with self._lock:
             db = self._connection()
             meta = self._metadata()
-            identity, now = uuid.uuid4().hex, int(time.time())
+            identity, now = identity or uuid.uuid4().hex, int(time.time())
             token = jwt.encode({"iss": meta["issuer"], "aud": AUDIENCE, "sub": identity,
                                 "jti": uuid.uuid4().hex, "iat": now},
                                bytes.fromhex(meta["signing_key"]), algorithm="HS256")

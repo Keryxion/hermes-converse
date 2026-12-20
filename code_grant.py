@@ -1,8 +1,9 @@
 """Public Web and Android authorization-code registrations, with Authlib's S256 exchange."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import re
 import secrets
 import time
+import uuid
 from urllib.parse import urlencode, urlsplit
 
 from aiohttp import web
@@ -48,6 +49,8 @@ class Code:
     state: str
     issuer: str
     expires: float
+    # The signed-in dashboard can revoke this grant even if the client loses the token response.
+    credential_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     code_challenge_method = "S256"
 
     def get_redirect_uri(self):
@@ -67,7 +70,8 @@ class VoiceCodeGrant(AuthorizationCodeGrant):
             return record
 
     def authenticate_user(self, authorization_code):
-        return {"label": CLIENTS[authorization_code.client_id][1]}
+        return {"label": CLIENTS[authorization_code.client_id][1],
+                "identity": authorization_code.credential_id}
 
     def delete_authorization_code(self, authorization_code):
         self.server.owner.browser.codes.pop(self.request.form["code"], None)
@@ -126,7 +130,8 @@ class BrowserGrants:
         if not record or record.expires <= time.monotonic() or not client or record.redirect_uri not in client.redirect_uris:
             raise web.HTTPBadRequest(text="Unknown or expired sign-in request")
         if action == "inspect_login":
-            return {"client": CLIENTS[record.client_id][1], "redirect_uri": record.redirect_uri}
+            return {"client": CLIENTS[record.client_id][1], "redirect_uri": record.redirect_uri,
+                    "credential_id": record.credential_id}
         if type(approved) is not bool:
             raise web.HTTPBadRequest(text="Missing decision")
         self.requests.pop(handle)
