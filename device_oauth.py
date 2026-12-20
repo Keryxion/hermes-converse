@@ -25,6 +25,8 @@ from .device_credentials import CredentialStore
 
 OAUTH_PREFIX = "/v1/audio/oauth"
 LINK_TAB = "/link"  # the dashboard tab in dashboard/manifest.json
+# Both Hermes UIs serve plugin assets. Only the classic dashboard routes plugin tabs.
+LOGIN_PAGE = "/dashboard-plugins/hermes-converse/dist/login.html"
 logger = logging.getLogger(__name__)
 NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
 
@@ -302,7 +304,7 @@ class DeviceOAuth:
                     params["state"] = error.state
                 raise web.HTTPFound(location=error.redirect_uri + "?" + urlencode(params),
                                     headers={**NO_STORE, "Referrer-Policy": "no-referrer"}) from None
-        raise web.HTTPFound(location=base.rstrip("/") + LINK_TAB + "?login=" + handle,
+        raise web.HTTPFound(location=base.rstrip("/") + LOGIN_PAGE + "?login=" + handle,
                             headers={**NO_STORE, "Referrer-Policy": "no-referrer"})
 
     async def authorize(self, request):
