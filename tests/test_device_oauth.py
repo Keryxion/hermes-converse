@@ -136,10 +136,10 @@ async def test_disconnected_poll_cannot_redeem_a_code_twice(oauth, monkeypatch):
     started = asyncio.Event()
     loop = asyncio.get_running_loop()
 
-    def slow_database(label):
+    def slow_database(label, **kwargs):
         loop.call_soon_threadsafe(started.set)
         time.sleep(0.05)  # simulate a short database write already running when HTTP disconnects
-        return original(label)
+        return original(label, **kwargs)
 
     monkeypatch.setattr(service.store, "issue", slow_database)
     request = make_mocked_request("POST", OAUTH_PREFIX + "/token")

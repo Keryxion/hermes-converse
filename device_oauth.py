@@ -164,7 +164,9 @@ class _Server(AuthorizationServer):
             raise InvalidScopeError()
 
     def _generate(self, **kwargs):
-        return {"access_token": self.owner.store.issue(kwargs["user"]["label"]), "token_type": "Bearer"}
+        user = kwargs["user"]
+        token = self.owner.store.issue(user["label"], identity=user.get("identity"))
+        return {"access_token": token, "token_type": "Bearer"}
 
     def save_token(self, token, request):
         # Serialization by DeviceOAuth.lock makes redemption single-use.
@@ -349,6 +351,10 @@ class DeviceOAuth:
                 identity = params.get("id")
                 if not isinstance(identity, str):
                     raise web.HTTPBadRequest(text="Missing credential ID")
+                # A disconnected client can request cleanup before its exchange acquires the lock.
+                for code, pending in list(self.browser.codes.items()):
+                    if pending.credential_id == identity:
+                        del self.browser.codes[code]
                 await asyncio.to_thread(self.store.revoke, identity)
                 await self._close_sockets(identity)
                 return {"status": "revoked"}
