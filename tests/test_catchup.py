@@ -65,6 +65,12 @@ def test_replay_keeps_the_links_the_reply_was_written_with():
         "or https://sakura.z13.org/voice-debugger/ for the debugger.")
 
 
+def test_replay_drops_a_silence_marker_that_follows_text():
+    rows = [row(1, "user", "Check it", platform_message_id="t1"),
+            row(2, "assistant", "Checking."), row(3, "assistant", "NO_REPLY")]
+    assert replay_frames(rows, None)[1]["text"] == "Checking."
+
+
 def test_after_replays_only_what_follows_and_unknown_after_gets_recent():
     assert [f["message_id"] for f in replay_frames(ROWS, "2")] == ["3", "6", "7"]
     assert replay_frames(ROWS, "7") == []
@@ -212,3 +218,12 @@ def test_replay_keeps_line_breaks_within_and_between_messages():
             {"id": 2, "role": "assistant", "content": "Checking."},
             {"id": 3, "role": "assistant", "content": "Found:\n\n- one\n- two"}]
     assert replay_frames(rows, None)[1]["text"] == "Checking.\n\nFound:\n\n- one\n- two"
+
+
+@pytest.mark.parametrize("text,kept", [
+    ("[SILENT]", ""), ("[SILENT]\n\n", ""),
+    ("Checking.\n\nNO_REPLY\n\n", "Checking."), ("Checking.\n\nNO_REPLY", "Checking."), ("Checking.\n\n", "Checking.\n\n"),
+    ("It says NO_REPLY", "It says NO_REPLY")])
+def test_a_reconnect_snapshot_leaves_out_a_silence_marker(text, kept):
+    from hermes_converse.catchup import without_marker
+    assert without_marker(text) == kept

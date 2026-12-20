@@ -61,6 +61,7 @@ async def test_typed_runs_in_gateway_without_microphone(tmp_path, monkeypatch):
     (turn,) = fake.turns
     assert turn["text"] == "Send diagnostic report"
     assert turn["user_id"] == ready["recipient_id"]
+    assert turn["reply_expected"] is None  # typed to the assistant: Hermes owes a reply
 
 
 async def test_typed_ignores_unusable_text_and_keeps_socket(monkeypatch):
@@ -109,6 +110,7 @@ async def test_typed_waits_for_active_turn(monkeypatch):
         await _collect_turn(ws)
         await ws.close()
     assert [turn["text"] for turn in fake.turns] == ["hello", "follow up"]
+    assert [turn["reply_expected"] for turn in fake.turns] == [False, None]  # spoken, then typed
 
 
 async def test_reconnect_keeps_the_same_gateway_conversation(tmp_path, monkeypatch):

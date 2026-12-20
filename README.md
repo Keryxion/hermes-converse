@@ -36,16 +36,16 @@ on Debian/Ubuntu, `brew install opus` on macOS). PCM sessions do not load it.
 
 ## Talk to it
 
-For a new client, use the [OAuth device flow](specs/client.md#sign-in-with-oauth):
+For a new client, use the [OAuth device flow](https://github.com/Keryxion/arya-specs/blob/main/client.md#sign-in-with-oauth):
 request codes with public `client_id=arya`, show or speak the verification URL and code,
 then poll for a voice access token. The person signs in to the Hermes dashboard and approves on
 its **Voice devices** tab, which also lists and revokes issued credentials. Set
 an HTTPS `dashboard.public_url` so the server can tell clients where that tab is. Linking requires Hermes plugin RPC support and a profile `API_SERVER_KEY`, which the dashboard backend supplies automatically.
-For Arya Web or Capacitor Android, set the plugin's `web_redirect_uri` or `android_redirect_uri`
-to the application's exact HTTPS callback. For Web previews, append each exact callback to
-`web_redirect_uri`, separated by spaces. Android uses its verified App Link. Add each Web
+Android, iOS and macOS use built-in callback registrations. Profiles with a custom Android
+distribution can override its callback with `android_redirect_uri`. For Arya Web, set
+`web_redirect_uri` to the exact HTTPS callback (space-separated for previews). Add each Web
 origin or Capacitor's `https://localhost` to the API server's `cors_origins` allowlist.
-The [browser authorization contract](specs/client.md#sign-in-with-oauth)
+The [browser authorization contract](https://github.com/Keryxion/arya-specs/blob/main/client.md#sign-in-with-oauth)
 uses the same dashboard sign-in and individually revocable voice credentials.
 
 Tokens survive restarts, need no refresh, and expire after one year without use.
@@ -81,7 +81,7 @@ Add `"audio_format": "opus"` to `start` to opt in for both microphone and reply
 audio; omitting it keeps PCM16. Opus uses one raw 20 ms mono packet per binary
 WebSocket message, VOIP, 24 kbps, DTX off, and complexity 5. Send silence packets too
 so endpointing and `quiet` retain their audio timing. `ready.input.format` and
-`ready.output.format` confirm the selection. See [the client spec](specs/client.md#opt-in-to-opus)
+`ready.output.format` confirm the selection. See [the client spec](https://github.com/Keryxion/arya-specs/blob/main/client.md#opt-in-to-opus)
 for sample rates and codec state across turns.
 
 For wake-word clients, detect the wake word locally, send `wake`, and buffer all microphone
@@ -100,8 +100,8 @@ A non-wake client may stream after `ready`. The server answers:
 | `error` | the turn failed (the message is spoken-safe text) |
 | `turn_done` | the reply is fully sent; optional `next_action: "standby"` ends the exchange after drain |
 | `quiet` | session mode: the stream has been silent for another `quiet_interval` seconds |
-| `client_diagnostics` | requests a fresh snapshot of the client's installed version, build, and diagnostic state; reply with the same `request_id` ([contract](specs/client.md#client-diagnostics)) |
-| `set_wake_word` | switch to this wake phrase and its models, then answer `wake_word_set` ([contract](specs/client.md#the-wake-word)) |
+| `client_diagnostics` | requests a fresh snapshot of the client's installed version, build, and diagnostic state; reply with the same `request_id` ([contract](https://github.com/Keryxion/arya-specs/blob/main/client.md#client-diagnostics)) |
+| `set_wake_word` | switch to this wake phrase and its models, then answer `wake_word_set` ([contract](https://github.com/Keryxion/arya-specs/blob/main/client.md#the-wake-word)) |
 
 Handle the first `thinking` for a turn as an explicit boundary even without a preceding `transcript`:
 mark the agent turn active and show "thinking". During the granted activation, keep sending
@@ -111,7 +111,7 @@ same conversation, preserving the original request. Standalone spoken stop phras
 starting another agent run. Arm the client's turn
 deadline if it is not already running; do not restart it. This frame reports lifecycle status,
 not reasoning text. See
-[the client spec](specs/client.md#handling-thinking) for the frame format and tracing behavior.
+[the client spec](https://github.com/Keryxion/arya-specs/blob/main/client.md#handling-thinking) for the frame format and tracing behavior.
 
 During a long agent/TTS turn, `thinking` repeats every 5 seconds with the same
 `turn_id` (and `traceparent` when available), the number of tool calls started
@@ -120,7 +120,7 @@ unavailable). Refresh the active turn's inactivity timer and count without chang
 speaking/playback state. Ignore stale/completed turn IDs and keep any absolute
 turn limit; progress frames do not extend the server's 120-second default timeout.
 They stop before terminal frames and on disconnect. See
-[specs/client.md](specs/client.md#handling-thinking) for the full contract.
+[Arya client protocol](https://github.com/Keryxion/arya-specs/blob/main/client.md#handling-thinking) for the full contract.
 
 Client control frames: `{"type": "endpointing", "commit": true}` forces the current
 utterance to endpoint, `{"type": "cancel", "turn_id": "..."}` cancels the current turn while
@@ -139,7 +139,7 @@ audio while keeping the socket open. Cancellations, interruptions, and errors al
 **Session mode** (`quiet_interval` > 0) is for wake-word devices: the server reports quiet in
 *received* audio, recognizes stop phrases, and decides when to return the client to standby.
 Keep streaming through playback drain, then follow `next_action`. An open socket does not
-require sending idle ambient audio. See [the client spec](specs/client.md#handling-turn_donenext_action)
+require sending idle ambient audio. See [the client spec](https://github.com/Keryxion/arya-specs/blob/main/client.md#handling-turn_donenext_action)
 for the full action contract.
 
 Named clients send names and their voice token or profile API key, without a conversation override.
@@ -152,10 +152,10 @@ The server keeps device identities/session references in profile-local
 
 Completed responses for the underlying conversation can play without microphone input or a wake word.
 Delivery is connected-only and waits for prior speaker drain.
-See [client spec section 9](specs/client.md#9-conversation-output-without-user-input).
+See [client spec section 9](https://github.com/Keryxion/arya-specs/blob/main/client.md#9-conversation-output-without-user-input).
 
 A countdown is a timer that ends with a tone on a device; see
-[client spec section 10](specs/client.md#10-countdowns). Spoken reminders come from a scheduler
+[client spec section 10](https://github.com/Keryxion/arya-specs/blob/main/client.md#10-countdowns). Spoken reminders come from a scheduler
 plugin such as Cadence and play as ordinary server-started turns.
 
 ### Announcements from a chat
@@ -274,7 +274,7 @@ and its follow-up conversation, including uninterrupted upstream audio during th
 playback for barge-in/control detection. The server's selection is advisory: it still accepts
 audio sent by noncooperating clients after a denial or without a claim. Cooperating clients
 must follow the gate; idle and losing devices do not stream their ambient audio.
-With arbitration disabled, requests receive immediate grants. See [specs/client.md](specs/client.md) for the full protocol,
+With arbitration disabled, requests receive immediate grants. See [Arya client protocol](https://github.com/Keryxion/arya-specs/blob/main/client.md) for the full protocol,
 and examples.
 
 **Speech detection.** Silero VAD is the default for speech onset, barge-in, and
@@ -413,9 +413,13 @@ names a profile or a conversation: a `profile`, `name`, `conversation` or
 `start` missing either name. There is no profile-prefixed `/p/<profile>/` route.
 Delete any profile selector and saved per-server profile setting in a client, and
 discard legacy values instead of sending `null`, `""` or `"default"`.
-See [specs/client.md](specs/client.md) for the client contract.
 
-The voice lifecycle and server integration contract are in [specs/server.md](specs/server.md).
+## Specifications
+
+For this version of Hermes Converse, use the
+[Arya client contract at 0b24e5b](https://github.com/Keryxion/arya-specs/tree/0b24e5bdb8a29414f485de2741870e90137e4c18)
+and [the server spec](specs/server.md). The [latest Arya specifications](https://github.com/Keryxion/arya-specs)
+cover the client protocol, device audio, tracing, animations and tones.
 
 ## Develop and test
 

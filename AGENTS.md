@@ -49,8 +49,11 @@
 - Use Mermaid for transitions and tables for conditional rules. Do not hide prose
   in diagrams or move it elsewhere to evade the budget. Explain any requested
   budget increase and why consolidation cannot accommodate the feature.
-- The client spec is written from the client's point of view: what JSON to send,
-  what JSON comes back, and observable behavior. Show concrete JSON examples.
+- Start changes to the [client protocol](https://github.com/Keryxion/arya-specs/blob/main/client.md),
+  device audio, client tracing, animations and tones in
+  [Keryxion/arya-specs](https://github.com/Keryxion/arya-specs). Link the shared rule here.
+  When adopting a contract change, update the [README revision](README.md#specifications)
+  to the Arya commit you verified.
 - Put server storage, Hermes integration, persistence, and recovery details in
   `specs/server.md`, not the client contract.
 - State intended behavior directly. Do not qualify it with "currently" or recount
@@ -66,9 +69,8 @@
 
 These files have copies or dependents in other Keryxion repositories; a change here also belongs there.
 
-- `specs/client.md`: arya-test asserts it, and arya-echo, arya-esp32, arya-ios and arya-macos implement it; a contract change that stops here fails the live suite on the old contract and leaves the clients on the old protocol.
+- The server and Arya clients implement the same contract. Update arya-test and affected clients when that contract changes.
 - `specs/admin.md`: arya-homeassistant implements it; a change to a frame there is a change to the Home Assistant integration.
-- `specs/tones.md`, `specs/animations.md` and `specs/client_tracing.md` are implemented by the Arya clients: a change here is client work too.
 - `.github/workflows/alpha.yml` and `.crow/alpha.yaml` are the same deploy pipeline as Keryxion/cadence's: a deploy fix here is needed there.
 - `.github/CODEOWNERS` supplies ownership rules to [TerastarLabs OwnerGate](https://github.com/TerastarLabs/ownergate). The required `Code owner approval` status comes from that GitHub App; no approval or review relay workflow is needed.
 - `.github/workflows/auto-assign.yml` is copied in arya-echo, arya-esp32, arya-ios, arya-macos, hermes-converse, keryxion.dev and Keryxion/.github: every repo assigns pull requests the same way, so a fix here goes to all of them.

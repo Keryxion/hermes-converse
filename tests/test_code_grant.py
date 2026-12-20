@@ -38,7 +38,7 @@ async def start(client, **changes):
 async def exchange(client, code, origin, **changes):
     data = {"grant_type": "authorization_code", "client_id": "arya-web", "redirect_uri": WEB,
             "code_verifier": VERIFIER, "code": code, **changes}
-    return await client.post(OAUTH_PREFIX + "/token", headers={**TLS, "Origin": origin}, data=data)
+    return await client.post(OAUTH_PREFIX + "/token", headers={**TLS, **({"Origin": origin} if origin else {})}, data=data)
 
 
 @pytest.mark.parametrize("fields", [
@@ -74,7 +74,9 @@ async def test_authorization_errors_return_to_registered_callback(server, fields
 
 @pytest.mark.parametrize("client_id,callback,origin", [("arya-web", WEB, "https://client.example"),
                                                        ("arya-web", PREVIEW, "https://preview.example"),
-                                                       ("arya-android", ANDROID, "https://localhost")])
+                                                       ("arya-android", ANDROID, "https://localhost"),
+                                                       ("arya-ios", "https://arya.keryxion.dev/ios/callback", None),
+                                                       ("arya-macos", "https://arya.keryxion.dev/macos/callback", None)])
 async def test_code_binding_single_use_and_revocation(server, client_id, callback, origin):
     service, client = server
     fields = {"client_id": client_id, "redirect_uri": callback}
@@ -83,7 +85,8 @@ async def test_code_binding_single_use_and_revocation(server, client_id, callbac
     dest = urlsplit(response.headers["Location"])
     assert dest.netloc == "dashboard.example" and dest.path == "/dashboard/link"
     handle, = parse_qs(dest.query)["login"]
-    assert (await service.manage("inspect_login", {"handle": handle}))["redirect_uri"] == callback
+    details = await service.manage("inspect_login", {"handle": handle})
+    assert details["redirect_uri"] == callback
     params = {"handle": handle, "approved": True}
     location = (await service.manage("decide_login", params))["location"]
     with pytest.raises(web.HTTPBadRequest):
@@ -98,7 +101,7 @@ async def test_code_binding_single_use_and_revocation(server, client_id, callbac
         other = await exchange(client, code, "https://client.example", redirect_uri=WEB)
         assert (await other.json())["error"] == "invalid_grant"
     wrong_callback = {**fields, "redirect_uri": callback + "/other"}
-    assert (await exchange(client, code, origin, **wrong_callback)).status == 403
+    assert (await exchange(client, code, origin, **wrong_callback)).status == (403 if origin else 400)
     for invalid in ({"code_verifier": ""}, {"code_verifier": "x"*43}):
         assert (await exchange(client, code, origin, **{**fields, **invalid})).status == 400
     r = await exchange(client, code, origin, **fields)
@@ -106,7 +109,7 @@ async def test_code_binding_single_use_and_revocation(server, client_id, callbac
     token = await r.json()
     assert set(token) == {"access_token", "token_type"} and token["token_type"] == "Bearer"
     identity = await service.validate(token["access_token"])
-    assert identity
+    assert identity == details["credential_id"]
     await service.manage("revoke", {"id": identity})
     assert await service.validate(token["access_token"]) is None
     assert (await (await exchange(client, code, origin, **fields)).json())["error"] == "invalid_grant"
@@ -130,3 +133,30 @@ async def test_denial_expiration_and_client_matching(server):
     assert (await wrong.json())["error"] == "invalid_grant"
     service.browser.codes[code].expires = 0
     assert (await (await exchange(client, code, "https://client.example")).json())["error"] == "invalid_grant"
+
+
+async def test_revoke_before_exchange_only_cancels_the_selected_code(server):
+    service, client = server
+
+    async def approve():
+        response = await start(client)
+        handle, = parse_qs(urlsplit(response.headers["Location"]).query)["login"]
+        details = await service.manage("inspect_login", {"handle": handle})
+        decision = await service.manage("decide_login", {"handle": handle, "approved": True})
+        code, = parse_qs(urlsplit(decision["location"]).query)["code"]
+        return details["credential_id"], code
+
+    identity, code = await approve()
+    other, second = await approve()
+    assert identity != other
+    assert (await service.manage("credentials", {}))["credentials"] == []
+    await service.manage("revoke", {"id": identity})
+    assert (await exchange(client, code, "https://client.example")).status == 400
+    assert (await exchange(client, second, "https://client.example")).status == 200
+    assert [row["id"] for row in (await service.manage("credentials", {}))["credentials"]] == [other]
+
+@pytest.mark.parametrize("platform", ["android", "ios", "macos"])
+def test_native_registration_without_profile_settings(platform):
+    from hermes_converse.code_grant import BrowserGrants
+    registration = BrowserGrants({}.get).client(f"arya-{platform}")
+    assert registration.redirect_uris == (f"https://arya.keryxion.dev/{platform}/callback",)
