@@ -41,7 +41,7 @@ config_schema:
   android_redirect_uri:
     type: str
     default: ""
-    description: "Exact verified HTTPS App Link registered for the public arya-android OAuth client."
+    description: "Optional override for the built-in arya-android HTTPS callback."
   vad_model:
     type: str
     choices: [silero, energy]

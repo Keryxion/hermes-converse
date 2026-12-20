@@ -41,9 +41,9 @@ request codes with public `client_id=arya`, show or speak the verification URL a
 then poll for a voice access token. The person signs in to the Hermes dashboard and approves on
 its **Voice devices** tab, which also lists and revokes issued credentials. Set
 an HTTPS `dashboard.public_url` so the server can tell clients where that tab is. Linking requires Hermes plugin RPC support and a profile `API_SERVER_KEY`, which the dashboard backend supplies automatically.
-For Arya Web or Capacitor Android, set the plugin's `web_redirect_uri` or `android_redirect_uri`
-to the application's exact HTTPS callback. For Web previews, append each exact callback to
-`web_redirect_uri`, separated by spaces. Android uses its verified App Link. Add each Web
+Android, iOS and macOS use built-in callback registrations. Profiles with a custom Android
+distribution can override its callback with `android_redirect_uri`. For Arya Web, set
+`web_redirect_uri` to the exact HTTPS callback (space-separated for previews). Add each Web
 origin or Capacitor's `https://localhost` to the API server's `cors_origins` allowlist.
 The [browser authorization contract](https://github.com/Keryxion/arya-specs/blob/main/client.md#sign-in-with-oauth)
 uses the same dashboard sign-in and individually revocable voice credentials.
@@ -417,7 +417,7 @@ discard legacy values instead of sending `null`, `""` or `"default"`.
 ## Specifications
 
 For this version of Hermes Converse, use the
-[Arya client contract at 6d79a30](https://github.com/Keryxion/arya-specs/tree/6d79a30b9b8d37bf430b0b948fe607e7067b066a)
+[Arya client contract at 0b24e5b](https://github.com/Keryxion/arya-specs/tree/0b24e5bdb8a29414f485de2741870e90137e4c18)
 and [the server spec](specs/server.md). The [latest Arya specifications](https://github.com/Keryxion/arya-specs)
 cover the client protocol, device audio, tracing, animations and tones.
 

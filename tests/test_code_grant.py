@@ -38,7 +38,7 @@ async def start(client, **changes):
 async def exchange(client, code, origin, **changes):
     data = {"grant_type": "authorization_code", "client_id": "arya-web", "redirect_uri": WEB,
             "code_verifier": VERIFIER, "code": code, **changes}
-    return await client.post(OAUTH_PREFIX + "/token", headers={**TLS, "Origin": origin}, data=data)
+    return await client.post(OAUTH_PREFIX + "/token", headers={**TLS, **({"Origin": origin} if origin else {})}, data=data)
 
 
 @pytest.mark.parametrize("fields", [
@@ -74,7 +74,9 @@ async def test_authorization_errors_return_to_registered_callback(server, fields
 
 @pytest.mark.parametrize("client_id,callback,origin", [("arya-web", WEB, "https://client.example"),
                                                        ("arya-web", PREVIEW, "https://preview.example"),
-                                                       ("arya-android", ANDROID, "https://localhost")])
+                                                       ("arya-android", ANDROID, "https://localhost"),
+                                                       ("arya-ios", "https://arya.keryxion.dev/ios/callback", None),
+                                                       ("arya-macos", "https://arya.keryxion.dev/macos/callback", None)])
 async def test_code_binding_single_use_and_revocation(server, client_id, callback, origin):
     service, client = server
     fields = {"client_id": client_id, "redirect_uri": callback}
@@ -99,7 +101,7 @@ async def test_code_binding_single_use_and_revocation(server, client_id, callbac
         other = await exchange(client, code, "https://client.example", redirect_uri=WEB)
         assert (await other.json())["error"] == "invalid_grant"
     wrong_callback = {**fields, "redirect_uri": callback + "/other"}
-    assert (await exchange(client, code, origin, **wrong_callback)).status == 403
+    assert (await exchange(client, code, origin, **wrong_callback)).status == (403 if origin else 400)
     for invalid in ({"code_verifier": ""}, {"code_verifier": "x"*43}):
         assert (await exchange(client, code, origin, **{**fields, **invalid})).status == 400
     r = await exchange(client, code, origin, **fields)
@@ -152,3 +154,9 @@ async def test_revoke_before_exchange_only_cancels_the_selected_code(server):
     assert (await exchange(client, code, "https://client.example")).status == 400
     assert (await exchange(client, second, "https://client.example")).status == 200
     assert [row["id"] for row in (await service.manage("credentials", {}))["credentials"]] == [other]
+
+@pytest.mark.parametrize("platform", ["android", "ios", "macos"])
+def test_native_registration_without_profile_settings(platform):
+    from hermes_converse.code_grant import BrowserGrants
+    registration = BrowserGrants({}.get).client(f"arya-{platform}")
+    assert registration.redirect_uris == (f"https://arya.keryxion.dev/{platform}/callback",)

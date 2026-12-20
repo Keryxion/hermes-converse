@@ -10,7 +10,11 @@ from aiohttp import web
 from authlib.oauth2.rfc6749.errors import InvalidRequestError, InvalidScopeError, UnsupportedResponseTypeError
 from authlib.oauth2.rfc6749.grants import AuthorizationCodeGrant
 
-CLIENTS = {"arya-web": ("web_redirect_uri", "Arya Web"), "arya-android": ("android_redirect_uri", "Arya Android")}
+CLIENT_LABELS = {"arya-web": "Arya Web", "arya-android": "Arya Android",
+                 "arya-ios": "Arya iOS", "arya-macos": "Arya macOS"}
+NATIVE_CALLBACKS = {f"arya-{platform}": f"https://arya.keryxion.dev/{platform}/callback"
+                    for platform in ("android", "ios", "macos")}
+
 
 
 def callback_url(value):
@@ -70,7 +74,7 @@ class VoiceCodeGrant(AuthorizationCodeGrant):
             return record
 
     def authenticate_user(self, authorization_code):
-        return {"label": CLIENTS[authorization_code.client_id][1],
+        return {"label": CLIENT_LABELS[authorization_code.client_id],
                 "identity": authorization_code.credential_id}
 
     def delete_authorization_code(self, authorization_code):
@@ -84,13 +88,18 @@ class BrowserGrants:
         self.codes = {}
 
     def client(self, client_id):
-        if client_id in CLIENTS:
-            value = self.settings(CLIENTS[client_id][0], "")
-            if isinstance(value, str):
-                candidates = value.split() if client_id == "arya-web" else [value]
-                uris = tuple(uri for uri in candidates if callback_url(uri))
-                if uris:
-                    return CodeClient(client_id, uris)
+        if client_id == "arya-web":
+            value = self.settings("web_redirect_uri", "")
+            candidates = value.split() if isinstance(value, str) else []
+        elif client_id in NATIVE_CALLBACKS:
+            callback = NATIVE_CALLBACKS[client_id]
+            if client_id == "arya-android":
+                callback = self.settings("android_redirect_uri", "") or callback
+            candidates = [callback]
+        else:
+            return None
+        uris = tuple(uri for uri in candidates if callback_url(uri))
+        return CodeClient(client_id, uris) if uris else None
 
     def begin(self, fields, issuer):
         client = self.client(fields.get("client_id"))
@@ -130,7 +139,7 @@ class BrowserGrants:
         if not record or record.expires <= time.monotonic() or not client or record.redirect_uri not in client.redirect_uris:
             raise web.HTTPBadRequest(text="Unknown or expired sign-in request")
         if action == "inspect_login":
-            return {"client": CLIENTS[record.client_id][1], "redirect_uri": record.redirect_uri,
+            return {"client": CLIENT_LABELS[record.client_id], "redirect_uri": record.redirect_uri,
                     "credential_id": record.credential_id}
         if type(approved) is not bool:
             raise web.HTTPBadRequest(text="Missing decision")

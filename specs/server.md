@@ -33,9 +33,9 @@ under `/api/plugins/hermes-converse/`) use the dashboard's own sign-in. It calls
 gateway's `devices.manage` plugin RPC for decisions, listing and revocation, with the profile
 API key supplied only by the backend. An unavailable gateway returns 503.
 
-For `arya-web` and `arya-android`, configure exact HTTPS callbacks in `web_redirect_uri`
-(space-separated) and `android_redirect_uri` (one verified App Link); unset disables that
-client. Callbacks have a host and path, with no userinfo, wildcard, query or fragment. Authlib
+Register the [official native callbacks](https://github.com/Keryxion/arya-specs/blob/0b24e5b/client.md#sign-in-with-oauth)
+by default. A nonempty `android_redirect_uri` overrides the Android registration.
+Configure Web callbacks in `web_redirect_uri` (space-separated). Callbacks have a host and path, with no userinfo, wildcard, query or fragment. Authlib
 checks the S256 verifier, client and redirect URI; codes are bound to all three. An unknown client
 or callback gets a local HTTP 400 `invalid_request` naming the problem; later errors go to the
 callback with `state` and `iss`, the HTTPS gateway origin.
