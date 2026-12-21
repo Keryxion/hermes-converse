@@ -227,3 +227,20 @@ def test_replay_keeps_line_breaks_within_and_between_messages():
 def test_a_reconnect_snapshot_leaves_out_a_silence_marker(text, kept):
     from hermes_converse.catchup import without_marker
     assert without_marker(text) == kept
+
+
+def test_replay_preserves_updates_links_and_speech_ownership_without_hidden_material():
+    rows = [row(1, 'user', 'Check it', platform_message_id='turn-a'),
+            row(2, 'assistant', '<thinking>secret</thinking>Checking.\n\n- First item'),
+            row(3, 'tool', 'private tool result'),
+            row(4, 'assistant', 'Done: [details](https://example.org).\n\nhttps://example.org/result'),
+            row(5, 'user', 'Speak', platform_message_id='turn-b'),
+            row(6, 'assistant', 'Before speech.', tool_calls=speak('Read [this](https://example.org).')),
+            row(7, 'assistant', 'private wrap-up'),
+            row(8, 'user', 'Silent', platform_message_id='turn-c'),
+            row(9, 'assistant', None, tool_calls=speak('')),
+            row(10, 'assistant', 'unsaid reply')]
+    frames = replay_frames(rows, None)
+    assert [(f['turn_id'], f['text']) for f in frames if f['role'] == 'assistant'] == [
+        ('turn-a', 'Checking.\n\n- First item\n\nDone: [details](https://example.org).\n\nhttps://example.org/result'),
+        ('turn-b', 'Before speech.\n\nRead [this](https://example.org).')]
