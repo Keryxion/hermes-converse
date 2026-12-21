@@ -49,6 +49,8 @@ The [browser authorization contract](https://github.com/Keryxion/arya-specs/blob
 uses the same Hermes sign-in and individually revocable voice credentials. For browser sign-in,
 `dashboard.public_url` can point to the dashboard or the Hermes Webapp. Include the full HTTPS
 mount (for example, `https://hermes.example/ui`). Converse serves the approval page there.
+If you also use device codes, point `dashboard.public_url` at the classic dashboard so
+the **Voice devices** tab is available at `/link` under that same mount.
 
 Tokens survive restarts, need no refresh, and expire after one year without use.
 The OAuth endpoints require HTTPS. A TLS proxy on loopback must preserve `Host` and overwrite
