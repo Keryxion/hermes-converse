@@ -25,8 +25,8 @@ under any device name. Profile-API-key authentication keeps its loopback capabil
 
 A restart discards everything pending. Each decision and approved code is consumed once.
 
-The verification page is the **Voice devices** tab in the Hermes dashboard (`dashboard/`, tab
-path `/link`), where a person approves or denies and labels the credential, one per approval;
+For device codes, use the **Voice devices** tab in the Hermes dashboard (`dashboard/`, tab
+path `/link`), where a person approves or denies and labels the credential, one per approval.
 `verification_uri` is the dashboard public URL (`resolve_public_url`) plus
 `/link`. Its routes (`POST check`, `POST decide`, `GET credentials`, `DELETE credentials/{id}`
 under `/api/plugins/hermes-converse/`) use the dashboard's own sign-in. It calls the profile
@@ -39,9 +39,12 @@ Configure Web callbacks in `web_redirect_uri` (space-separated). Callbacks have 
 checks the S256 verifier, client and redirect URI; codes are bound to all three. An unknown client
 or callback gets a local HTTP 400 `invalid_request` naming the problem; later errors go to the
 callback with `state` and `iss`, the HTTPS gateway origin.
-The signed-in dashboard receives a unique `credential_id` from `POST login/request` before
-exchange. Revoking it cancels an approved code or removes the issued credential, so a lost
-token response can be cleaned up without guessing from shared client labels.
+
+For browser sign-in, open the plugin's `dist/login.html` under the configured dashboard
+mount. Both the dashboard and Hermes Webapp serve it. After Hermes sign-in, `POST login/request`
+identifies the client, callback and unique `credential_id`. Only an explicit approval or denial
+calls `POST login/decision`. Revoking the ID cancels an approved code or removes the issued
+credential, so a lost token response can be cleaned up without guessing from shared labels.
 
 OAuth endpoints require TLS, including through a loopback TLS proxy that overwrites
 `X-Forwarded-Proto`; never trust that header from remote peers, and keep the backend behind a
