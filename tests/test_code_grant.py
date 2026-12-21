@@ -1,3 +1,4 @@
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from aiohttp import web
@@ -83,7 +84,8 @@ async def test_code_binding_single_use_and_revocation(server, client_id, callbac
     response = await start(client, **fields)
     assert response.status == 302
     dest = urlsplit(response.headers["Location"])
-    assert dest.netloc == "dashboard.example" and dest.path == "/dashboard/link"
+    assert dest.netloc == "dashboard.example"
+    assert dest.path == "/dashboard/dashboard-plugins/hermes-converse/dist/login.html"
     handle, = parse_qs(dest.query)["login"]
     details = await service.manage("inspect_login", {"handle": handle})
     assert details["redirect_uri"] == callback
@@ -113,6 +115,76 @@ async def test_code_binding_single_use_and_revocation(server, client_id, callbac
     await service.manage("revoke", {"id": identity})
     assert await service.validate(token["access_token"]) is None
     assert (await (await exchange(client, code, origin, **fields)).json())["error"] == "invalid_grant"
+
+
+@pytest.mark.parametrize("mount", ["", "/ui", "/hermes/dashboard"])
+async def test_browser_approval_uses_a_served_plugin_page(server, mount):
+    service, client = server
+    service.public_url = lambda: f"https://hermes.example{mount}/"
+    response = await start(client, client_id="arya-android", redirect_uri=ANDROID)
+    dest = urlsplit(response.headers["Location"])
+    assert dest.scheme == "https" and dest.netloc == "hermes.example"
+    assert dest.path == f"{mount}/dashboard-plugins/hermes-converse/dist/login.html"
+    assert response.headers["Cache-Control"] == "no-store"
+    assert response.headers["Referrer-Policy"] == "no-referrer"
+    handle, = parse_qs(dest.query)["login"]
+    assert (await service.manage("inspect_login", {"handle": handle}))["client"] == "Arya Android"
+
+
+@pytest.mark.parametrize("choice", ["Approve", "Deny"])
+async def test_webapp_login_returns_to_consent_before_deciding(server, choice):
+    """Optional browser test with Playwright and its headless Chromium installed."""
+    playwright = pytest.importorskip("playwright.async_api")
+    service, client = server
+    service.public_url = lambda: "https://hermes.example/ui"
+    response = await start(client, client_id="arya-android", redirect_uri=ANDROID)
+    destination = response.headers["Location"]
+    page_path = urlsplit(destination).path
+    assets = Path(__file__).parents[1] / "dashboard" / "dist"
+    api = "/ui/api/plugins/hermes-converse/login/"
+    signed_in = False
+
+    async def serve(route):
+        request = route.request
+        path = urlsplit(request.url).path
+        if path in (page_path, page_path.removesuffix(".html") + ".js"):
+            await route.fulfill(path=assets / Path(path).name)
+        elif path == "/ui/login" or request.url.startswith(ANDROID + "?"):
+            await route.fulfill(content_type="text/html", body="Test destination")
+        elif path in (api + "request", api + "decision") and request.method == "POST":
+            if not signed_in:
+                await route.fulfill(status=401, json={})
+                return
+            action = "inspect_login" if path.endswith("/request") else "decide_login"
+            await route.fulfill(json=await service.manage(action, request.post_data_json))
+        else:
+            await route.abort()
+
+    async with playwright.async_playwright() as pw:
+        browser = await pw.chromium.launch()
+        try:
+            page = await browser.new_page(viewport={"width": 360, "height": 720})
+            page.set_default_timeout(5000)
+            await page.route("**/*", serve)
+            await page.goto(destination, wait_until="commit")
+            await page.wait_for_url("https://hermes.example/ui/login?*")
+            next_path, = parse_qs(urlsplit(page.url).query)["next"]
+            assert urlsplit(next_path).path == page_path
+            signed_in = True
+            await page.goto("https://hermes.example" + next_path)
+            await page.get_by_role("heading", name="Connect Arya Android?").wait_for()
+            assert await page.locator("#callback").text_content() == ANDROID
+            assert not service.browser.codes and len(service.browser.requests) == 1
+            await page.get_by_role("button", name=choice).click()
+            await page.wait_for_url(ANDROID + "?*")
+            result = parse_qs(urlsplit(page.url).query)
+            assert result["state"] == ["random-state"] and not service.browser.requests
+            if choice == "Approve":
+                assert result["code"][0] in service.browser.codes
+            else:
+                assert result["error"] == ["access_denied"] and not service.browser.codes
+        finally:
+            await browser.close()
 
 
 async def test_denial_expiration_and_client_matching(server):
