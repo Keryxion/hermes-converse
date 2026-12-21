@@ -3,6 +3,7 @@ name: Alpha deploy
 on:
   push:
     branches: [main]
+  deployment_status:
   pull_request_target: # Run trusted base-branch code without checking out the PR.
     types: [labeled, unlabeled, synchronize, reopened, closed]
 
@@ -13,7 +14,10 @@ permissions:
 
 jobs:
   deploy:
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name == github.repository) ||
+      (github.event_name == 'deployment_status' && github.event.deployment_status.state == 'success')
     runs-on: ubuntu-latest
     # Serialize the lookup and creation without dropping other hosts' label events.
     concurrency:
@@ -33,10 +37,13 @@ jobs:
 
           repo = os.environ["GITHUB_REPOSITORY"]
           event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
-          action = event.get("action", "push")
+          action = event.get("action")
+          finished = event.get("deployment")
           pr = event.get("pull_request")
           hosts = ["sakura", "penny", "hermie"]
-          if pr:
+          if finished:
+              hosts = [host for host in hosts if host == finished["environment"] and finished["task"] == "deploy"]
+          elif pr:
               labels = [event["label"]] if action in ("labeled", "unlabeled") else pr["labels"]
               names = {label["name"] for label in labels}
               hosts = [host for host in hosts if f"alpha:{host}" in names]
@@ -46,18 +53,26 @@ jobs:
           def get(path, *flags):
               return json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/{path}", *flags]))
 
-          def already_requested(host, sha):
-              # Only the latest deployment counts. A host can return to a previous main SHA.
+          def needs_deployment(host, sha):
+              if finished and finished["sha"] == sha:
+                  return False
+              # Only the latest request counts. A host can return to a previous main SHA.
               latest = get(f"deployments?environment={host}&per_page=1")
               if not latest or latest[0]["sha"] != sha:
-                  return False
+                  return not finished
               deployment = latest[0]
               statuses = get(f"deployments/{deployment['id']}/statuses?per_page=1")
-              if statuses:
-                  return statuses[0]["state"] in ("queued", "pending", "in_progress", "success")
+              status = statuses[0] if statuses else {}
+              if finished:
+                  # An older Crow job can finish last and replace the desired revision.
+                  # Compare completion times so delayed notifications cannot cause a loop.
+                  return (status.get("state") == "success" and
+                          status["created_at"] < event["deployment_status"]["created_at"])
+              if status:
+                  return status["state"] in ("failure", "error", "inactive")
               # Give Crow time to report its first status without blocking retries indefinitely.
               created = datetime.fromisoformat(deployment["created_at"])
-              return datetime.now(UTC) - created < timedelta(minutes=5)
+              return datetime.now(UTC) - created >= timedelta(minutes=5)
 
           # Recheck live labels and heads so delayed events cannot revive a released PR.
           pages = get("pulls?state=open&sort=updated&direction=desc&per_page=100", "--paginate", "--slurp")
@@ -67,7 +82,7 @@ jobs:
           failed = []
           for host in hosts:
               owners = [p for p in eligible if any(label["name"] == f"alpha:{host}" for label in p["labels"])]
-              if action == "push" and owners:
+              if not pr and not finished and owners:
                   print(f"{host} follows PR #{owners[0]['number']}, skipping main")
                   continue
               if action in ("labeled", "synchronize", "reopened"):
@@ -83,8 +98,8 @@ jobs:
                           main = get("git/ref/heads/main")["object"]["sha"]
                       sha, source = main, "main"
 
-                  if already_requested(host, sha):
-                      print(f"{host} already requested {sha[:7]}, skipping")
+                  if not needs_deployment(host, sha):
+                      print(f"No new deployment needed for {host} at {sha[:7]}")
                       continue
                   print(f"{source} {sha[:7]} -> {host}", flush=True)
                   payload = dict(ref=sha, environment=host, description=source, auto_merge=False,

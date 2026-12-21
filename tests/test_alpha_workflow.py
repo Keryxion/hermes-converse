@@ -35,14 +35,28 @@ def deploy(tmp_path, monkeypatch):
     monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
     monkeypatch.setenv("PATH", str(tmp_path))
 
-    def run(action, pages, *, label="", labels=(), latest=None, fail_host=None):
-        event.write_text(
-            json.dumps(
-                {"ref": "refs/heads/main", "after": OTHER}
-                if action == "push"
-                else {"action": action, "label": {"name": label}, "pull_request": pull(*labels, sha=OTHER)}
-            )
-        )
+    def run(
+        action,
+        pages,
+        *,
+        label="",
+        labels=(),
+        latest=None,
+        fail_host=None,
+        finished=OTHER,
+        completed_at="2026-11-22T16:12:26Z",
+    ):
+        if action == "push":
+            payload = {"ref": "refs/heads/main", "after": OTHER}
+        elif action == "deployment_status":
+            payload = {
+                "action": "created",
+                "deployment": {"sha": finished, "environment": "sakura", "task": "deploy"},
+                "deployment_status": {"state": "success", "created_at": completed_at},
+            }
+        else:
+            payload = {"action": action, "label": {"name": label}, "pull_request": pull(*labels, sha=OTHER)}
+        event.write_text(json.dumps(payload))
         requests = []
         history = latest or {}
 
@@ -64,7 +78,9 @@ def deploy(tmp_path, monkeypatch):
                     return json.dumps([{"id": index, "sha": sha, "created_at": created.isoformat()}])
                 if path == f"deployments/{index}/statuses?per_page=1":
                     state = history[host][1]
-                    return "[]" if state in ("new", "missing") else json.dumps([{"state": state}])
+                    if state in ("new", "missing"):
+                        return "[]"
+                    return json.dumps([{"state": state, "created_at": "2026-11-22T16:06:57Z"}])
             pytest.fail(f"Unexpected API request {command}")
 
         def post(command, *, input, text, check):
@@ -143,6 +159,21 @@ def test_retry_failed_or_unacknowledged_deployment(deploy, state):
     ]
 
 
+def test_late_success_restores_only_the_latest_still_wanted_sha(deploy):
+    latest = {"sakura": (MAIN, "success")}
+    assert deploy("deployment_status", [[]], latest=latest) == [("sakura", MAIN)]
+    assert deploy("deployment_status", [[]], latest=latest, finished=MAIN) == []
+    assert deploy("deployment_status", [[]], latest=latest, completed_at="2026-11-22T16:00:00Z") == []
+    owners = [[pull("alpha:sakura")]]
+    assert deploy("deployment_status", owners, latest=latest) == []
+    assert deploy("deployment_status", owners, latest={"sakura": (PR, "success")}) == [("sakura", PR)]
+
+
+@pytest.mark.parametrize("state", ["pending", "new", "missing", "failure"])
+def test_late_success_does_not_repeat_a_pending_or_failed_request(deploy, state):
+    assert deploy("deployment_status", [[]], latest={"sakura": (MAIN, state)}) == []
+
+
 def test_one_failed_request_does_not_skip_other_hosts(deploy):
     assert deploy("push", [[]], fail_host="penny") == [("sakura", MAIN), ("hermie", MAIN)]
 
@@ -150,6 +181,7 @@ def test_one_failed_request_does_not_skip_other_hosts(deploy):
 def test_workflow_trust_boundary():
     events = WORKFLOW.get("on", WORKFLOW.get(True))
     assert events["push"] == {"branches": ["main"]}
+    assert "deployment_status" in events
     assert set(events["pull_request_target"]["types"]) == {
         "labeled",
         "unlabeled",
@@ -159,10 +191,11 @@ def test_workflow_trust_boundary():
     }
     assert WORKFLOW["permissions"] == {"contents": "read", "pull-requests": "read", "deployments": "write"}
     job = WORKFLOW["jobs"]["deploy"]
-    assert (
-        job["if"]
-        == "github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository"
-    )
+    assert job["if"].split(" || ") == [
+        "github.event_name == 'push'",
+        "(github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name == github.repository)",
+        "(github.event_name == 'deployment_status' && github.event.deployment_status.state == 'success')",
+    ]
     assert job["concurrency"] == {"group": "alpha-deployments", "queue": "max"}
     assert not any("uses" in step for step in job["steps"])
     crow = yaml.safe_load((ROOT / ".crow/alpha.yaml").read_text())
