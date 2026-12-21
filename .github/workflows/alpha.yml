@@ -1,39 +1,98 @@
-# Alpha deploys: a PR labeled alpha:sakura, alpha:penny or alpha:hermie is deployed to that
-# Hermes host when the label is added and again on every push while the label stays.
-# This creates a GitHub deployment of the PR's head commit to environment <host>; Crow
-# receives the deployment webhook and runs .crow/alpha.yaml, which does the deploy.
-# Removing the label stops further deploys; the host keeps what it last got.
 name: Alpha deploy
 
 on:
-  pull_request_target: # base-branch code; the PR's code is never checked out here
-    types: [labeled, synchronize, reopened]
+  push:
+    branches: [main]
+  pull_request_target: # Run trusted base-branch code without checking out the PR.
+    types: [labeled, unlabeled, synchronize, reopened, closed]
 
 permissions:
+  contents: read
+  pull-requests: read
   deployments: write
 
 jobs:
   deploy:
-    # Fork PRs never deploy: their head commit carries their own .crow/alpha.yaml.
-    if: github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
+    # Serialize the lookup and creation without dropping other hosts' label events.
+    concurrency:
+      group: alpha-deployments
+      queue: max
     steps:
-      - env:
+      - name: Request deployments for main and labeled PRs
+        env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          ACTION: ${{ github.event.action }}
-          ADDED: ${{ github.event.label.name }}
-          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
-          SHA: ${{ github.event.pull_request.head.sha }}
-          PR: ${{ github.event.pull_request.number }}
+        shell: python
         run: |
-          if [ "$ACTION" = labeled ]; then labels=$ADDED; else labels=$(jq -r '.[]' <<<"$LABELS"); fi
-          for label in $labels; do
-            case "$label" in alpha:sakura|alpha:penny|alpha:hermie) ;; *) continue ;; esac
-            host=${label#alpha:}
-            jq -n --arg ref "$SHA" --arg env "$host" --arg desc "PR #$PR" \
-              '{ref: $ref, environment: $env, description: $desc, auto_merge: false,
-                required_contexts: [], transient_environment: true, production_environment: false}' |
-              gh api "repos/$GH_REPO/deployments" --silent --input -
-            echo "PR #$PR ${SHA:0:7} -> $host"
-          done
+          import json
+          import os
+          import subprocess
+          from datetime import UTC, datetime, timedelta
+          from pathlib import Path
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+          action = event.get("action", "push")
+          pr = event.get("pull_request")
+          hosts = ["sakura", "penny", "hermie"]
+          if pr:
+              labels = [event["label"]] if action in ("labeled", "unlabeled") else pr["labels"]
+              names = {label["name"] for label in labels}
+              hosts = [host for host in hosts if f"alpha:{host}" in names]
+          if not hosts:
+              raise SystemExit(0)
+
+          def get(path, *flags):
+              return json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/{path}", *flags]))
+
+          def already_requested(host, sha):
+              # Only the latest deployment counts. A host can return to a previous main SHA.
+              latest = get(f"deployments?environment={host}&per_page=1")
+              if not latest or latest[0]["sha"] != sha:
+                  return False
+              deployment = latest[0]
+              statuses = get(f"deployments/{deployment['id']}/statuses?per_page=1")
+              if statuses:
+                  return statuses[0]["state"] in ("queued", "pending", "in_progress", "success")
+              # Give Crow time to report its first status without blocking retries indefinitely.
+              created = datetime.fromisoformat(deployment["created_at"])
+              return datetime.now(UTC) - created < timedelta(minutes=5)
+
+          # Recheck live labels and heads so delayed events cannot revive a released PR.
+          pages = get("pulls?state=open&sort=updated&direction=desc&per_page=100", "--paginate", "--slurp")
+          eligible = [p for page in pages for p in page
+                      if (p["head"]["repo"] or {}).get("full_name") == repo]
+          main = None
+          failed = []
+          for host in hosts:
+              owners = [p for p in eligible if any(label["name"] == f"alpha:{host}" for label in p["labels"])]
+              if action == "push" and owners:
+                  print(f"{host} follows PR #{owners[0]['number']}, skipping main")
+                  continue
+              if action in ("labeled", "synchronize", "reopened"):
+                  owners = [p for p in owners if p["number"] == pr["number"]]
+                  if not owners:
+                      continue
+
+              try:
+                  if owners:
+                      sha, source = owners[0]["head"]["sha"], f"PR #{owners[0]['number']}"
+                  else:
+                      if main is None:
+                          main = get("git/ref/heads/main")["object"]["sha"]
+                      sha, source = main, "main"
+
+                  if already_requested(host, sha):
+                      print(f"{host} already requested {sha[:7]}, skipping")
+                      continue
+                  print(f"{source} {sha[:7]} -> {host}", flush=True)
+                  payload = dict(ref=sha, environment=host, description=source, auto_merge=False,
+                                 required_contexts=[], transient_environment=True, production_environment=False)
+                  subprocess.run(["gh", "api", f"repos/{repo}/deployments", "--silent", "--input", "-"],
+                                 input=json.dumps(payload), text=True, check=True)
+              except subprocess.CalledProcessError:
+                  failed.append(host)
+
+          if failed:
+              raise SystemExit(f"Could not request deployments for {', '.join(failed)}")
