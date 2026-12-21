@@ -37,6 +37,7 @@ from . import _server_recording as diagnostic
 from .audio_transport import on_audio_thread
 from .catchup import is_silent, may_become_silent, without_marker
 from .level import InputLevel
+from .named import DeviceStore
 from .speech_detector import DEFAULT_VAD_MODEL, SpeechDetector
 from .settings import (
     DEFAULT_CAPTURE_NO_DATA_SECONDS, DEFAULT_ENDPOINT_MAX_SILENCE_MS,
@@ -761,9 +762,8 @@ class ConverseSession:
         if self._endpointing_at_commit is not None:
             self._endpointing, self._endpointing_at_commit = self._endpointing_at_commit, None
 
-    def attach_device(self, device_name: Optional[str], store: Any = None) -> None:
-        """The device this session's microphone belongs to: its input gain starts from what was learned before.
-        ``store`` (the DeviceStore) keeps it."""
+    def attach_device(self, device_name: str, store: DeviceStore) -> None:
+        """Initialize a fresh session with the device's saved input gain."""
         self._level.attach(device_name, store)
 
     @_session_state
