@@ -328,7 +328,8 @@ class ConverseRoute:
                     logger.exception('converse: cannot set up %s audio', audio_format(frame))
                     raise NamedError('audio_unavailable', 4503) from None
                 synth, cap, session = await asyncio.to_thread(
-                    _resolve_session, settings, input_rate, output_rate, quiet_interval)
+                    _resolve_session, settings, input_rate, output_rate, quiet_interval,
+                    device.device_name, self._devices)
                 connection.session = session
                 attachment = self.hub.attach(conversation_id, session, device.assistant_name)
                 self._named_connections[device.recipient_id] = connection
@@ -433,8 +434,6 @@ class ConverseRoute:
             client = adopted.client
         device_name = device.device_name
         session.device_name = device_name
-        if hasattr(session, "attach_device"):
-            session.attach_device(device_name)
         connection_trace = _connection_trace(ws)
         if connection_trace is not None:
             connection_trace.set(**{"session.id": session.session_id, "device_name": device_name})
@@ -479,7 +478,8 @@ async def _model_options(base_url: str, api_key: str, http: ClientSession, *, lo
     return result
 
 
-def _resolve_session(settings: Settings, input_rate: int, output_rate: int, quiet_interval: float):
+def _resolve_session(settings: Settings, input_rate: int, output_rate: int, quiet_interval: float,
+                     device_name: str, devices: DeviceStore):
     """Blocking provider/config resolution — runs off the event loop. Returns ``(synth, cap,
     session)``: a synthesizer emitting int16 PCM at *output_rate* (NEVER ``None``), its per-request
     text cap, and a fresh :class:`ConverseSession` capturing at *input_rate*."""
@@ -501,6 +501,7 @@ def _resolve_session(settings: Settings, input_rate: int, output_rate: int, quie
         smart_turn_enabled=settings.smart_turn_enabled, endpoint_threshold=settings.endpoint_threshold,
         endpoint_silence_ms=settings.endpoint_silence_ms, endpoint_max_silence_ms=settings.endpoint_max_silence_ms,
         vad_model=settings.vad_model, capture_no_data_seconds=settings.capture_no_data_seconds)
+    session.attach_device(device_name, devices)
     return synth, cap, session
 
 

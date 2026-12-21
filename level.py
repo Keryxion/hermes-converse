@@ -12,26 +12,22 @@ capture, a turn or a reply is under way (specs/audio.md): a voice raised over a 
 than the reply's echo by as much as it was at the microphone, and no word is louder at its end than
 at its start.
 
-The room's floor belongs to the device, not to one socket: an Echo reconnects on every server
-restart, and its first activation would otherwise start from no gain, its onset coming before
-the gain had learned anything (sakura, 2026-11-15: a capture of an Echo's request at 0 dB, Whisper
-heard "Thank you."). So the floor is kept per device name, in memory and in
-``<HERMES_HOME>/cache/voice/input-levels.json``, and a new session of that device starts from it.
+A reconnect can start with speech before the gain has learned anything. Seed the gain from
+the device's input_floor setting until idle blocks teach it the room again. Ignore old floors
+because the device may have moved.
 """
 
 from __future__ import annotations
 
-import json
 import logging
 import math
-import os
-import tempfile
-import threading
+import sqlite3
+import time
 from collections import deque
-from pathlib import Path
 from typing import Any, Optional
 
 from . import vad
+from .named import DeviceStore
 
 logger = logging.getLogger(__name__)
 
@@ -52,48 +48,10 @@ MIN_BLOCKS = 10               # 300 ms before the gain leaves 1
 LOG_STEP_DB = 3.0             # a change this large is logged
 DIGITAL_SILENCE = 1.0         # blocks under this RMS are not the room
 
-
 SAVE_STEP_DB = 1.0            # a floor this much moved is saved
-
-
-def _store_path() -> Optional[Path]:
-    try:
-        from hermes_constants import get_hermes_home
-    except ImportError:  # no Hermes (tests without a checkout): memory only
-        return None
-    return get_hermes_home() / "cache" / "voice" / "input-levels.json"
-
-
-_lock = threading.Lock()
-_floors: Optional[dict[str, float]] = None   # device name -> room floor (RMS), loaded once
-
-
-def _load() -> dict[str, float]:
-    global _floors
-    if _floors is None:
-        _floors = {}
-        path = _store_path()
-        try:
-            if path is not None and path.is_file():
-                data = json.loads(path.read_text())
-                _floors = {k: float(v) for k, v in data.items() if isinstance(k, str) and float(v) > 0}
-        except (OSError, ValueError, TypeError, AttributeError):
-            logger.warning("converse input: %s unreadable, starting without saved floors", path)
-    return _floors
-
-
-def _save() -> None:
-    path = _store_path()
-    if path is None:
-        return
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".input-levels.")
-        with os.fdopen(fd, "w") as f:
-            json.dump(_floors, f)
-        os.replace(tmp, path)
-    except OSError:
-        logger.warning("converse input: cannot save %s", path, exc_info=True)
+MAX_FLOOR_AGE_S = 30 * 86400  # a saved floor older than this is not a starting point
+REFRESH_S = 86400             # refresh a stable floor daily while learning
+RETRY_S = 30                  # wait before retrying a failed write
 
 
 class InputLevel:
@@ -102,33 +60,49 @@ class InputLevel:
         self._idle: deque = deque(maxlen=WINDOW_BLOCKS)
         self.gain = 1.0
         self._logged_db = 0.0
-        self._device: Optional[str] = None
-        self._saved: Optional[float] = None
+        self._device = ""
+        self._store: Optional[DeviceStore] = None
+        self._blocks = 0
         self._floor: Optional[float] = None
+        self._saved: Optional[float] = None
+        self._saved_at = 0.0
+        self._retry_at = 0.0
 
-    def attach(self, device: Optional[str]) -> None:
-        """The session's device: start from its room's floor as last learned, and keep learning it."""
-        if not device:
+    def attach(self, device: str, store: DeviceStore) -> None:
+        """Load calibration once during session setup on a worker thread."""
+        self._device, self._store = device, store
+        try:
+            saved = store.settings().get(device, {}).get("input_floor")
+            if not isinstance(saved, dict):
+                return
+            floor, at = float(saved["rms"]), float(saved["at"])
+        except (KeyError, TypeError, ValueError, OverflowError, OSError, sqlite3.Error):
+            logger.warning("converse input: cannot read %s's floor", device, exc_info=True)
             return
-        with _lock:
-            floor = _load().get(device)
-        self._device, self._saved = device, floor
-        if floor is not None and not self._idle:
-            self._idle.extend([floor] * MIN_BLOCKS)
-            self._floor = floor
-            self.gain = min(MAX_GAIN, max(1.0, TARGET_FLOOR / max(floor, TARGET_FLOOR / MAX_GAIN)))
-            self._logged_db = self.gain_db
-            logger.info("converse input: %s starts from its room floor %.1f RMS, gain %+.1f dB", device, floor, self.gain_db)
+        if not (0 < floor <= 32768 and 0 <= time.time() - at <= MAX_FLOOR_AGE_S):
+            return
+        self._idle.extend([floor] * MIN_BLOCKS)
+        self._floor = self._saved = floor
+        self._saved_at = at
+        self.gain = min(MAX_GAIN, max(1.0, TARGET_FLOOR / floor))
+        self._logged_db = self.gain_db
+        logger.info("converse input: %s starts from its room floor %.1f RMS, gain %+.1f dB", device, floor, self.gain_db)
 
     def _remember(self, floor: float) -> None:
-        if self._device is None:
+        if self._store is None or time.monotonic() < self._retry_at:
             return
-        if self._saved is not None and abs(20 * math.log10(floor / self._saved)) < SAVE_STEP_DB:
+        now = time.time()
+        if (self._saved is not None and abs(20 * math.log10(floor / self._saved)) < SAVE_STEP_DB
+                and now - self._saved_at < REFRESH_S):
             return
-        self._saved = floor
-        with _lock:
-            _load()[self._device] = floor
-            _save()
+        try:
+            self._store.update_settings(self._device, input_floor={
+                "rms": round(floor, 2), "at": int(now), "blocks": self._blocks})
+        except (OSError, sqlite3.Error):
+            self._retry_at = time.monotonic() + RETRY_S
+            logger.warning("converse input: cannot save %s's floor", self._device, exc_info=True)
+            return
+        self._saved, self._saved_at = floor, now
 
     @property
     def gain_db(self) -> float:
@@ -142,6 +116,7 @@ class InputLevel:
         # microphone's floor is never under 1 RMS (the Echo's is 2-3)
         if learn and rms >= DIGITAL_SILENCE:
             self._idle.append(rms)
+            self._blocks += 1
             if len(self._idle) >= MIN_BLOCKS:
                 floor = max(float(np.percentile(self._idle, FLOOR_PERCENTILE)), TARGET_FLOOR / MAX_GAIN)
                 if self._floor is not None and floor > self._floor:     # rises slowly, falls at once
