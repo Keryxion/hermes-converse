@@ -1,6 +1,5 @@
-# Alpha deploys. .github/workflows/alpha.yml turns an alpha:<host> label on a PR into a
-# GitHub deployment of the PR's head commit to environment <host>; this runs on that
-# deployment and ssh's to the host with a key that can only run deploy/hermes-converse-alpha.
+# GitHub Actions selects a main or PR commit per host. Crow handles the deployment
+# webhook and connects with a key that can only run deploy/hermes-converse-alpha.
 # The ssh config (host names), key and known_hosts are Crow secrets; see deploy/README.md.
 
 when:
