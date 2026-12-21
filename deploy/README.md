@@ -5,9 +5,9 @@ an open PR in this repository holds that host's label (`alpha:sakura`, `alpha:pe
 or `alpha:hermie`). Forks cannot deploy or reserve a host.
 
 Adding a label deploys the PR head to that host. Pushing to the PR or reopening
-it updates all its labeled hosts. Removing a label or closing the PR returns each
-released host to the latest `main`. If another open PR still has that label, the
-most recently updated remaining PR takes over.
+it updates all its labeled hosts. If several open PRs hold a host's label, the
+most recently updated PR wins. Removing the label or closing the PR returns
+the host to the remaining owner or to the latest `main` if none remains.
 
 GitHub Actions checks the latest deployment for each host. It skips the same SHA
 while queued, pending, in progress or successful. A deployment with no status
@@ -15,9 +15,10 @@ counts as pending for five minutes. Re-run the workflow to retry a failed
 request or one that still has no status after five minutes. A host can return
 to the same `main` commit after running an alpha SHA.
 
-If an older Crow job reports success after a newer deployment succeeded, GitHub
-Actions requests the newer SHA again only if it still matches the host's
-current PR or `main`. A delayed notification alone does not trigger a retry.
+If an older Crow job reports success after the latest deployment succeeded
+or in the same second, GitHub Actions requests the latest SHA again if it
+still matches the host's current PR or `main`. This uses the times Crow
+reported success. They can differ from the order of the actual restarts.
 
 1. `.github/workflows/alpha.yml` creates a GitHub deployment for the selected SHA and host.
 2. Crow receives the deployment webhook and runs `.crow/alpha.yaml` on its docker agent.

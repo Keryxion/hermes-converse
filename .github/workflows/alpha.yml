@@ -65,9 +65,12 @@ jobs:
               status = statuses[0] if statuses else {}
               if finished:
                   # An older Crow job can finish last and replace the desired revision.
-                  # Compare completion times so delayed notifications cannot cause a loop.
-                  return (status.get("state") == "success" and
-                          status["created_at"] < event["deployment_status"]["created_at"])
+                  # On a tie, reapply the live target. Its own success exits above.
+                  if status.get("state") == "success":
+                      return status["created_at"] <= event["deployment_status"]["created_at"]
+                  # Only a deliberate rerun should retry a failed or unacknowledged correction.
+                  if os.environ.get("GITHUB_RUN_ATTEMPT", "1") == "1":
+                      return False
               if status:
                   return status["state"] in ("failure", "error", "inactive")
               # Give Crow time to report its first status without blocking retries indefinitely.
@@ -86,8 +89,8 @@ jobs:
                   print(f"{host} follows PR #{owners[0]['number']}, skipping main")
                   continue
               if action in ("labeled", "synchronize", "reopened"):
-                  owners = [p for p in owners if p["number"] == pr["number"]]
-                  if not owners:
+                  # Ignore a released PR. Among live owners the most recently updated wins.
+                  if not any(p["number"] == pr["number"] for p in owners):
                       continue
 
               try:

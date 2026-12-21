@@ -45,7 +45,9 @@ def deploy(tmp_path, monkeypatch):
         fail_host=None,
         finished=OTHER,
         completed_at="2026-11-22T16:12:26Z",
+        attempt=1,
     ):
+        monkeypatch.setenv("GITHUB_RUN_ATTEMPT", str(attempt))
         if action == "push":
             payload = {"ref": "refs/heads/main", "after": OTHER}
         elif action == "deployment_status":
@@ -135,6 +137,12 @@ def test_only_current_labels_and_current_head_deploy(deploy, action):
     assert deploy(action, [[]], labels=labels) == []
 
 
+@pytest.mark.parametrize("action", ["labeled", "synchronize", "reopened"])
+def test_delayed_event_does_not_displace_the_latest_owner(deploy, action):
+    pages = [[pull("alpha:sakura", number=8, sha=OTHER), pull("alpha:sakura")]]
+    assert deploy(action, pages, label="alpha:sakura", labels=["alpha:sakura"]) == [("sakura", OTHER)]
+
+
 def test_close_restores_main_or_most_recent_remaining_pr(deploy):
     pages = [[pull("alpha:sakura", number=8, sha=OTHER), pull("alpha:sakura", number=9)]]
     assert deploy("closed", pages, labels=["alpha:sakura", "alpha:hermie"]) == [
@@ -172,6 +180,22 @@ def test_late_success_restores_only_the_latest_still_wanted_sha(deploy):
 @pytest.mark.parametrize("state", ["pending", "new", "missing", "failure"])
 def test_late_success_does_not_repeat_a_pending_or_failed_request(deploy, state):
     assert deploy("deployment_status", [[]], latest={"sakura": (MAIN, state)}) == []
+
+
+def test_late_success_in_the_same_second_reasserts_the_current_sha(deploy):
+    latest = {"sakura": (MAIN, "success")}
+    assert deploy("deployment_status", [[]], latest=latest, completed_at="2026-11-22T16:06:57Z") == [
+        ("sakura", MAIN)
+    ]
+
+
+@pytest.mark.parametrize(
+    "state,retry", [("missing", True), ("failure", True), ("new", False), ("pending", False)]
+)
+def test_rerun_of_a_correction_can_retry_that_request(deploy, state, retry):
+    latest = {"sakura": (MAIN, state)}
+    expected = [("sakura", MAIN)] if retry else []
+    assert deploy("deployment_status", [[]], latest=latest, attempt=2) == expected
 
 
 def test_one_failed_request_does_not_skip_other_hosts(deploy):
