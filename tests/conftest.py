@@ -23,6 +23,16 @@ if _agent_root:
     sys.path[:] = [_agent_root, *(p for p in sys.path if p != _agent_root)]
 
 
+# Hermes keeps moved modules importable under their old names from its entry points, which these
+# tests do not start. Older releases have nothing to install.
+try:
+    from hermes_agent.compat import install as _install_moved_modules
+except ImportError:
+    pass
+else:
+    _install_moved_modules()
+
+
 def _load_plugin_package() -> None:
     if "hermes_converse" in sys.modules:
         return
