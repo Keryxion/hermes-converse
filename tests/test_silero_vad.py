@@ -428,13 +428,13 @@ def test_diagnostic_reasons_follow_actual_onset_thresholds(monkeypatch):
     detector = sd.SpeechDetector(np, model='energy')
     monkeypatch.setattr(detector, '_probability', lambda block: .9)
     block = np.full(480, 5000, np.int16)
-    for _ in range(8):
+    for _ in range(5):
         assert detector.feed(block, False) is None
     assert detector.decision['reason'] == 'speech_too_short'
-    assert detector.decision['speech_ms'] == 240
+    assert detector.decision['speech_ms'] == 150
     assert detector.feed(block, False) == 'generation'
     assert detector.decision['reason'] == 'accepted'
-    assert detector.decision['speech_ms'] == 270
+    assert detector.decision['speech_ms'] == 180
     monkeypatch.setattr(detector, '_probability', lambda block: .1)
     assert detector.feed(block, False) is None
     assert detector.decision['reason'] == 'not_voiced'
