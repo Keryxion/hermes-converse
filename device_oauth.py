@@ -24,7 +24,7 @@ from .code_grant import BrowserGrants, VoiceCodeGrant
 from .device_credentials import CredentialStore
 
 OAUTH_PREFIX = "/v1/audio/oauth"
-LINK_TAB = "/link"  # the dashboard tab in dashboard/manifest.json
+DEVICE_PAGE = "/dashboard-plugins/hermes-converse/dist/device.html"
 # Both Hermes UIs serve plugin assets. Only the classic dashboard routes plugin tabs.
 LOGIN_PAGE = "/dashboard-plugins/hermes-converse/dist/login.html"
 logger = logging.getLogger(__name__)
@@ -80,6 +80,9 @@ class _Request(OAuth2Request):
 
 
 class _Client:
+    def get_allowed_scope(self, scope):
+        return None if scope else ""
+
     def get_client_id(self):
         return "arya"
 
@@ -321,7 +324,7 @@ class DeviceOAuth:
             self.pending = {k: v for k, v in self.pending.items() if v["expires_at"] + 900 > now}
             if len(self.pending) >= 256:
                 raise web.HTTPTooManyRequests(headers={**NO_STORE, "Retry-After": "60"})
-            self.server.verification_uri = base.rstrip("/") + LINK_TAB
+            self.server.verification_uri = base.rstrip("/") + DEVICE_PAGE
             result = await _oauth_work(self.server.create_endpoint_response, "device_authorization", oauth)
         return self._respond(result)
 

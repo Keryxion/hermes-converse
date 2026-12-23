@@ -38,19 +38,18 @@ on Debian/Ubuntu, `brew install opus` on macOS). PCM sessions do not load it.
 
 For a new client, use the [OAuth device flow](https://github.com/Keryxion/arya-specs/blob/main/client.md#sign-in-with-oauth):
 request codes with public `client_id=arya`, show or speak the verification URL and code,
-then poll for a voice access token. The person signs in to the Hermes dashboard and approves on
-its **Voice devices** tab, which also lists and revokes issued credentials. Set
-an HTTPS `dashboard.public_url` so the server can tell clients where that tab is. Linking requires Hermes plugin RPC support and a profile `API_SERVER_KEY`, which the dashboard backend supplies automatically.
+then poll for a voice access token. The person signs in to Hermes, enters the code,
+checks it against the device and approves or denies access. The classic dashboard's
+**Voice devices** tab also lists and revokes issued credentials. Linking requires Hermes
+plugin RPC support and a profile `API_SERVER_KEY`, which the dashboard backend supplies automatically.
 Android, iOS and macOS use built-in callback registrations. Profiles with a custom Android
 distribution can override its callback with `android_redirect_uri`. For Arya Web, set
 `web_redirect_uri` to the exact HTTPS callback (space-separated for previews). Add each Web
 origin or Capacitor's `https://localhost` to the API server's `cors_origins` allowlist.
 The [browser authorization contract](https://github.com/Keryxion/arya-specs/blob/main/client.md#sign-in-with-oauth)
-uses the same Hermes sign-in and individually revocable voice credentials. For browser sign-in,
-`dashboard.public_url` can point to the dashboard or the Hermes Webapp. Include the full HTTPS
-mount (for example, `https://hermes.example/ui`). Converse serves the approval page there.
-If you also use device codes, point `dashboard.public_url` at the classic dashboard so
-the **Voice devices** tab is available at `/link` under that same mount.
+uses the same Hermes sign-in and individually revocable voice credentials. For both flows, set
+`dashboard.public_url` to the full HTTPS mount of the dashboard or Hermes Webapp
+(for example, `https://hermes.example/ui`). Converse serves both approval pages there.
 
 Tokens survive restarts, need no refresh, and expire after one year without use.
 The OAuth endpoints require HTTPS. A TLS proxy on loopback must preserve `Host` and overwrite
