@@ -2308,6 +2308,7 @@ async def _stream_reply(d: _Driver, turn: _Turn, turn_task: asyncio.Future) -> N
         chunk_epoch = turn.speech_epoch
         if speaking and turn.respeak:
             turn.respeak = False
+            play_end = d.loop.time()  # the client discarded what it had queued
             await _send_state(d, turn, "speaking")
             if turn.skipping:  # resume() may have replayed this piece during the state send
                 continue

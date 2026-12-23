@@ -7,12 +7,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 
 import pytest
 from aiohttp import web
 
 from hermes_converse import command_catalog
 from hermes_converse.approvals import phrase
+from hermes_converse.loop import ConverseSession
 from hermes_converse.voice_tools import make_handlers, register_tools
 from tests.support.fake_hermes import FakeHermes
 from tests.support.plugin_ctx import tool_ctx
@@ -511,5 +513,45 @@ async def test_talk_over_the_question_answers_it(monkeypatch, device_env, held):
         assert not [f for f in frames if f["type"] == "interrupted"]
         assert [f for f in frames if f["type"] == "speaking"] and audio  # the reply is spoken
         assert fake.commands == ["/compress"] and fake.results == ["Compressed."]
+    finally:
+        await _close(harness, ws)
+
+
+async def test_speech_after_a_cut_question_does_not_count_the_discarded_audio(monkeypatch, device_env):
+    """The device threw away the rest of the question, so the reply's playback starts now. Counting
+    the discarded audio would keep the server deaf to a quiet answer after playback has ended."""
+    monkeypatch.setattr("hermes_converse.loop.MAX_AUDIO_LEAD_SECONDS", 6.0)
+    sessions = []
+    reported = ConverseSession.listening_reported
+    monkeypatch.setattr(ConverseSession, "listening_reported",
+                        lambda self, turn_id: (sessions.append(self), reported(self, turn_id))[1])
+    fake = ToolHermes("compress")
+    streamer = _FakeStreamer([b"\x01\x02" * 12000] * 20)
+    _patch_speech(monkeypatch, streamer, transcript="compress this")
+    monkeypatch.setattr("hermes_converse.approvals._aux",
+                        lambda system, user, n: "once" if "User's reply: yes" in user else "unclear")
+    harness = Harness(fake)
+    fake.hub = harness.route.hub
+    client = await harness.__aenter__()
+    ws = await client.ws_connect("/v1/audio/converse", protocols=(VOICE_PROTOCOL, _key_protocol()))
+    try:
+        await ws.send_str(_start_msg())
+        assert (await ws.receive_json())["type"] == "ready"
+        (device_env["HERMES_SESSION_CHAT_ID"],) = harness.route.hub._attachments
+        for pcm in _speech_then_silence_pcm():
+            await ws.send_bytes(pcm)
+        turn_id = (await _frames_until(ws, "approval_request"))[-1]["turn_id"]
+        for _ in range(10):  # five seconds of the question are queued on the device
+            while (await _recv(ws)).type != web.WSMsgType.BINARY:
+                pass
+        monkeypatch.setattr("hermes_converse.speech.transcribe_wav", lambda *_a, **_kw: "yes")
+        streamer.chunks = [b"\x01\x02" * 2400]  # the reply: a tenth of a second a sentence
+        await ws.send_json({"type": "state", "turn_id": turn_id, "state": "listening"})
+        for pcm in _speech_then_silence_pcm():
+            await ws.send_bytes(pcm)
+        await _frames_until(ws, "speaking")
+        while (await _recv(ws)).type != web.WSMsgType.BINARY:
+            pass
+        assert sessions[0].playback_until - time.monotonic() < 1
     finally:
         await _close(harness, ws)
