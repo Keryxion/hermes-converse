@@ -1452,7 +1452,7 @@ def test_timing_line_identifies_the_turn_and_its_outcome(caplog):
 
 def test_timing_line_names_the_wake_claim_that_started_the_turn(caplog):
     session = _FakeConverseSession(["hello"])
-    session.take_origin = lambda: ("activation-42", "wake")
+    session.take_origin = lambda _transcript: ("activation-42", "wake")
     with caplog.at_level("INFO", logger="hermes_converse.loop"):
         _run_driver(session, [], ["Hi there."])
     (line,) = _timing_lines(caplog)
