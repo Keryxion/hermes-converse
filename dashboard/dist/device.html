@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="origin">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <title>Link a voice device</title>
+  <style>
+    * { box-sizing: border-box }
+    body { margin: 0; min-height: 100svh; display: grid; place-items: center; padding: 1.25rem;
+           font: 1rem/1.5 system-ui, sans-serif; color: white; background: #170d02 }
+    main { width: min(100%, 26rem); min-width: 0; overflow-wrap: anywhere }
+    header { color: #ffac02; font-weight: 700; letter-spacing: .2em; text-transform: uppercase }
+    h1 { line-height: 1.2; font-size: 1.65rem; margin: .75rem 0 }
+    small { display: block; margin: 1.5rem 0; font-size: .9rem; color: #e2cdb2 }
+    label { display: block; margin: 1rem 0 .4rem }
+    input { width: 100%; min-height: 3rem; border: 1px solid #ad8036; border-radius: .6rem;
+            background: #291a0c; color: inherit; padding: .65rem; font: inherit; margin-bottom: 1rem }
+    #voice-code, strong { font: bold 1.4rem monospace; letter-spacing: .1em; text-transform: uppercase }
+    #continue, #change { width: 100%; margin-top: .75rem }
+    #actions { display: flex; gap: .75rem }
+    button { flex: 1; min-height: 3rem; font: inherit; font-weight: 600; cursor: pointer;
+             color: inherit; background: transparent; border: 1px solid #ad8036; border-radius: .6rem }
+    #approve, #continue { color: #170d02; background: #ffac02; border-color: #ffac02 }
+    button:disabled { opacity: .6; cursor: wait }
+  </style>
+  <script src="device.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>Hermes</header>
+    <h1>Link a voice device</h1>
+    <p role="status" id="status">Checking your sign-in…</p>
+    <form hidden>
+      <label for="voice-code">Code from your voice device</label>
+      <input id="voice-code" autocomplete="one-time-code" autocapitalize="characters"
+             spellcheck="false" maxlength="16" placeholder="ABCD-EFGH" required>
+      <button id="continue">Continue</button>
+    </form>
+    <section hidden>
+      <p>Only approve if your device shows or speaks this code</p>
+      <strong></strong>
+      <p>This device will be able to run commands and use tools on this profile.</p>
+      <label for="voice-label">Device label</label>
+      <input id="voice-label" maxlength="100" value="Arya voice client">
+      <div id="actions">
+        <button id="deny">Deny</button>
+        <button id="approve">Approve</button>
+      </div>
+      <button id="change">Change code</button>
+    </section>
+    <noscript>Enable JavaScript to link your device.</noscript>
+  </main>
+</body>
+</html>

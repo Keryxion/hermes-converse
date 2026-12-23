@@ -3,6 +3,8 @@ import asyncio
 import json
 import logging
 import os
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 import time
 
 from aiohttp import web
@@ -62,7 +64,7 @@ async def test_standard_device_flow_single_use_and_secret_logs(oauth, caplog):
     data = await codes(client)
     assert data["expires_in"] == 900 and data["interval"] == 5
     assert "verification_uri_complete" not in data
-    assert data["verification_uri"] == DASHBOARD + "/link"
+    assert data["verification_uri"] == DASHBOARD + "/dashboard-plugins/hermes-converse/dist/device.html"
     code = data["device_code"]
     ready(service, code)
     response = await poll(client, code)
@@ -491,3 +493,70 @@ async def test_revocation_while_conversation_setup_is_waiting(tmp_path, monkeypa
             assert await asyncio.wait_for(revoked, timeout=3)
     finally:
         release.set()
+
+
+@pytest.mark.parametrize("choice", ["Approve", "Deny"])
+async def test_webapp_device_page(oauth, choice):
+    playwright = pytest.importorskip("playwright.async_api")
+    service, client = oauth
+    service.public_url = lambda: "https://voice.example/nested/ui"
+    data = await codes(client)
+    destination = data["verification_uri"]
+    assets = Path(__file__).parents[1] / "dashboard" / "dist"
+    mount = "/nested/ui"
+    signed_in = False
+    requests = []
+
+    async def serve(route):
+        request = route.request
+        requests.append(request.url)
+        path = urlsplit(request.url).path
+        if path in (mount + "/dashboard-plugins/hermes-converse/dist/device.html",
+                    mount + "/dashboard-plugins/hermes-converse/dist/device.js"):
+            await route.fulfill(path=assets / Path(path).name)
+        elif path == mount + "/login":
+            await route.fulfill(content_type="text/html", body="Test sign-in")
+        elif path.startswith(mount + "/api/plugins/hermes-converse/"):
+            if not signed_in:
+                await route.fulfill(status=401, json={})
+                return
+            try:
+                result = await service.manage(Path(path).name, request.post_data_json or {})
+            except web.HTTPException as exc:
+                await route.fulfill(status=exc.status, json={})
+            else:
+                await route.fulfill(json=result)
+        else:
+            await route.abort()
+
+    async with playwright.async_playwright() as pw:
+        browser = await pw.chromium.launch()
+        try:
+            page = await browser.new_page(viewport={"width": 360, "height": 720})
+            page.set_default_timeout(5000)
+            await page.route("**/*", serve)
+            await page.goto(destination, wait_until="commit")
+            await page.wait_for_url("https://voice.example/nested/ui/login?*")
+            next_path, = parse_qs(urlsplit(page.url).query)["next"]
+            assert urlsplit(next_path).path == urlsplit(destination).path
+            signed_in = True
+            await page.goto("https://voice.example" + next_path)
+            field = page.locator("#voice-code")
+            await field.fill(data["user_code"].replace("-", "").lower())
+            await page.get_by_role("button", name="Continue").click()
+            await page.get_by_text(data["user_code"], exact=True).wait_for()
+            assert service.pending[data["device_code"]]["decision"] is None
+            await page.locator("#voice-label").fill("Kitchen")
+            await page.get_by_role("button", name=choice).click()
+            message = "Approved. Return to your voice client." if choice == "Approve" else "Request denied."
+            await page.get_by_text(message, exact=True).wait_for()
+            assert all(data["user_code"] not in url and data["device_code"] not in url for url in requests)
+            ready(service, data["device_code"])
+            response = await poll(client, data["device_code"])
+            if choice == "Approve":
+                assert response.status == 200
+                assert (await service.manage("credentials", {}))["credentials"][0]["label"] == "Kitchen"
+            else:
+                assert (await response.json())["error"] == "access_denied"
+        finally:
+            await browser.close()

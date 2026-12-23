@@ -25,10 +25,11 @@ under any device name. Profile-API-key authentication keeps its loopback capabil
 
 A restart discards everything pending. Each decision and approved code is consumed once.
 
-For device codes, use the **Voice devices** tab in the Hermes dashboard (`dashboard/`, tab
-path `/link`), where a person approves or denies and labels the credential, one per approval.
-`verification_uri` is the dashboard public URL (`resolve_public_url`) plus
-`/link`. Its routes (`POST check`, `POST decide`, `GET credentials`, `DELETE credentials/{id}`
+For device codes, `verification_uri` is the dashboard public URL (`resolve_public_url`) plus
+`/dashboard-plugins/hermes-converse/dist/device.html`. The dashboard and Hermes Webapp
+serve this page. After sign-in the person enters the code, checks it against the device,
+then denies access or approves a labeled credential. The code stays out of URLs.
+The routes (`POST check`, `POST decide`, `GET credentials`, `DELETE credentials/{id}`
 under `/api/plugins/hermes-converse/`) use the dashboard's own sign-in. It calls the profile
 gateway's `devices.manage` plugin RPC for decisions, listing and revocation, with the profile
 API key supplied only by the backend. An unavailable gateway returns 503.
