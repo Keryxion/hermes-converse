@@ -22,6 +22,7 @@ python_dependencies:
   - "PyJWT>=2.10,<3"
   - "numpy>=2,<3"
   - "av>=14,<20"
+  - "websockets>=14,<18"
   # ONNX Runtime has no current Intel macOS or Android wheels. Those hosts keep the
   # fixed endpoint; do not make the whole voice plugin uninstallable there.
   - "onnxruntime>=1.20,<2; (sys_platform != 'darwin' or platform_machine != 'x86_64') and sys_platform != 'android'"
@@ -34,6 +35,23 @@ provides_tools: [speak_this, play_tone, standby, controls, no_barge_in, command,
                  client_diagnostics, set_wake_word, announce, report_false_wake, request_review]
 provides_hooks: [on_stream_start, on_stream_delta, pre_tool_call, post_tool_call, accept_empty_reply, post_api_request, transform_llm_output, on_session_end]
 config_schema:
+  recognition_backend:
+    type: str
+    choices: [buffered, whisperlive]
+    default: buffered
+    description: "Prototype opt-in streaming ASR; buffered keeps Hermes STT including Groq."
+  whisperlive_url:
+    type: str
+    default: "ws://127.0.0.1:9090"
+    description: "Collabora WhisperLive faster_whisper endpoint; use trusted loopback or wss."
+  whisperlive_model:
+    type: str
+    default: small
+    description: "Model requested from the separately managed WhisperLive server."
+  whisperlive_language:
+    type: str
+    default: en
+    description: "Recognition language for WhisperLive."
   web_redirect_uri:
     type: str
     default: ""

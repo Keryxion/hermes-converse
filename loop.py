@@ -492,12 +492,15 @@ class ConverseSession:
     def __init__(
         self, np: Any, *, input_rate: int = DEFAULT_INPUT_RATE, quiet_interval: float = 0.0,
         transcribe: Optional[Callable[[str], str]] = None, barge_multiplier: Optional[float] = None,
+        recognition_factory: Optional[Callable] = None,
         smart_turn_enabled: bool = False, endpoint_threshold: float = SMART_TURN_DEFAULT_THRESHOLD,
         endpoint_silence_ms: int = DEFAULT_ENDPOINT_SILENCE_MS,
         endpoint_max_silence_ms: int = DEFAULT_ENDPOINT_MAX_SILENCE_MS,
         vad_model: str = DEFAULT_VAD_MODEL,
         capture_no_data_seconds: float = DEFAULT_CAPTURE_NO_DATA_SECONDS,
     ) -> None:
+        if recognition_factory and input_rate != 16000:
+            raise ValueError("Streaming recognition requires 16000 Hz input")
         self._np = np
         self._endpointing = True
         self._endpointing_at_commit: Optional[bool] = None  # `on` sent with `commit`, applied when it is reached
@@ -527,6 +530,8 @@ class ConverseSession:
         self._barge_done: Optional[BargeStats] = None
         self._tail_result: Optional[tuple[str, str, int]] = None  # turn id, drain.end, end ns
         self._transcribe = transcribe or _default_transcribe
+        self._recognition_factory = recognition_factory
+        self._recognition = None
         # Whisper resamples internally, so STT works at any capture rate; 30 ms blocks at that rate.
         self._input_rate = int(input_rate)
         self._capture_no_data_seconds = capture_no_data_seconds if capture_no_data_seconds > 0 else None
@@ -1301,6 +1306,20 @@ class ConverseSession:
         """Endpoint the utterance from the pre-roll and return ``(transcript, volume)`` — ``volume``
         is the captured audio's RMS loudness (:func:`vad.utterance_volume`). *wake* marks the first
         capture after a granted wake. Wake selection never gates this capture."""
+        from .recognition import BufferedRecognition
+        recognition = (self._recognition_factory() if self._recognition_factory
+                       else BufferedRecognition(self._transcribe))
+        self._recognition = recognition
+        self._recognition_error = None
+        try:
+            return await self._recognize_capture(recorder, wake=wake)
+        finally:
+            active, self._recognition = self._recognition, None
+            await active.close()
+            if active is not recognition:
+                await recognition.close()
+
+    async def _recognize_capture(self, recorder=None, *, wake=False):
         generation = self._generation
         recorder = recorder or PhaseRecorder()
         if not getattr(recorder, 'capture_id', None):
@@ -1322,7 +1341,11 @@ class ConverseSession:
         with recorder.phase("voice.stt") as stt:
             self._record_diagnostic({'type': 'stt_started'})
             try:
-                transcript = str(await asyncio.to_thread(self._transcribe, wav_path) or "").strip()
+                if self._recognition_error:
+                    raise RuntimeError("Streaming recognition failed") from self._recognition_error
+                transcript = str(await self._recognition.finish(wav_path) or "").strip()
+                if self._capture_abandoned(generation) or self._stop.is_set():
+                    transcript = ""
             except Exception:
                 logger.warning("converse transcription raised", exc_info=True)
                 self._record_diagnostic({'type': 'stt_error'})
@@ -1353,8 +1376,23 @@ class ConverseSession:
         """
         np = self._np
         c = _Capture(list(self._pre_roll), self._endpoint_blocks)
+        sent = 0
+        self._recognition_error = None
+
+        async def push_frames():
+            nonlocal sent
+            if self._recognition is not None and self._recognition_factory and not self._recognition_error:
+                try:
+                    for frame in c.frames[sent:]:
+                        await self._recognition.push_audio(frame)
+                except Exception as exc:
+                    self._recognition_error = exc
+                    await self._recognition.close()
+            sent = len(c.frames)
+
         reason = "max_utterance"
         while c.blocks() < self._max_blocks:
+            await push_frames()
             if self.stream.committed:
                 # Reached the commit marker (maybe while draining audio after Smart Turn): keep what
                 # has arrived and end without waiting for more audio or asking Smart Turn.
@@ -1411,6 +1449,13 @@ class ConverseSession:
             # End at the last pause instead of mid-word; the rest is heard again as the next capture.
             self.stream.unread(np.concatenate(c.received[c.split - c.pre_roll:]))
             del c.frames[c.split:]
+            if self._recognition_factory:
+                # Already-streamed audio cannot be retracted. Replay the trimmed capture
+                # on a new recognition connection, never commit its discarded suffix.
+                await self._recognition.close()
+                self._recognition = self._recognition_factory()
+                sent = 0
+        await push_frames()
         if self.stream.committed:
             self._commit_reached()  # a commit ends only the capture it arrived in
         if phase is not None:
