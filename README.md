@@ -235,6 +235,7 @@ plugin settings form):
 | `countdown_ring_timeout_seconds` | `900` | how long a countdown alarm rings if nobody ends it; sent to the device as `ring_seconds` |
 | `wake_word` | `Hey Arya` | wake phrase for every named device |
 | `device_wake_words` | `{}` | wake phrase for particular devices by `device_name`; the `set_wake_word` voice tool writes it |
+| `device_wake_cutoffs` | `{}` | microWakeWord cutoff for particular devices by `device_name`, from `0.5` up to `1`; lower wakes more easily and by mistake more often |
 | `wake_word_repositories` | `[{repository: Keryxion/wakewords, ref: main}]` | ordered GitHub wake-word dictionaries; the last one listing a phrase supplies it, and `[]` uses only cached models |
 
 STT and TTS come from your normal Hermes `stt.*` and `tts.*` configuration.

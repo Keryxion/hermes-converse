@@ -60,6 +60,16 @@ def wake_phrase(get: Callable[..., Any], device_name: str) -> str:
             or (default.strip() if isinstance(default, str) else "") or DEFAULT_PHRASE)
 
 
+def wake_cutoff(get: Callable[..., Any], device_name: str) -> Optional[float]:
+    """``device_wake_cutoffs``: how sure *device_name*'s microWakeWord model must be, or None for
+    the model's own cutoff."""
+    raw = get("device_wake_cutoffs", None)
+    value = raw.get(device_name) if isinstance(raw, dict) else None
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and 0.5 <= value < 1:
+        return round(float(value), 2)
+    return None
+
+
 def wake_word_repositories(get: Callable[..., Any]) -> tuple[tuple[str, str], ...]:
     """The dictionaries to read as ``(repository, ref)``, in order. Unset means the default;
     ``[]`` means none."""
@@ -176,19 +186,37 @@ class WakeWords:
         name = slug(phrase)
         return self._dir("wake") / name if name else None
 
-    def models(self, phrase: str) -> dict[str, dict]:
+    def models(self, phrase: str, cutoff: Optional[float] = None) -> dict[str, dict]:
         """What ``ready`` and ``set_wake_word`` offer for *phrase*: each format present in its
-        folder, with the local URL and the hash of the file at that URL."""
+        folder, with the local URL and the hash of the file at that URL. With *cutoff*, the
+        microWakeWord manifest is a copy that differs only in its ``probability_cutoff``."""
         folder = self._folder(phrase)
         found = {}
         if folder is not None:
-            for engine, filename in (("micro_wake_word", "manifest.json"), ("open_wake_word", f"{slug(phrase)}.onnx")):
+            manifest = "manifest.json" if cutoff is None else self._with_cutoff(folder, cutoff)
+            for engine, filename in (("micro_wake_word", manifest), ("open_wake_word", f"{slug(phrase)}.onnx")):
                 try:
                     data = (folder / filename).read_bytes()
                 except OSError:
                     continue
                 found[engine] = {"url": f"{ROUTE_PREFIX}/{folder.name}/{filename}", "sha256": _sha256(data)}
         return found
+
+    @staticmethod
+    def _with_cutoff(folder: Path, cutoff: float) -> str:
+        """The name of *folder*'s manifest with *cutoff*, written beside the original."""
+        try:
+            manifest = json.loads((folder / "manifest.json").read_bytes())
+            manifest["micro"]["probability_cutoff"] = cutoff
+            path = folder / f"manifest-{cutoff}.json"
+            data = json.dumps(manifest, indent=2).encode()
+            if not path.is_file() or path.read_bytes() != data:
+                staging = folder / f".{path.name}.new"
+                staging.write_bytes(data)
+                os.replace(staging, path)
+            return path.name
+        except (OSError, ValueError, KeyError, TypeError):
+            return "manifest.json"
 
     def file(self, name: str, filename: str) -> Optional[Path]:
         """The cached file a device asked for, or None for anything that is not a file directly
@@ -266,7 +294,7 @@ class WakeWords:
                  "description": entry.get("description") or ""} for entry in self._combine(snapshots)], failed
 
     # ── selection ──
-    async def select(self, phrase: str, repositories: Any) -> dict[str, dict]:
+    async def select(self, phrase: str, repositories: Any, cutoff: Optional[float] = None) -> dict[str, dict]:
         """Select exactly *phrase*: refresh the dictionaries, download and verify its entry's
         models, and return what the cache now offers. Without a dictionary entry, models already
         cached for the phrase are used as they are, and ``Hey Arya`` needs none: it is bundled."""
@@ -275,7 +303,7 @@ class WakeWords:
             entry = next((item for item in self._combine(snapshots) if item["phrase"] == phrase), None)
             if entry is not None:
                 await self._install(entry, fetch)
-            models = await asyncio.to_thread(self.models, phrase)
+            models = await asyncio.to_thread(self.models, phrase, cutoff)
         if not models and phrase != DEFAULT_PHRASE:
             raise WakeWordError("unknown_phrase")
         return models
@@ -363,13 +391,17 @@ class WakeWordLink:
         self._get = get  # the plugin settings getter
         self._persist = persist
         self._lock = asyncio.Lock()  # one switch at a time
-        self._handled: Optional[str] = None  # the configured phrase this connection has acted on
+        # The configured phrase and cutoff this connection has acted on.
+        self._handled: Optional[tuple[str, Optional[float]]] = None
         self._pending: Optional[tuple[str, asyncio.Future]] = None
         self._closed = False
 
     async def _phrase(self) -> str:
         # Off the loop: after config.yaml changes, the first read parses it again.
         return await asyncio.to_thread(wake_phrase, self._get, self._device_name)
+
+    async def _cutoff(self) -> Optional[float]:
+        return await asyncio.to_thread(wake_cutoff, self._get, self._device_name)
 
     async def _repositories(self) -> tuple:
         return await asyncio.to_thread(wake_word_repositories, self._get)
@@ -381,17 +413,17 @@ class WakeWordLink:
     async def ready(self) -> dict:
         """``ready.wake_word``: the configured phrase with its model, if already cached. A phrase
         configured before its models were ever fetched is left for :meth:`watch` to deliver."""
-        phrase = await self._phrase()
-        models = self._offer(await asyncio.to_thread(self._words.models, phrase))
+        phrase, cutoff = await self._phrase(), await self._cutoff()
+        models = self._offer(await asyncio.to_thread(self._words.models, phrase, cutoff))
         if models or phrase == DEFAULT_PHRASE:
-            self._handled = phrase
+            self._handled = phrase, cutoff
         return {"phrase": phrase, "models": models}
 
     async def watch(self) -> None:
-        """Send the device its configured phrase whenever that changes while it is connected."""
+        """Send the device its configured phrase whenever that or its cutoff changes while it is connected."""
         while True:
             try:
-                if await self._phrase() != self._handled:
+                if (await self._phrase(), await self._cutoff()) != self._handled:
                     async with self._lock:
                         await self._follow_setting()
             except Exception:
@@ -399,12 +431,16 @@ class WakeWordLink:
             await asyncio.sleep(POLL_SECONDS)
 
     async def _follow_setting(self) -> None:
-        phrase = await self._phrase()
-        if phrase == self._handled:
+        phrase, cutoff = await self._phrase(), await self._cutoff()
+        if (phrase, cutoff) == self._handled:
             return
-        self._handled = phrase  # asked once; a failure is not retried until the setting changes
+        same_phrase = self._handled is not None and self._handled[0] == phrase
+        self._handled = phrase, cutoff  # asked once; a failure is not retried until the setting changes
         try:
-            models = self._usable(phrase, await self._words.select(phrase, await self._repositories()))
+            # A new cutoff alone keeps the cached model; selecting could install a newer one.
+            found = (await asyncio.to_thread(self._words.models, phrase, cutoff) if same_phrase
+                     else await self._words.select(phrase, await self._repositories(), cutoff))
+            models = self._usable(phrase, found)
             result = await self._command(phrase, models)
         except WakeWordError as exc:
             result = str(exc)
@@ -421,14 +457,15 @@ class WakeWordLink:
         """The tool's switch: verify the models, command the device, and save the device's
         setting and report ``ok`` only when the device says it changed."""
         async with self._lock:
+            cutoff = await self._cutoff()
             try:
-                models = self._usable(phrase, await self._words.select(phrase, await self._repositories()))
+                models = self._usable(phrase, await self._words.select(phrase, await self._repositories(), cutoff))
             except WakeWordError as exc:
                 return {"result": "failed", "error": str(exc)}
             result = await self._command(phrase, models)
             if result != "ok":
                 return {"result": "failed", "error": result}
-            self._handled = phrase
+            self._handled = phrase, cutoff
             try:
                 await self._persist(self._device_name, phrase)
             except Exception:

@@ -122,6 +122,10 @@ config_schema:
     type: dict
     default: {}
     description: "Wake phrase for particular devices by device_name, such as {Den Echo: Hey Arya}. The set_wake_word voice tool writes this."
+  device_wake_cutoffs:
+    type: dict
+    default: {}
+    description: "How sure particular devices must be of their microWakeWord wake phrase, by device_name, such as {Den Echo: 0.5}. 0.5 up to 1; lower wakes more easily and by mistake more often. Unset uses the model's own cutoff."
   wake_word_repositories:
     type: list
     default: [{repository: Keryxion/wakewords, ref: main}]
