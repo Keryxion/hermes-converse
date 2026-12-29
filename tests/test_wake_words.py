@@ -11,7 +11,8 @@ import pytest
 from hermes_converse import wake_words
 from hermes_converse.conversation import ConversationHub
 from hermes_converse.voice_tools import make_handlers, register_tools
-from hermes_converse.wake_words import WakeWordError, WakeWords, wake_phrase, wake_word_repositories
+from hermes_converse.wake_words import (WakeWordError, WakeWords, wake_cutoff, wake_phrase,
+                                        wake_word_repositories)
 from tests.support.fake_github import FakeGitHub, sha256
 from tests.support.fake_hermes import FakeHermes
 from tests.support.plugin_ctx import tool_ctx
@@ -57,6 +58,14 @@ def test_a_device_phrase_overrides_the_default_and_each_source_has_its_own_ref()
     assert wake_phrase(get, "Hall") == wake_phrase(get, "Kitchen") == "Hey Penny"
     assert wake_word_repositories(get) == SOURCES
     assert wake_word_repositories({"wake_word_repositories": []}.get) == ()
+
+
+@pytest.mark.parametrize("value, expected", [
+    (.5, .5), (.914, .91), (.49, None), (1, None), ("0.5", None), (True, None), (None, None)])
+def test_a_device_cutoff_is_a_number_a_device_can_use(value, expected):
+    get = {"device_wake_cutoffs": {"Den Echo": value}}.get
+    assert wake_cutoff(get, "Den Echo") == expected
+    assert wake_cutoff(get, "Hall") is None and wake_cutoff({"device_wake_cutoffs": .5}.get, "Hall") is None
 
 
 # ── dictionaries ──
@@ -520,6 +529,39 @@ async def test_a_changed_setting_reaches_a_connected_device_without_a_reconnect(
         await asyncio.wait_for(den.receive_json(), .2)
     await _end(den)
     await _end(hall)
+
+
+async def test_a_device_cutoff_changes_only_that_devices_copy_of_the_manifest(connected, monkeypatch):
+    monkeypatch.setattr(wake_words, "POLL_SECONDS", .05)
+    await connected.words.select("Hey Arya", SOURCES)
+    original = connected.words.models("Hey Arya")["micro_wake_word"]
+    connected.settings["device_wake_cutoffs"] = {"Den Echo": .5}
+    den, ready = await _connect(connected.client, "Den Echo")
+    hall, other = await _connect(connected.client, "Hall")
+    offered = ready["wake_word"]["models"]["micro_wake_word"]
+    assert ready["wake_word"]["phrase"] == other["wake_word"]["phrase"] == "Hey Arya"
+    assert other["wake_word"]["models"]["micro_wake_word"] == original != offered
+
+    async def manifest(model):
+        body = await (await connected.client.get(model["url"], headers=AUTH)).read()
+        assert sha256(body) == model["sha256"]
+        return json.loads(body)
+
+    before, after = await manifest(original), await manifest(offered)
+    assert after["micro"].pop("probability_cutoff") == .5
+    before["micro"].pop("probability_cutoff")
+    assert after == before
+    # Changed while connected: sent once, from the cache, without reading the dictionaries.
+    connected.github.calls.clear()
+    connected.settings["device_wake_cutoffs"] = {}
+    command = await asyncio.wait_for(den.receive_json(), 2)
+    assert command == {"type": "set_wake_word", "phrase": "Hey Arya", "models": {"micro_wake_word": original}}
+    await den.send_json({"type": "wake_word_set", "phrase": "Hey Arya", "status": "ok"})
+    for ws in (den, hall):
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(ws.receive_json(), .2)
+        await _end(ws)
+    assert connected.github.calls == []
 
 
 async def test_a_phrase_configured_while_the_device_was_away_is_fetched_when_it_connects(connected):

@@ -347,6 +347,7 @@ device starts with a bundled `Hey Arya` model on first setup.
 |---|---|---|
 | `wake_word` | `Hey Arya` | The default phrase for every named device. |
 | `device_wake_words` | none | A phrase for particular devices by `device_name`, such as `{"Den Echo": "Hey Sakura"}`. |
+| `device_wake_cutoffs` | none | A microWakeWord `probability_cutoff` for particular devices by `device_name`, from `0.5` up to `1`, such as `{"Den Echo": 0.5}`. Lower wakes more easily and by mistake more often. |
 | `wake_word_repositories` | `[{"repository":"Keryxion/wakewords","ref":"main"}]` | Ordered list of public GitHub dictionaries, each with its own branch, tag, or full commit hash. Omitted `ref` means `main`; `[]` uses only bundled and cached models. |
 
 For example, load the shared dictionary and a household dictionary:
@@ -417,7 +418,11 @@ has no device argument. Send `set_wake_word` with its models on the open socket
 device reports that it switched. A device override takes precedence over
 `wake_word`.
 
-When a connected device's configured phrase changes in the settings, select
+A device with a cutoff is offered a copy of the cached manifest that differs only
+in `probability_cutoff`. The phrase is unchanged, so its claims still compete
+with other rooms'. It has no effect on a phrase with no cached model.
+
+When a connected device's configured phrase or cutoff changes in the settings, select
 that phrase and send `set_wake_word` the same way, within a few seconds and
 without a reconnect. An offline device receives its phrase in `ready` on
 reconnect. `ready` never waits for GitHub: it carries the models already
