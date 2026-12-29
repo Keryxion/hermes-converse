@@ -22,6 +22,10 @@ The wire contract is verified against upstream commit
 `whisper_live/backend/base.py` (`finish_stream`, `prepare_segments`).
 Send JSON uid/language/task/model/use_vad/audio_format; await `SERVER_READY`;
 send binary little-endian float32 audio, then binary `END_OF_AUDIO`.
+Request `send_last_n_segments: 500`, matching the pinned server's retained transcript
+limit for a bounded (normally at most 60-second) capture. Its default window of ten
+can omit earlier segments when one inference or final flush commits a larger batch;
+this also matters when a cap split replays audio faster than real time.
 Read uid-scoped segments through normal server socket closure after final flushing.
 Only `completed: true` segments contribute to final text. Rolling-window repeats
 and revisions replace segments by start timestamp; identical words at different

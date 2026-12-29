@@ -49,6 +49,11 @@ class WhisperLiveRecognition:
         self._committed = {}
         self._partial = ''
 
+    # Match pinned ServeClientBase.MAX_TRANSCRIPT_LENGTH for each bounded
+    # (normally <=60 s) capture, including full-speed replay after a cap split.
+    # The default wire window of 10 can omit segments committed in one flush.
+    SEGMENT_HISTORY_LIMIT = 500
+
     async def _connect(self):
         from websockets.asyncio.client import connect
         try:
@@ -57,6 +62,7 @@ class WhisperLiveRecognition:
             await self._socket.send(json.dumps({
                 'uid': self.uid, 'language': self.language, 'task': 'transcribe',
                 'model': self.model, 'use_vad': False, 'audio_format': 'float32',
+                'send_last_n_segments': self.SEGMENT_HISTORY_LIMIT,
             }))
             self._reader = asyncio.create_task(self._receive())
             await asyncio.wait_for(self._ready.wait(), self.timeout)

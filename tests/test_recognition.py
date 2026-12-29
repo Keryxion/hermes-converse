@@ -201,6 +201,35 @@ async def test_committed_revisions_do_not_duplicate_and_repeat_words_are_kept():
         await session.close()
 
 
+@pytest.mark.parametrize('segment_count', [12, 500])
+async def test_final_update_preserves_full_server_segment_history(segment_count):
+    segments = [
+        {'start': f'{i * .1:.3f}', 'end': f'{(i + 1) * .1:.3f}',
+         'text': f'word{i}', 'completed': True}
+        for i in range(segment_count)
+    ]
+    options_seen = []
+
+    async def server(ws):
+        options = json.loads(await ws.recv())
+        options_seen.append(options)
+        uid = options['uid']
+        await ws.send(json.dumps({'uid': uid, 'message': 'SERVER_READY'}))
+        await ws.recv()
+        assert await ws.recv() == b'END_OF_AUDIO'
+        # Pinned upstream prepare_segments sends only this trailing history,
+        # even when finish_stream commits all these segments in one inference.
+        history = options.get('send_last_n_segments', 10)
+        await ws.send(json.dumps({'uid': uid, 'segments': segments[-history:]}))
+
+    async with serve(server, '127.0.0.1', 0) as listener:
+        session = WhisperLiveRecognition(f'ws://127.0.0.1:{listener.sockets[0].getsockname()[1]}')
+        await session.push_audio(np.zeros(480, np.int16))
+        assert await session.finish('unused') == ' '.join(s['text'] for s in segments)
+        await session.close()
+    assert options_seen[0]['send_last_n_segments'] == 500
+
+
 async def test_flush_timeout_discards_already_committed_text():
     async def server(ws):
         uid = json.loads(await ws.recv())['uid']
