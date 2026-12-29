@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
+from urllib.parse import urlsplit
 
 from .arbitrate import DEFAULT_WAKE_WINDOW, POLICY_FIRST_TO_ENDPOINT, POLICY_WAKE_SIGNAL
 from .speech_detector import DEFAULT_VAD_MODEL
@@ -60,6 +61,10 @@ class Settings:
     endpoint_silence_ms: int = DEFAULT_ENDPOINT_SILENCE_MS
     endpoint_max_silence_ms: int = DEFAULT_ENDPOINT_MAX_SILENCE_MS
     capture_no_data_seconds: float = DEFAULT_CAPTURE_NO_DATA_SECONDS
+    recognition_backend: str = "buffered"
+    whisperlive_url: str = "ws://127.0.0.1:9090"
+    whisperlive_model: str = "small"
+    whisperlive_language: str = "en"
     vad_model: str = DEFAULT_VAD_MODEL
     approval_choice: str = "deny"
     api_base_url: str = ""
@@ -117,7 +122,18 @@ def load_settings(get: Getter) -> Settings:
         raise ValueError("smart_turn_enabled must be a boolean (true or false)")
     approval = str(get("approval_choice", "deny") or "deny").strip().lower()
     silence_ms = _milliseconds(get("endpoint_silence_ms", DEFAULT_ENDPOINT_SILENCE_MS), DEFAULT_ENDPOINT_SILENCE_MS)
+    recognition_backend = str(get("recognition_backend", "buffered"))
+    if recognition_backend not in ("buffered", "whisperlive"):
+        raise ValueError("recognition_backend must be buffered or whisperlive")
+    whisperlive_url = str(get("whisperlive_url", "ws://127.0.0.1:9090"))
+    url = urlsplit(whisperlive_url)
+    if url.scheme not in ("ws", "wss") or not url.hostname or url.username or url.password:
+        raise ValueError("whisperlive_url must be a ws(s) URL without credentials")
     return Settings(
+        recognition_backend=recognition_backend,
+        whisperlive_url=whisperlive_url,
+        whisperlive_model=str(get("whisperlive_model", "small")),
+        whisperlive_language=str(get("whisperlive_language", "en")),
         model=_text(get("voice_model", "")),
         provider=_text(get("voice_provider", "")),
         turn_timeout=_number(get("turn_timeout_seconds", DEFAULT_TURN_TIMEOUT), DEFAULT_TURN_TIMEOUT),

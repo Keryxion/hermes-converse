@@ -496,8 +496,18 @@ def _resolve_session(settings: Settings, input_rate: int, output_rate: int, quie
     def _transcribe(wav_path: str) -> str:
         return speech.transcribe_wav(wav_path, model=stt_model)
 
+    recognition_factory = None
+    if settings.recognition_backend == "whisperlive":
+        from .recognition import WhisperLiveRecognition
+        if input_rate != 16000:
+            raise ValueError("WhisperLive prototype requires 16000 Hz input")
+        def recognition_factory():
+            return WhisperLiveRecognition(
+                settings.whisperlive_url, model=settings.whisperlive_model,
+                language=settings.whisperlive_language)
     session = ConverseSession(
         np, input_rate=input_rate, quiet_interval=quiet_interval, transcribe=_transcribe,
+        recognition_factory=recognition_factory,
         smart_turn_enabled=settings.smart_turn_enabled, endpoint_threshold=settings.endpoint_threshold,
         endpoint_silence_ms=settings.endpoint_silence_ms, endpoint_max_silence_ms=settings.endpoint_max_silence_ms,
         vad_model=settings.vad_model, capture_no_data_seconds=settings.capture_no_data_seconds)

@@ -12,9 +12,9 @@ for capture, gain and transport requirements.
   device_name across reconnects/restarts.
 - Hold gain during capture, turns, and replies, preserving speech/echo ratios
   and levels within a word. Digital silence never teaches gain.
-- STT receives a separate utterance copy high-passed at 100 Hz and raised by
+- Buffered STT receives a separate utterance copy high-passed at 100 Hz and raised by
   one gain toward -3 dBFS, never attenuated and raised at most +40 dB.
-  Keep the raw capture unchanged.
+  Keep the raw capture unchanged. Streaming recognition uses [capture-gained PCM](recognition.md).
 - Traces report received levels beside session input.gain_db.
 - Quiet uses received audio, including wake pre-roll: its wake word is speech
   and the silence after it counts.
