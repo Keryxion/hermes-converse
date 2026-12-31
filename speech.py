@@ -111,18 +111,73 @@ def text_to_speech(text: str) -> Any:
     return tts_tool.text_to_speech_tool(text)
 
 
+def _transcript_scrubber() -> Any:
+    from agent.think_scrubber import StreamingThinkScrubber, THINK_TAG_NAMES
+
+    names = "|".join(re.escape(name) for name in THINK_TAG_NAMES)
+    complete = re.compile(rf"<(/?)({names})(?=[\s>])[^>]*>", re.I)
+    private = re.compile(rf"^</?(?:{names})(?=[\s>]|$)", re.I)
+    prefixes = tuple("<" + slash + name.lower() for name in THINK_TAG_NAMES for slash in ("", "/"))
+
+    class TranscriptScrubber(StreamingThinkScrubber):
+        def __init__(self):
+            super().__init__()
+            self.tag_tail = ""
+
+        def _is_block_boundary(self, buf, idx, already_emitted):
+            # Known reasoning markers are reserved, including inline and code examples.
+            return True
+
+        def feed(self, text):
+            text, self.tag_tail = self.tag_tail + text, ""
+            start = text.rfind("<")
+            if start >= 0 and ">" not in text[start:]:
+                tail = text[start:]
+                if any(tag.startswith(tail.lower()) for tag in prefixes) or private.match(tail):
+                    text, self.tag_tail = text[:start], tail
+            return super().feed(complete.sub(lambda m: "<" + m[1] + m[2] + ">", text))
+
+        def flush(self):
+            # Only true EOF releases ordinary partial-tag prose. Idle/Aside keeps state.
+            tail, self.tag_tail = self.tag_tail, ""
+            visible = "" if private.match(tail) else super().feed(tail)
+            return visible + super().flush()
+
+    return TranscriptScrubber()
+
+
 def sentence_chunker() -> Any:
-    """The incremental sentence cutter every Hermes voice surface uses on LLM deltas."""
+    """Use Hermes sentence boundaries after stateful private-content filtering."""
     from tools.tts_streaming import SentenceChunker
 
-    return SentenceChunker()
+    class TranscriptChunker(SentenceChunker):
+        def __init__(self):
+            super().__init__()
+            self.scrubber = _transcript_scrubber()
+
+        def feed(self, delta):
+            return super().feed(self.scrubber.feed(delta))
+
+    return TranscriptChunker()
 
 
-def flush_sentences(chunker: Any) -> list[str]:
-    """``chunker.flush()`` keeping the tail's surrounding whitespace, which it strips: the
-    transcript shows the reply's own line breaks."""
-    lead, trail = re.match(r"\s*", chunker.buf).group(), re.search(r"\s*\Z", chunker.buf).group()
-    return [lead + sentence + trail for sentence in chunker.flush()]
+def flush_sentences(chunker: Any, *, final: bool = False) -> list[str]:
+    """Drain prepared prose, retaining whitespace and private parser state until EOF."""
+    if final and (scrubber := getattr(chunker, "scrubber", None)) is not None:
+        chunker.buf += scrubber.flush()
+    tail, chunker.buf = chunker.buf, ""
+    return [tail] if tail else []
+
+
+def display_text(text: str, *, final: bool = True) -> str:
+    """Hide reserved private blocks without normalizing Markdown or whitespace."""
+    from tools.tts_text_normalize import strip_nonspoken_blocks
+
+    scrubber = _transcript_scrubber()
+    text = scrubber.feed(text) + (scrubber.flush() if final else "")
+    text = strip_nonspoken_blocks(text)
+    marker = text.strip().upper()
+    return "" if marker and "[SILENT]".startswith(marker) else text
 
 
 def sentence_boundary_re() -> Any:
